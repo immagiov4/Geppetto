@@ -8,7 +8,10 @@
 - Keep the symbol scan within its time budget and prioritize callers in source and build files, including CMake entry points. Launch ripgrep without opening a Windows console.
 - Keep uncovered source paths and essential review context visible when the complete hunk index exceeds the gap packet budget.
 - Bind parallel verification decisions to each batch's archived candidate assignments. Sharded standard uses its own gap stage to cover seams, rules and tests.
-- Migration. Update the plugin and reapprove the Codex hooks to accept the new discovery sequences.
+- Scheduled memory maintenance verifies a receipt tied to each run and keeps the previous cursor when a run is incomplete.
+- Memory maintenance scans before invoking a model. It verifies proposed changes in an isolated Git worktree, sends them to a separate Codex reviewer, and integrates approved edits in a single local fast-forward.
+- Geppetto records maintenance health and verified repairs. It can rebuild missing launchers, reclaim abandoned resources and report recurring failures at session start.
+- Migration: update the plugins and reapprove the Codex hooks to accept the new discovery sequences. The machine running memory maintenance needs a signed-in Codex CLI.
 
 ## 0.28.0
 
