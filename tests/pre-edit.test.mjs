@@ -1,7 +1,7 @@
 import { projectDataPath } from '../skills/geppetto-adopt/scripts/project-records.mjs';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { existsSync, readdirSync, symlinkSync } from 'node:fs';
+import { existsSync, readdirSync, rmdirSync, symlinkSync, unlinkSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { fixture, put, get, git, invoke, config, restoreEnv } from './helpers.mjs';
 import { spawnSync } from 'node:child_process';
@@ -369,6 +369,13 @@ test('both the link entry and the resolved write destination can put an edit ins
   const outside = fixture(t);
   const inbound = resolve(outside, 'inbound');
   const outbound = resolve(cwd, 'outbound');
+  const indexedPath = 'outbound/notes.md';
+  put(cwd, indexedPath, 'Indexed file.\n');
+  git(cwd, ['add', '--', indexedPath]);
+  // Git still lists this indexed path after its parent becomes a link.
+  unlinkSync(resolve(cwd, indexedPath));
+  rmdirSync(outbound);
+  put(outside, 'notes.md', 'External file.\n');
   const directoryLink = process.platform === 'win32' ? 'junction' : 'dir';
   symlinkSync(cwd, inbound, directoryLink);
   symlinkSync(outside, outbound, directoryLink);

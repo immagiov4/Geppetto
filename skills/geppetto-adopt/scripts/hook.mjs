@@ -40,13 +40,13 @@ async function worktreeFingerprint(root) {
     if (stat) hash.update(`${name}\0${stat.size}\0${stat.mtimeNs}\0${stat.ctimeNs}\n`);
   } return hash.digest('hex');
 }
-async function learningFiles(root, { skipLinks = false } = {}) {
+async function learningFiles(root) {
   const files = {};
   for (const name of gitOutput(root, ['ls-files', '-c', '-o', '--exclude-standard', '-z'], { trim: false }).split('\0').filter(Boolean)) {
     const path = resolve(root, name); if (!contained(root, path) || name.startsWith('.geppetto/hook-state/')) continue;
     try { if ((await lstat(path)).isFile()) { await rejectSymlinks(path); files[name.replaceAll('\\', '/')] = digest(await readFile(path)); } }
     catch (error) {
-      if (skipLinks && error.message?.endsWith('Reconcile symbolic link before writing')) continue;
+      if (error.message?.endsWith('Reconcile symbolic link before writing')) continue;
       if (!['ENOENT', 'ENOTDIR'].includes(error.code)) throw error;
     }
   }
@@ -58,7 +58,7 @@ async function learningBaselines(root, home) {
     learningFiles: await learningFiles(root),
     memoryRoot,
     memoryLearningFiles: memoryRoot && run('git', ['rev-parse', '--is-inside-work-tree'], { cwd: memoryRoot }).status === 0
-      ? await learningFiles(memoryRoot, { skipLinks: true }) : null,
+      ? await learningFiles(memoryRoot) : null,
   };
 }
 async function learningOwner(root, path, home) {
