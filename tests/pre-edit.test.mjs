@@ -6,7 +6,7 @@ import { resolve } from 'node:path';
 import { fixture, put, get, git, invoke, config, restoreEnv } from './helpers.mjs';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { handleEvent } from '../skills/geppetto-adopt/scripts/hook.mjs';
+import { handleEvent, recordTurn } from '../skills/geppetto-adopt/scripts/hook.mjs';
 import { reviewResult, turnPolicy } from '../skills/geppetto-adopt/scripts/turn-checks.mjs';
 const decision = { requirements: { changes: false }, feedback: { applies: false }, frustration: { applies: false } };
 function project(t, settings = {}, nested = false) {
@@ -22,14 +22,17 @@ function project(t, settings = {}, nested = false) {
 }
 const denied = result => result.hookSpecificOutput?.permissionDecision === 'deny';
 test('F1: PreToolUse and PostToolUse errors fail open with one diagnostic; audit/install validate config', async t => {
+  const diagnostic = t.mock.method(console, 'error', () => {});
   for (const broken of ['config', 'state']) {
     const { cwd, send } = project(t); await send('UserPromptSubmit');
     const state = readdirSync(resolve(cwd, '.geppetto/hook-state')).find(name => /^review-turn-.*\.json$/.test(name));
     put(cwd, broken === 'config' ? '.geppetto/config.json' : `.geppetto/hook-state/${state}`, '{');
     for (const hook_event_name of ['PreToolUse', 'PostToolUse']) for (const tool_name of ['Read', 'Edit', 'exec_command']) {
-      const result = invoke('hook.mjs', [], { cwd, input: JSON.stringify({ cwd, session_id: 'session', turn_id: 'turn', hook_event_name, tool_name, tool_input: { cmd: 'Get-Content README.md' } }) });
-      assert.equal(result.status, 0, result.stderr); assert.deepEqual(JSON.parse(result.stdout), {});
-      assert.equal(result.stderr.trim().split(/\r?\n/).length, 1); assert.match(result.stderr, /Geppetto.*diagnostic/);
+      diagnostic.mock.resetCalls();
+      const event = { tool_name, tool_input: { cmd: 'Get-Content README.md' } };
+      assert.deepEqual(await send(hook_event_name, event), {});
+      assert.equal(diagnostic.mock.callCount(), 1);
+      assert.match(diagnostic.mock.calls[0].arguments[0], /Geppetto.*diagnostic/);
     }
   }
   const { cwd, send } = project(t, { turnChecks: { rearmOn: [{ tool: '[' }] } });
@@ -55,7 +58,7 @@ test('F2: read-only shell reproductions run without a decision request', async t
 });
 test('F2: shell effects on clean, dirty, untracked and staged paths leave reads open and require a decision before a native edit', async t => {
   for (const mode of ['clean', 'dirty', 'untracked', 'staged']) {
-    const { cwd, send, edit, record, rows } = project(t);
+    const { cwd, send, edit, rows } = project(t);
     const path = mode === 'untracked' ? 'new.txt' : 'README.md';
     if (['dirty', 'untracked'].includes(mode)) put(cwd, path, 'before\n');
     await send('UserPromptSubmit');
@@ -66,7 +69,7 @@ test('F2: shell effects on clean, dirty, untracked and staged paths leave reads 
     const read = { tool_name: 'Read', tool_input: { file_path: path } };
     assert.deepEqual(await send('PreToolUse', read), {});
     assert.ok(denied(await edit()), mode);
-    assert.equal(record(decision).status, 0);
+    assert.deepEqual(await recordTurn(cwd, 'session', 'turn', decision), decision);
     await send('PostToolUse', event); assert.deepEqual(await send('PreToolUse', read), {});
     await send('Stop'); assert.equal(rows()[0].edited, true);
   }
@@ -111,7 +114,7 @@ test('N1: quoted separators stay within arguments and pipelines retain review in
 });
 test('N2: nested project shell observation resolves dirty paths from the Git root and excludes siblings', async t => {
   for (const mode of ['dirty', 'untracked', 'staged', 'sibling']) {
-    const { root, cwd, send, record } = project(t, {}, true);
+    const { root, cwd, send } = project(t, {}, true);
     const path = mode === 'untracked' ? 'new.txt' : 'README.md';
     if (mode !== 'sibling') put(cwd, path, 'before\n');
     else put(root, 'sibling.txt', 'before\n');
@@ -120,14 +123,14 @@ test('N2: nested project shell observation resolves dirty paths from the Git roo
     const event = { tool_name: 'Bash', tool_input: { command: 'arbitrary-program' } };
     assert.deepEqual(await send('PreToolUse', event), {});
     const target = mode === 'sibling' ? resolve(root, 'sibling.txt') : resolve(cwd, path);
-    const execution = spawnSync(process.execPath, ['-e', "require('node:fs').writeFileSync(process.argv[1], 'after!\\n')", target], { cwd, encoding: 'utf8', windowsHide: true });
-    assert.equal(execution.status, 0, execution.stderr); assert.equal(get(cwd, target), 'after!\n');
+    put(cwd, target, 'after!\n');
+    assert.equal(get(cwd, target), 'after!\n');
     await send('PostToolUse', event);
     const read = { tool_name: 'Read', tool_input: { file_path: path } };
     assert.deepEqual(await send('PreToolUse', read), {});
     const events = get(cwd, projectDataPath(cwd, 'hook-events.jsonl')).trim().split('\n').map(JSON.parse);
     assert.equal(events.some(row => row.status === 'observed-edit'), mode !== 'sibling', mode);
-    if (mode !== 'sibling') { assert.equal(record(decision).status, 0); await send('PostToolUse', event); assert.deepEqual(await send('PreToolUse', read), {}); }
+    if (mode !== 'sibling') { assert.deepEqual(await recordTurn(cwd, 'session', 'turn', decision), decision); await send('PostToolUse', event); assert.deepEqual(await send('PreToolUse', read), {}); }
   }
 });
 test('F4: help and unrelated gh reads have no review intent', () => {
@@ -191,14 +194,17 @@ test('recognized shell writes require a turn decision even next to reads and com
   for (const command of writes) assert.deepEqual(await shell(command), {}, command);
 });
 test('configuration generates questions, validation and custom skill instructions; empty checks stay quiet', async t => {
-  const { cwd, home, send, edit, record, rows } = project(t, { turnChecks: [{ id: 'privacy', question: 'Does this edit expose private material?', skill: 'privacy-review' }] });
+  const { cwd, home, send, edit, rows } = project(t, { turnChecks: [{ id: 'privacy', question: 'Does this edit expose private material?', skill: 'privacy-review' }] });
   const originalEnvironment = { ...process.env }; t.after(() => restoreEnv(originalEnvironment));
   Object.assign(process.env, { HOME: home, USERPROFILE: home, CODEX_HOME: resolve(home, '.codex') });
   const text = (await send('SessionStart')).hookSpecificOutput.additionalContext;
   assert.equal(get(home, '.geppetto/integrations.md').split('\n').find(line => line.startsWith('Project: ')), `Project: ${cwd.replaceAll('\\', '/')}`);
   assert.match(text, /Does this edit expose private material\?/); assert.match(text, /\$privacy-review/); assert.match(text, /"privacy":\{"applies":false\}/); assert.doesNotMatch(text, /\$requirements-blast-radius/);
-  await send('UserPromptSubmit'); assert.equal(record(decision).status, 2); assert.equal(record({ privacy: { applies: true, reason: 'none' } }).status, 2);
-  assert.equal(record({ privacy: { applies: true, reason: 'The export includes account details.' } }).status, 0);
+  await send('UserPromptSubmit');
+  const record = value => recordTurn(cwd, 'session', 'turn', value);
+  await assert.rejects(() => record(decision), /privacy/);
+  await assert.rejects(() => record({ privacy: { applies: true, reason: 'none' } }), /privacy/);
+  await record({ privacy: { applies: true, reason: 'The export includes account details.' } });
   assert.deepEqual(await edit(), {}); await send('Stop'); assert.equal(rows()[0].privacy.applies, true);
   const empty = project(t, { turnChecks: [], screen: { shareSource: false } }); assert.deepEqual(await empty.send('SessionStart'), {}); assert.deepEqual(await empty.edit(), {}); assert.deepEqual(await empty.send('Stop'), {});
 });

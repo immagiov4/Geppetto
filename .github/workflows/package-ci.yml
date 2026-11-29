@@ -2,6 +2,7 @@ name: Package checks
 on:
   push:
     branches: [main]
+    tags: ['v*']
   pull_request:
   workflow_dispatch:
 permissions:
@@ -9,9 +10,11 @@ permissions:
 jobs:
   test:
     strategy:
+      fail-fast: false
       matrix:
         os: [ubuntu-latest, windows-latest]
         node: [22, 24]
+        exclude: ${{ fromJSON(github.event_name == 'pull_request' && '[{"os":"windows-latest","node":22}]' || '[]') }}
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4

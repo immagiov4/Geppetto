@@ -1,16 +1,23 @@
-import { test } from 'node:test';
+import { before, after, test } from 'node:test';
 import assert from 'node:assert/strict';
-import { cpSync, existsSync, unlinkSync } from 'node:fs';
+import { cpSync, existsSync, mkdtempSync, rmSync, unlinkSync } from 'node:fs';
 import { resolve } from 'node:path';
+import { tmpdir } from 'node:os';
 import { createHash } from 'node:crypto';
 import { fixture, put, get, invoke, git, repo } from './helpers.mjs';
 
 const gateSha = 'a'.repeat(40);
 const digest = content => createHash('sha256').update(content).digest('hex');
-function legacy(t, targets = ['codex']) {
-  const cwd = fixture(t), home = fixture(t), source = fixture(t);
+let source;
+before(() => {
+  source = mkdtempSync(resolve(tmpdir(), 'geppetto-migration-source-'));
   for (const path of ['skills', 'hooks', 'scripts', '.codex-plugin']) cpSync(resolve(repo, path), resolve(source, path), { recursive: true });
   put(source, 'package.json', { name: 'geppetto', version: '0.2.0' });
+});
+after(() => { if (source) rmSync(source, { recursive: true, force: true }); });
+
+function legacy(t, targets = ['codex']) {
+  const cwd = fixture(t), home = fixture(t);
   const install = (target = 'codex', extra = [], root = cwd) => invoke(resolve(source, 'skills/geppetto-adopt/scripts/install.mjs'), ['--target', target, '--project', root, '--gate-sha', gateSha, ...extra], { cwd: root, home });
   assert.equal(install(targets[0], ['--begin']).status, 0);
   for (const command of [['config', 'user.name', 'Fixture'], ['config', 'user.email', 'fixture@example.invalid']]) assert.equal(git(cwd, command).status, 0);

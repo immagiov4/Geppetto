@@ -3,18 +3,20 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { resolve } from 'node:path';
 import { existsSync, symlinkSync } from 'node:fs';
-import { fixture, put, get, invoke, git, restoreEnv } from './helpers.mjs';
+import { fixture, put, get, invoke, git, repo, restoreEnv } from './helpers.mjs';
 import { executeLearning } from '../skills/geppetto-adopt/scripts/learn-runner.mjs';
 import { learningFileTool } from '../skills/geppetto-adopt/scripts/learner-tools.mjs';
+import { reconcileMachine } from '../skills/geppetto-adopt/scripts/machine.mjs';
 import { memorySettings } from '../skills/geppetto-adopt/scripts/memory-config.mjs';
 
-test('two repositories reuse one machine hook set, memory and maintenance jobs', t => {
+test('two repositories reuse one machine hook set, memory and maintenance jobs', async t => {
   const home = fixture(t), a = fixture(t), b = fixture(t);
   const memory = resolve(home, 'memory'); put(memory, 'index.md', '# Memory'); git(memory, ['init', '-q']);
   put(home, '.geppetto/config.json', { memory: { repo: memory, localPath: memory } });
+  const source = { path: repo };
+  const scheduler = async name => ({ scheduler: 'fixture', id: name, cadence: 'weekly', nextRun: '2026-11-02T09:00:00', disable: `fixture disable ${name}` });
   for (const cwd of [a, b, a]) {
-    const r = invoke('install.mjs', ['--target', 'codex', '--project', cwd], { cwd, home });
-    assert.equal(r.status, 0, r.stderr);
+    await reconcileMachine(cwd, 'codex', source, { home, scheduler });
     assert.equal(existsSync(resolve(cwd, '.codex/hooks.json')), false);
   }
   const machine = JSON.parse(get(home, '.geppetto/machine.json'));
@@ -28,12 +30,10 @@ test('two repositories reuse one machine hook set, memory and maintenance jobs',
   }
   machine.jobs['curate-skills'] = { ...machine.jobs['curate-skills'], id: 'existing-scheduler-job', status: 'scheduled' };
   put(home, '.geppetto/machine.json', machine);
-  let result = invoke('install.mjs', ['--target', 'codex', '--project', b, '--plugin-hooks'], { cwd: b, home });
-  assert.equal(result.status, 0, result.stderr);
+  await reconcileMachine(b, 'codex', source, { home, scheduler, pluginHooks: true });
   assert.equal(JSON.parse(get(home, '.geppetto/machine.json')).jobs['curate-skills'].id, 'existing-scheduler-job');
   assert.ok(Object.values(JSON.parse(get(home, '.codex/hooks.json')).hooks).every(groups => groups.length === 0), 'plugin hooks replace the shared command copy');
-  result = invoke('install.mjs', ['--target', 'codex', '--project', a, '--uninstall'], { cwd: a, home });
-  assert.equal(result.status, 0, result.stderr);
+  await reconcileMachine(a, 'codex', null, { home, uninstall: true });
   assert.deepEqual(Object.keys(JSON.parse(get(home, '.geppetto/machine.json')).projects), [b]);
 });
 

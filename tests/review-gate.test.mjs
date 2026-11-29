@@ -5,8 +5,9 @@ import { metricsAudit } from '../skills/geppetto-adopt/scripts/metrics-audit.mjs
 import assert from 'node:assert/strict';
 import { rmSync, mkdirSync, writeFileSync } from 'node:fs';
 import { resolve } from 'node:path';
-import { fixture, put, get, git, invoke, config, reviewFixture, invokeReview } from './helpers.mjs';
-import { handleEvent } from '../skills/geppetto-adopt/scripts/hook.mjs';
+import { fixture, put, get, git, invoke, config, reviewFixture, reviewMaterialFixture, invokeReview } from './helpers.mjs';
+import { UsageError } from '../skills/geppetto-adopt/scripts/common.mjs';
+import { handleEvent, recordReview, recordTurn } from '../skills/geppetto-adopt/scripts/hook.mjs';
 
 const lines = (n, prefix = 'line') => Array.from({ length: n }, (_, i) => `${prefix} ${i}\n`).join('');
 test('global review hook leaves an unadopted repository alone', async t => {
@@ -26,12 +27,13 @@ function project(t) {
   const send = async (hook_event_name, extra = {}) => {
     const result = await handleEvent({ cwd, session_id: 'gate', turn_id: 'one', hook_event_name, ...extra }, { codexHome: nativeHome });
     if (hook_event_name === 'UserPromptSubmit') {
-      const recorded = invoke('hook.mjs', ['--record-turn', JSON.stringify({ continuation: true }), '--session', 'gate', '--turn', extra.turn_id ?? 'one'], { cwd });
-      assert.equal(recorded.status, 0, recorded.stderr);
+      await recordTurn(cwd, 'gate', extra.turn_id ?? 'one', { continuation: true });
     }
     return result;
   };
-  return { cwd, send, nativeHome };
+  const review = (outcome, evidence = reviewFixture(t, cwd, outcome, 'HEAD', nativeHome)) =>
+    recordReview(cwd, 'HEAD', outcome, { evidence, session: 'gate', turn: 'one', codexHome: nativeHome });
+  return { cwd, send, nativeHome, review };
 }
 test('untracked source blocks Codex Stop retries until an override, with a fresh check next turn', async t => {
   const { cwd, send } = project(t); await send('UserPromptSubmit');
@@ -98,8 +100,8 @@ test('concurrent Codex Stops both require completion and record one first denial
 });
 test('a reviewed clean diff cannot hide a source file replaced by a directory or binary', async t => {
   for (const replacement of ['directory', 'binary']) {
-    const { cwd, send, nativeHome } = project(t); await send('UserPromptSubmit');
-    assert.equal(invokeReview(t, cwd, 'passed', 'gate', 'one', nativeHome).status, 0);
+    const { cwd, send, review } = project(t); await send('UserPromptSubmit');
+    await review('passed');
     rmSync(resolve(cwd, 'app.mjs'));
     if (replacement === 'directory') mkdirSync(resolve(cwd, 'app.mjs')); else put(cwd, 'app.mjs', '\0binary');
     assert.equal((await send('Stop')).decision, 'block');
@@ -137,23 +139,23 @@ test('a review assertion with no review evidence cannot clear a blocked Stop', a
 });
 
 test('valid standard and ultra lens evidence clears Stop with or without findings', async t => {
+  const { cwd, send, nativeHome, review } = project(t);
+  await send('UserPromptSubmit');
   for (const profile of ['standard', 'ultra']) {
     for (const outcome of ['passed', 'findings']) {
-      const { cwd, send, nativeHome } = project(t);
-      await send('UserPromptSubmit');
-      put(cwd, 'app.mjs', lines(80, 'updated'));
+      put(cwd, 'app.mjs', lines(80, profile + outcome));
       const evidence = reviewFixture(t, cwd, outcome, 'HEAD', nativeHome, { strategy: 'lenses', profile });
-      const recorded = invokeReview(t, cwd, outcome, 'gate', 'one', nativeHome, evidence);
-      assert.equal(recorded.status, 0, profile + ' ' + outcome + ': ' + recorded.stderr);
+      assert.equal((await review(outcome, evidence)).outcome, outcome, profile);
       assert.deepEqual(await send('Stop'), {});
     }
   }
 });
 
 test('lens review recording rejects invalid stage sequences, reports and material seals', async t => {
-  const { cwd, send, nativeHome } = project(t);
+  const { cwd, send, nativeHome, review } = project(t);
   await send('UserPromptSubmit');
   put(cwd, 'app.mjs', lines(80, 'updated'));
+  const material = reviewMaterialFixture(cwd, 'HEAD');
   const primary = ['lens-correctness', 'lens-rules-tests'];
   const lenses = [...primary, 'gap-audit'];
   const cases = [
@@ -175,20 +177,20 @@ test('lens review recording rejects invalid stage sequences, reports and materia
     } },
   ];
   for (const { label, outcome = 'passed', file, mutate, ...options } of cases) {
-    const evidence = reviewFixture(t, cwd, outcome, 'HEAD', nativeHome, { strategy: 'lenses', ...options });
+    const evidence = reviewFixture(t, cwd, outcome, 'HEAD', nativeHome, { material, strategy: 'lenses', ...options });
     if (file) {
       const document = JSON.parse(get(evidence, file));
       mutate(document);
       put(evidence, file, document);
     }
-    const recorded = invokeReview(t, cwd, outcome, 'gate', 'one', nativeHome, evidence);
-    assert.equal(recorded.status, 2, label + ': ' + recorded.stderr);
+    const record = () => review(outcome, evidence);
+    await assert.rejects(record, UsageError, label);
   }
   assert.equal((await send('Stop')).decision, 'block');
 });
 
 test('sharded standard and ultra review evidence satisfies Stop for both outcomes', async t => {
-  const { cwd, send, nativeHome } = project(t);
+  const { cwd, send, nativeHome, review } = project(t);
   await send('UserPromptSubmit');
   for (const [profile, shardCount] of [['standard', 2], ['ultra', 3]]) {
     for (const outcome of ['passed', 'findings']) {
@@ -200,34 +202,35 @@ test('sharded standard and ultra review evidence satisfies Stop for both outcome
         if (outcome === 'findings') options.findings = [options.candidates.at(-1), options.candidates[0]];
       }
       const evidence = reviewFixture(t, cwd, outcome, 'HEAD', nativeHome, options);
-      const recorded = invokeReview(t, cwd, outcome, 'gate', 'one', nativeHome, evidence);
-      assert.equal(recorded.status, 0, profile + ' ' + outcome + ': ' + recorded.stderr);
+      assert.equal((await review(outcome, evidence)).outcome, outcome, profile);
       assert.deepEqual(await send('Stop'), {});
     }
   }
 });
 
 test('review recording binds the shard count in the native archives', async t => {
-  const { cwd, send, nativeHome } = project(t);
+  const { cwd, send, nativeHome, review } = project(t);
   await send('UserPromptSubmit');
   put(cwd, 'app.mjs', lines(80, 'updated'));
+  const material = reviewMaterialFixture(cwd, 'HEAD');
   const discovery = ['shard-1', 'shard-2', 'shard-3', 'gap-audit'];
   for (const [label, stages, count] of [
     ['omitted third shard', discovery.filter(stage => stage !== 'shard-3'), 2],
     ['sharded archive presented as unsharded', ['lens-correctness', 'lens-rules-tests', 'gap-audit'], 1],
   ]) {
-    const evidence = reviewFixture(t, cwd, 'passed', 'HEAD', nativeHome, { strategy: 'lenses', shardCount: 3, stages });
+    const evidence = reviewFixture(t, cwd, 'passed', 'HEAD', nativeHome, { material, strategy: 'lenses', shardCount: 3, stages });
     const metrics = JSON.parse(get(evidence, 'metrics.json'));
     put(evidence, 'metrics.json', { ...metrics, shard_count: count, shards: metrics.shards.slice(0, count) });
-    const recorded = invokeReview(t, cwd, 'passed', 'gate', 'one', nativeHome, evidence);
-    assert.equal(recorded.status, 2, label + ': ' + recorded.stderr);
+    const record = () => review('passed', evidence);
+    await assert.rejects(record, UsageError, label);
   }
 });
 
 test('review recording enforces canonical decisions in single and parallel verification', async t => {
-  const { cwd, send, nativeHome } = project(t);
+  const { cwd, send, nativeHome, review } = project(t);
   await send('UserPromptSubmit');
   put(cwd, 'app.mjs', lines(80, 'updated'));
+  const material = reviewMaterialFixture(cwd, 'HEAD');
   const canonical = { id: 'fixture' };
   const duplicate = { id: 'duplicate' };
   const candidates = [canonical, duplicate, { id: 'SH2-1' }];
@@ -246,20 +249,23 @@ test('review recording enforces canonical decisions in single and parallel verif
     for (const verifyStages of [['verify'], ['verify-1', 'verify-2']]) {
       const stage = verifyStages[0];
       const evidence = reviewFixture(t, cwd, 'findings', 'HEAD', nativeHome, {
-        strategy: 'lenses', shardCount: 2, candidates, findings: [canonical], verifyStages,
+        material, strategy: 'lenses', shardCount: 2, candidates, findings: [canonical], verifyStages,
         verifyResponses: { [stage]: { accepted_findings: [canonical],
           decisions: stage === 'verify' ? [...decisions, reject('SH2-1')] : decisions } },
       });
-      const recorded = invokeReview(t, cwd, 'findings', 'gate', 'one', nativeHome, evidence);
-      assert.equal(recorded.status, status, label + ' (' + stage + '): ' + recorded.stderr);
+      const record = () => review('findings', evidence);
+      const context = label + ' (' + stage + ')';
+      if (status === 0) assert.equal((await record()).outcome, 'findings', context);
+      else await assert.rejects(record, UsageError, context);
     }
   }
 });
 
 test('sharded review recording rejects invalid shard and verification evidence', async t => {
-  const { cwd, send, nativeHome } = project(t);
+  const { cwd, send, nativeHome, review } = project(t);
   await send('UserPromptSubmit');
   put(cwd, 'app.mjs', lines(80, 'updated'));
+  const material = reviewMaterialFixture(cwd, 'HEAD');
   const discovery = ['shard-1', 'shard-2', 'gap-audit'];
   const cases = [
     { label: 'mismatched shard metadata', count: 3 },
@@ -299,15 +305,15 @@ test('sharded review recording rejects invalid shard and verification evidence',
   ];
   for (const { label, count, ...options } of cases) {
     const evidence = reviewFixture(t, cwd, 'findings', 'HEAD', nativeHome, {
-      strategy: 'lenses', shardCount: 2, candidates: [{ id: 'fixture' }, { id: 'SH2-1' }],
+      material, strategy: 'lenses', shardCount: 2, candidates: [{ id: 'fixture' }, { id: 'SH2-1' }],
       verifyStages: ['verify-1', 'verify-2'], ...options,
     });
     if (count !== undefined) {
       const metrics = JSON.parse(get(evidence, 'metrics.json'));
       put(evidence, 'metrics.json', { ...metrics, shard_count: count });
     }
-    const recorded = invokeReview(t, cwd, 'findings', 'gate', 'one', nativeHome, evidence);
-    assert.equal(recorded.status, 2, label + ': ' + recorded.stderr);
+    const record = () => review('findings', evidence);
+    await assert.rejects(record, UsageError, label);
   }
   assert.equal((await send('Stop')).decision, 'block');
 });

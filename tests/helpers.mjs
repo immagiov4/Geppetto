@@ -74,9 +74,7 @@ export function parallel(script, args, { cwd, home = cwd }) {
 }
 export function git(dir, args, options = {}) { return spawnSync('git', args, { cwd: dir, encoding: 'utf8', windowsHide: true, ...options }); }
 
-/** Fake runner artifacts for hook tests; these fixtures do not invoke a model. */
-export function reviewFixture(t, root, outcome = 'passed', base = 'HEAD', nativeHome, { strategy = 'questions', profile = 'standard', stages, candidates, findings, shardCount, verifyStages, verifyResponses = {}, archivedStages = {}, archivedShards = {} } = {}) {
-  const directory = fixture(t);
+export function reviewMaterialFixture(root, base) {
   const sha = bytes => createHash('sha256').update(bytes).digest('hex');
   const patch = git(root, ['diff', '--binary', '--no-ext-diff', base, '--'], { maxBuffer: 8 * 1024 * 1024 }).stdout;
   const paths = new Set([
@@ -88,6 +86,14 @@ export function reviewFixture(t, root, outcome = 'passed', base = 'HEAD', native
     try { hashes['after/' + path] = sha(readFileSync(resolve(root, path))); }
     catch (error) { if (error.code !== 'ENOENT') throw error; }
   }
+  return { hashes, paths };
+}
+
+/** Fake runner artifacts for hook tests; these fixtures do not invoke a model. */
+export function reviewFixture(t, root, outcome = 'passed', base = 'HEAD', nativeHome, { strategy = 'questions', profile = 'standard', stages, candidates, findings, shardCount, verifyStages, verifyResponses = {}, archivedStages = {}, archivedShards = {}, material = reviewMaterialFixture(root, base) } = {}) {
+  const directory = fixture(t);
+  const sha = bytes => createHash('sha256').update(bytes).digest('hex');
+  const { hashes, paths } = material;
   findings ??= outcome === 'findings' ? [{ id: 'fixture' }] : [];
   const lenses = shardCount >= 2
     ? [...Array.from({ length: shardCount }, (_, i) => 'shard-' + (i + 1)),

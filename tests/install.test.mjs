@@ -7,7 +7,8 @@ import { fixture, put, get, invoke, git, scripts, repo } from './helpers.mjs';
 import { handleEvent } from '../skills/geppetto-adopt/scripts/hook.mjs';
 
 test('adoption initializes a new project and commits only owned files as its first revision', async t => {
-  const cwd = fixture(t), home = fixture(t); const { install } = source(t);
+  const cwd = fixture(t), home = fixture(t);
+  const install = resolve(scripts, 'install.mjs');
   const args = ['--target', 'codex', '--project', cwd, '--plugin-hooks'];
   put(cwd, 'app.txt', 'Existing application');
   let result = invoke(install, [...args, '--begin', '--dry-run'], { cwd, home });

@@ -83,7 +83,7 @@ test('brief-write-gate-screen: a slow screen produces a timeout receipt that adm
   const responseFile = resolve(root, 'result.json');
   const result = spawnSync('python', ['-B', resolve(repo, 'skills/requirements-blast-radius/scripts/screen.py'),
     '--repo', root, '--request-file', resolve(root, 'request.txt'), '--cache', resolve(root, 'cache'),
-    '--session', ctx.session_id, '--output', responseFile, '--timeout-seconds', '8'],
+    '--session', ctx.session_id, '--output', responseFile, '--timeout-seconds', '3'],
   { cwd: root, windowsHide: true, encoding: 'utf8', timeout: 20000, env: { ...process.env, PYTHONPATH: root } });
   assert.equal(result.status, 0, result.stdout + result.stderr);
   assert.ok(JSON.parse(get(root, 'result.manifest.json')).files.some(file => file.path === 'source.py'));
