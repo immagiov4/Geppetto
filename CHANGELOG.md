@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.29.3
+
+- Keep the learning outcome for a frustration episode across Stop retries and automated Claude and T3 notifications.
+- Accept a learning outcome alongside the turn decisions and name the rejected field when a record is invalid.
+
 ## 0.29.2
 
 - Exclude unchanged session-start dirty files from the independent review threshold while counting edits attributed to the current turn. A `not-mine` disposition requires a reason and expires when the reviewable diff, staged content or untracked file contents change.

@@ -33,6 +33,9 @@ const hasTurnDecision = (staged, state) => staged?.epoch === state.epoch ||
   (staged && state.epoch !== state.userEpoch && staged.userEpoch === state.userEpoch);
 const fingerprintLineLength = digest('').length + 1;
 const currentState = state => state && typeof state.turn === 'string' && typeof state.epoch === 'string' && typeof state.worktree === 'string' && typeof state.base === 'string' && typeof state.snapshot === 'string' ? state : null;
+const completesPendingMessage = (state, checkpoint) => state.pendingMessage !== undefined &&
+  state.pendingMessage === checkpoint.userPosition && state.promptCursor?.path === checkpoint.cursor.path &&
+  state.promptCursor.identity === checkpoint.cursor.identity;
 async function worktreeFingerprint(root) {
   const status = gitOutput(root, ['status', '--porcelain=v1', '-z', '--untracked-files=all', '--', '.', ':(exclude).geppetto/.gitignore'], { trim: false }); const gitRoot = gitOutput(root, ['rev-parse', '--show-toplevel']), hash = createHash('sha256').update(status), entries = status.split('\0').filter(Boolean);
   for (let i = 0; i < entries.length; i++) {
@@ -85,27 +88,39 @@ async function learningOwner(root, path, home) {
   }
   return { absolute: canonical, owner, name: canonicalName };
 }
-async function recordLearning(root, state, statePath, learning) {
-  if (!learning || !['lesson', 'covered', 'one-off', 'blocked'].includes(learning.outcome) || Object.keys(learning).some(key => !['outcome', 'path', 'reason', 'key'].includes(key)) || typeof learning.reason !== 'string' || /[\r\n]/.test(learning.reason) || placeholderReason(learning.reason)) throw new UsageError('Learning needs outcome and a meaningful one-line reason.');
-  if (learning.key !== undefined && !/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(learning.key)) throw new UsageError('Learning key must be a slug.');
-  if (['lesson', 'covered', 'blocked'].includes(learning.outcome) && (typeof learning.path !== 'string' || !learning.path.trim())) throw new UsageError('Learning needs its owner path.');
+const episodeLearning = (state, staged) => (staged?.userEpoch === state.userEpoch &&
+  staged?.pendingMessage === state.pendingMessage ? staged?.learningOutcome : undefined) ??
+  (state.learningPendingMessage === state.pendingMessage ? state.learningOutcome : undefined);
+
+async function validateLearning(root, existingOutcome, learning) {
+  if (!learning || typeof learning !== 'object' || Array.isArray(learning)) throw new UsageError('learning must be an object.');
+  const unknown = Object.keys(learning).find(key => !['outcome', 'path', 'reason', 'key'].includes(key));
+  if (unknown !== undefined) throw new UsageError(`Unknown learning.${unknown} field.`);
+  if (!['lesson', 'covered', 'one-off', 'blocked'].includes(learning.outcome)) throw new UsageError('learning.outcome must be lesson, covered, one-off, or blocked.');
+  if (typeof learning.reason !== 'string' || /[\r\n]/.test(learning.reason) || placeholderReason(learning.reason)) throw new UsageError('learning.reason needs a meaningful one-line reason.');
+  if ((learning.outcome === 'blocked' || learning.key !== undefined) &&
+      (typeof learning.key !== 'string' || !/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(learning.key))) throw new UsageError('learning.key must be a signal slug.');
+  if ((learning.outcome !== 'one-off' || learning.path !== undefined) &&
+      (typeof learning.path !== 'string' || !learning.path.trim())) throw new UsageError('learning.path needs its owner path.');
   if (['lesson', 'covered'].includes(learning.outcome)) {
-    const { absolute, owner, name } = await learningOwner(root, learning.path);
-    if (!(await lstat(absolute)).isFile()) throw new UsageError('Learning owner must be a file.');
-    learning = { ...learning, path: owner === root ? name : absolute.replaceAll('\\', '/') };
+    try {
+      const { absolute, owner, name } = await learningOwner(root, learning.path);
+      if (!(await lstat(absolute)).isFile()) throw new UsageError('The owner must be a file.');
+      learning = { ...learning, path: owner === root ? name : absolute.replaceAll('\\', '/') };
+    } catch (error) {
+      if (['ENOENT', 'ENOTDIR'].includes(error.code)) throw new UsageError('learning.path must name an existing file.');
+      if (error.message?.endsWith('Reconcile symbolic link before writing')) throw new UsageError('learning.path must avoid symbolic links and junctions.');
+      if (error instanceof UsageError) throw new UsageError(`learning.path: ${error.message}`);
+      throw error;
+    }
   }
-  if (learning.outcome === 'blocked' && !learning.key) throw new UsageError('Blocked learning needs a signal key.');
-  if (state.learningOutcome) {
-    if (JSON.stringify(state.learningOutcome) !== JSON.stringify(learning)) throw new UsageError('This user turn already has a learning outcome.');
-    return learning;
-  }
-  state.learningOutcome = learning; await atomicJson(statePath, state); return learning;
+  if (existingOutcome && !isDeepStrictEqual(existingOutcome, learning)) throw new UsageError('learning already has an outcome for this user message.');
+  return learning;
 }
-async function finishLearning(root, state, statePath, event) {
-  const learning = state.learningOutcome; if (!learning || state.learningRecorded) return;
+async function finishLearning(root, state, statePath, event, learning, staged) {
+  if (!learning) return;
   const ts = new Date().toISOString();
   if (learning.outcome === 'blocked') {
-    const staged = currentDecision(await jsonFile(decisionPath(root, event.session_id, state.turn), null));
     const decision = userTurnDecision({ decisions: staged?.decisions.slice(staged.userDecisionIndex ?? 0) }), source = decision?.frustration?.applies || decision?.feedback?.applies ? 'user' : 'agent';
     const prior = (await signalArchive(root)).find(row => row.key === learning.key), categories = learningPolicy(await jsonFile(resolve(root, '.geppetto/config.json'), {})).categories;
     await appendRecord(root, 'signals', redactValue({ key: learning.key, text: `${learning.path}: ${learning.reason}`, session: event.session_id, turn: state.turn, source, category: prior?.category ?? (categories.some(row => row.id === 'workflow') ? 'workflow' : 'other'), evidence: learning.path, status: 'open', id: randomUUID(), ts, transcript_path: state.transcript_path }));
@@ -118,9 +133,12 @@ async function finishLearning(root, state, statePath, event) {
   state.learningRecorded = true; await atomicJson(statePath, state);
 }
 async function learningGate(root, state, statePath, event, staged, home) {
+  if (state.learningRecorded || state.notificationWake) return {};
   const marker = `${statePath}.${digest(state.userEpoch ?? state.turn)}.learning-blocked`;
   const retry = await exists(marker);
-  const outcome = state.learningOutcome, frustration = staged?.decisions.slice(staged.userDecisionIndex ?? 0).some(row => row.decision.frustration?.applies);
+  const currentAssessment = staged?.userEpoch === state.userEpoch ? staged : undefined;
+  const outcome = currentAssessment?.learningOutcome ?? state.learningOutcome;
+  const frustration = currentAssessment?.decisions.slice(currentAssessment.userDecisionIndex ?? 0).some(row => row.decision.frustration?.applies);
   let reason = frustration && !outcome ? 'Frustration needs a learning outcome in this turn.' : '';
   if (outcome?.outcome === 'lesson') {
     const { absolute, owner, name } = await learningOwner(root, outcome.path, home);
@@ -129,7 +147,7 @@ async function learningGate(root, state, statePath, event, staged, home) {
     else if (!(name in baseline) && run('git', ['check-ignore', '-q', '--', name], { cwd: owner }).status === 0) reason = 'The lesson owner is ignored by Git; write the lesson in a shared file.';
   }
   if (!reason) {
-    await finishLearning(root, state, statePath, event);
+    await finishLearning(root, state, statePath, event, outcome, currentAssessment);
     if (frustration) await logHookEvent(root, { hook: 'learningGate', status: 'closed', disposition: 'outcome', retry }, event);
     return {};
   }
@@ -181,24 +199,31 @@ const overrideFor = (state, gate) => state.overrides?.epoch === state.epoch && s
 const overrideCommand = (event, state, gate) => recordCommand(event.session_id, state.turn)
   .replace('<json>', JSON.stringify({ override: { gate, reason: '<specific reason>' } }));
 function turnDecision(value, checks) {
-  if (!value || typeof value !== 'object' || Array.isArray(value)) throw new UsageError('Turn decision must be an object.');
   if (value.userCorrection !== undefined && typeof value.userCorrection !== 'boolean') throw new UsageError('userCorrection must be boolean.');
   if (value.continuation === true && Object.keys(value).every(key => ['continuation', 'userCorrection'].includes(key))) return value;
-  if (Object.keys(value).some(key => key !== 'userCorrection' && !checks.some(check => check.id === key)) || checks.some(check => !Object.hasOwn(value, check.id))) throw new UsageError(`Turn decision needs ${checks.map(check => check.id).join(', ')}; review is filled by the gate.`);
+  const unknown = Object.keys(value).find(key => key !== 'userCorrection' && !checks.some(check => check.id === key));
+  if (unknown === 'review') throw new UsageError('review is filled by the gate.');
+  if (unknown !== undefined) throw new UsageError(`Unexpected turn field: ${unknown}.`);
   for (const { id } of checks) {
     const [flag, ...reasons] = decisionFields(id), section = value[id];
-    if (!section || typeof section[flag] !== 'boolean' || Object.keys(section).some(name => ![flag, ...reasons, ...(id === 'requirements' ? ['foundation', 'screenRun'] : [])].includes(name))) throw new UsageError(`Turn ${id}.${flag} must be boolean with its declared fields.`);
+    if (!section || typeof section !== 'object' || Array.isArray(section)) throw new UsageError(`Turn ${id} must be an object.`);
+    if (typeof section[flag] !== 'boolean') throw new UsageError(`Turn ${id}.${flag} must be boolean.`);
+    const unknownField = Object.keys(section).find(name => ![flag, ...reasons, ...(id === 'requirements' ? ['foundation', 'screenRun'] : [])].includes(name));
+    if (unknownField !== undefined) throw new UsageError(`Unexpected turn field: ${id}.${unknownField}.`);
     for (const name of reasons) if ((section[flag] || name in section) && (typeof section[name] !== 'string' || /[\r\n]/.test(section[name]) || section[flag] && placeholderReason(section[name]))) throw new UsageError(`Turn ${id}.${name} needs a meaningful one-line reason.`);
   }
   return value; }
-export async function recordTurn(root, session, turn, value) { return withTurnLock(`${turnStatePath(root, session)}.lock`, async () => {
+export async function recordTurn(root, session, turn, input) { return withTurnLock(`${turnStatePath(root, session)}.lock`, async () => {
   const state = currentState(await readTurnState(root, session, turn)); turn ??= state?.turn;
   if (!state || state.turn !== turn) throw new UsageError('No matching active session and turn; use the command supplied by PreToolUse.');
-  if (value && Object.keys(value).length === 1 && (value.learning || value.override)) {
+  if (!input || typeof input !== 'object' || Array.isArray(input)) throw new UsageError('Turn decision must be an object.');
+  const { learning, ...value } = input;
+  const hasLearning = Object.hasOwn(input, 'learning');
+  const overrideOnly = Object.keys(input).length === 1 && Object.hasOwn(value, 'override');
+  if (overrideOnly) {
     const statePath = turnStatePath(root, session, state.turn === (await readTurnState(root, session))?.turn ? undefined : turn);
     const event = { session_id: session, turn_id: turn };
-    if (value.learning) return recordLearning(root, state, statePath, value.learning);
-    const { gate, reason } = value.override;
+    const { gate, reason } = value.override ?? {};
     if (!['edit', 'stop'].includes(gate) || typeof reason !== 'string' || /[\r\n]/.test(reason) || placeholderReason(reason) || ['<specific reason>', 'whatever'].includes(reason.trim().toLowerCase())) {
       throw new UsageError('An override needs gate edit or stop and a meaningful one-line reason.');
     }
@@ -211,6 +236,14 @@ export async function recordTurn(root, session, turn, value) { return withTurnLo
   }
   const { checks } = turnPolicy(await jsonFile(resolve(root, '.geppetto/config.json'), {}));
   const path = decisionPath(root, session, turn), previous = currentDecision(await jsonFile(path, null));
+  const outcome = hasLearning ? await validateLearning(root, episodeLearning(state, previous), learning) : undefined;
+  if (hasLearning && Object.keys(value).length === 0) {
+    const statePath = turnStatePath(root, session, state.turn === (await readTurnState(root, session))?.turn ? undefined : turn);
+    state.learningOutcome = outcome;
+    state.learningPendingMessage = state.pendingMessage;
+    await atomicJson(statePath, state);
+    return outcome;
+  }
   const renewed = state.epoch !== 'initial' && state.epoch !== state.userEpoch && previous !== null;
   const feedbackOnly = checks.some(check => check.id === 'feedback') && hasTurnDecision(previous, state) &&
     value?.feedback && Object.keys(value).every(key => ['feedback', 'userCorrection'].includes(key));
@@ -226,15 +259,15 @@ export async function recordTurn(root, session, turn, value) { return withTurnLo
   const foundation = requirements?.foundation;
   if (requirements?.changes && foundation === undefined) throw new UsageError('Classify requirements.foundation as false, pending, or a decision reference.');
   if (previous && previous.userEpoch === state.userEpoch && previous.value.requirements?.foundation && requirements && !foundation) {
-    throw new UsageError('Resolve the declared foundation with a recorded decision before editing.');
+    throw new UsageError('Resolve requirements.foundation with a recorded decision before editing.');
   }
   const pending = previous?.userEpoch === state.userEpoch && isPendingFoundation(previous?.value.requirements?.foundation);
   const subject = pending ? previous.value.requirements.what : requirements?.what;
-  if (pending && requirements && requirements.what !== subject) throw new UsageError('Keep the pending foundation subject when resolving it.');
+  if (pending && requirements && requirements.what !== subject) throw new UsageError('requirements.what must match the pending foundation subject.');
   if (foundation && typeof foundation === 'object' && !pendingScope(foundation)) {
     const { adr, approvedDecision } = foundation;
     if (!adrReference(adr) || !validFoundationRecord(approvedDecision, subject)) {
-      throw new UsageError('Supply an adr/ Markdown path and a complete user-approved decision record. See the Turn record reference.');
+      throw new UsageError('requirements.foundation needs an adr/ Markdown path and a complete user-approved decision record. See the Turn record reference.');
     }
     const destination = resolve(root, adr);
     await rejectSymlinks(destination);
@@ -244,12 +277,12 @@ export async function recordTurn(root, session, turn, value) { return withTurnLo
     catch (error) {
       if (error.code !== 'EEXIST') throw error;
       if (!await recordedFoundation(root, adr) || await readFile(destination, 'utf8') !== contents) {
-        throw new UsageError('The ADR path already contains another decision; choose a new path.');
+        throw new UsageError('The requirements.foundation ADR path already contains another decision; choose a new path.');
       }
     }
     requirements.foundation = adr;
   } else if (foundation !== undefined && foundation !== false && !isPendingFoundation(foundation) && !await recordedFoundation(root, foundation, pending ? subject : undefined)) {
-    throw new UsageError('Use pending, a populated foundations.<key>, or an existing project-relative Markdown decision record.');
+    throw new UsageError('requirements.foundation needs pending, a populated foundations.<key>, or an existing project-relative Markdown decision record.');
   }
   const decidedAt = new Date().toISOString(); let requestedAt = decidedAt;
   if (!feedbackOnly) {
@@ -261,7 +294,13 @@ export async function recordTurn(root, session, turn, value) { return withTurnLo
   const history = previous?.decisions ?? [];
   const retained = feedbackOnly ? history : history.filter(row => row.epoch !== state.epoch);
   const decisions = [...retained, { requestedAt, decidedAt, epoch: state.epoch, disposition: 'recorded', decision: merged }];
-  await atomicJson(path, { value: merged, epoch: state.epoch, userEpoch: state.userEpoch, userDecisionIndex: state.userDecisionIndex ?? 0, decisions }, { mode: 0o600 }); return merged;
+  const learningOutcome = outcome ?? (previous?.userEpoch === state.userEpoch &&
+    previous?.pendingMessage === state.pendingMessage ? previous?.learningOutcome : undefined);
+  await atomicJson(path, {
+    value: merged, epoch: state.epoch, userEpoch: state.userEpoch, pendingMessage: state.pendingMessage,
+    userDecisionIndex: state.userDecisionIndex ?? 0, decisions, learningOutcome,
+  }, { mode: 0o600 });
+  return merged;
 }); }
 const adrReference = reference => typeof reference === 'string' && /^(?:[\w-]+\/)*adrs?\/[\w-][\w.-]*\.md$/i.test(reference);
 const pendingScope = reference => reference && typeof reference === 'object' && Object.keys(reference).length === 1 &&
@@ -620,7 +659,8 @@ async function completionEvent(event, reviewArchive, home) {
     try { checkpoint = await messageCheckpoint(event.transcript_path ? resolve(event.cwd ?? root, event.transcript_path) : state.transcript_path, state.promptCursor); }
     catch (error) { checkpointError = error; }
   }
-  if (!state || (event.turn_id ? state.turn !== event.turn_id : kind === 'UserPromptSubmit' && !event.steering && (!checkpoint || checkpoint.userMessage))) {
+  if (!state || (event.turn_id ? state.turn !== event.turn_id : kind === 'UserPromptSubmit' && !event.steering &&
+      (!checkpoint || (checkpoint.userMessage && !completesPendingMessage(state, checkpoint))))) {
     await ignoreLocalFiles(root, ['/turns.jsonl', '/reviews.jsonl', '/hook-state/', '/hook-events.jsonl']);
     const base = gitOutput(root, ['rev-parse', 'HEAD']);
     const prior = event.turn_id ? currentDecision(await jsonFile(decisionPath(root, event.session_id, event.turn_id), null)) : null;
@@ -645,17 +685,34 @@ async function completionEvent(event, reviewArchive, home) {
       if (checkpoint.userMessage && state.initialMessagePending) {
         state.initialMessagePending = false;
         const prior = currentDecision(await jsonFile(decisionPath(root, event.session_id, state.turn), null));
-        if (!fresh && checkpoint.userMessages === 1 && !prior?.value?.continuation) checkpoint.userMessage = null;
+        if (!fresh && checkpoint.userMessages === 1 && !prior?.value?.continuation &&
+            prior?.pendingMessage === undefined && state.learningPendingMessage === undefined) checkpoint.userMessage = null;
       }
       if (!fresh && checkpoint.userMessage && state.userEpoch !== `user-${checkpoint.userMessage}`) {
-        const prior = currentDecision(await jsonFile(decisionPath(root, event.session_id, state.turn), null));
+        const path = decisionPath(root, event.session_id, state.turn);
+        const prior = currentDecision(await jsonFile(path, null));
+        const completedPendingRow = completesPendingMessage(state, checkpoint);
         state.userEpoch = `user-${checkpoint.userMessage}`; state.requirementsSince = Date.now(); state.epoch = state.userEpoch; if (context) context.epoch = state.epoch;
-        delete state.learningOutcome; delete state.learningRecorded; Object.assign(state, await learningBaselines(root, home));
+        if (!completedPendingRow || state.learningPendingMessage !== checkpoint.userPosition) delete state.learningOutcome;
+        delete state.learningPendingMessage; delete state.learningRecorded;
+        Object.assign(state, await learningBaselines(root, home));
         state.userDecisionIndex = prior?.userEpoch === state.userEpoch ? prior.userDecisionIndex : prior?.decisions.length ?? 0;
+        if (prior && completedPendingRow && prior.pendingMessage === checkpoint.userPosition) {
+          const last = prior.decisions.at(-1);
+          state.userDecisionIndex = prior.decisions.length - 1;
+          await atomicJson(path, { ...prior, userEpoch: state.userEpoch, epoch: state.epoch,
+            pendingMessage: undefined, userDecisionIndex: state.userDecisionIndex,
+            decisions: [...prior.decisions.slice(0, -1), { ...last, epoch: state.epoch }] }, { mode: 0o600 });
+        }
         await logHookEvent(root, { hook: 'turnGate', status: 'user-message', bytesRead: checkpoint.bytesRead, modelCalls: 0 }, event);
       }
-      if (JSON.stringify(checkpoint.cursor) !== JSON.stringify(state.promptCursor) || state.messageError) {
-        state.promptCursor = checkpoint.cursor; delete state.messageError; await atomicJson(statePath, state);
+      const pendingMessage = checkpoint.partial ? checkpoint.cursor.offset : undefined;
+      const notificationWake = checkpoint.notification || (!checkpoint.userMessage && state.notificationWake);
+      if (JSON.stringify(checkpoint.cursor) !== JSON.stringify(state.promptCursor) || state.messageError ||
+          state.pendingMessage !== pendingMessage || state.notificationWake !== notificationWake) {
+        state.promptCursor = checkpoint.cursor; delete state.messageError;
+        state.pendingMessage = pendingMessage; state.notificationWake = notificationWake;
+        await atomicJson(statePath, state);
       }
     }
   }

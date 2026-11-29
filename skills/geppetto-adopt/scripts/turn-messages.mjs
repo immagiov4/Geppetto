@@ -22,6 +22,7 @@ export async function messageCheckpoint(path, cursor) {
   const info = await stat(path, { bigint: true }), size = Number(info.size), identity = `${info.dev}:${info.ino}`;
   const start = cursor?.path === path && cursor.identity === identity && Number.isSafeInteger(cursor.offset) && cursor.offset >= 0 && cursor.offset <= size ? cursor.offset : 0;
   let offset = start, bytesRead = 0, pending = Buffer.alloc(0), userMessage = null, userMessages = 0;
+  let userPosition, notification = false;
   if (size > start) for await (const chunk of createReadStream(path, { start, end: size - 1 })) {
     bytesRead += chunk.length; pending = Buffer.concat([pending, chunk]); let end;
     while ((end = pending.indexOf(10)) !== -1) {
@@ -33,19 +34,30 @@ export async function messageCheckpoint(path, cursor) {
         if (record.source !== 'USER_EXPLICIT') continue;
         if (typeof record.content === 'string' && record.content.trim()) {
           userMessages++;
+          userPosition = position; notification = false;
           userMessage = createHash('sha256').update(`${path}:${identity}:${position}:${line}`).digest('hex');
         }
         continue;
       }
       const message = record.type === 'response_item' ? record.payload : record.message;
       if (!message || (message.role ?? record.type) !== 'user') continue;
+      if (record.isMeta === true) continue;
+      if (record.promptSource === 'system' ||
+          (record.entrypoint === 't3-code' && record.promptSource === 'sdk' && typeof message.content === 'string' &&
+           /^\[T3 Code: [^\r\n]+, not the user\.\]\r?\n\r?\n/.test(message.content))) {
+        notification = true;
+        continue;
+      }
       const metadata = message.internal_chat_message_metadata_passthrough?.content_item_metadata;
       if (Array.isArray(metadata) && metadata.length && !metadata.some(item => item?.provenance?.type === 'user')) continue;
       const text = typeof message.content === 'string' ? message.content.trim() : message.content?.some(block => ['text', 'input_text'].includes(block.type) && block.text?.trim());
-      if (text) { userMessages++; userMessage = createHash('sha256').update(`${path}:${identity}:${position}:${line}`).digest('hex'); }
+      if (text) {
+        userMessages++; userPosition = position; notification = false;
+        userMessage = createHash('sha256').update(`${path}:${identity}:${position}:${line}`).digest('hex');
+      }
     }
   }
-  return { cursor: { path, identity, offset }, userMessage, userMessages, bytesRead };
+  return { cursor: { path, identity, offset }, userMessage, userMessages, userPosition, notification, partial: offset < size, bytesRead };
 }
 
 /** Serialize one session's state changes and recover a verified abandoned owner. */
