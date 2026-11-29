@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import { mkdir, unlink } from 'node:fs/promises';
 import { dirname, resolve } from 'node:path';
-import { atomicJson, exists, ignoreLocalFiles, jsonFile, projectRoot } from './common.mjs';
+import { atomicJson, exists, ignoreLocalFiles, jsonFile, projectRoot, rejectSymlinks } from './common.mjs';
 import { logHookEvent } from './hook-events.mjs';
 import { messageCheckpoint, readTurnState, turnStatePath, withTurnLock } from './turn-messages.mjs';
 
@@ -82,7 +82,9 @@ const sessionStatePath = (root, sessionId) =>
 
 async function readSessionState(root, sessionId) {
   if (!sessionId) return null;
-  const state = await jsonFile(sessionStatePath(root, sessionId), null);
+  const path = sessionStatePath(root, sessionId);
+  await rejectSymlinks(path);
+  const state = await jsonFile(path, null);
   return state && typeof state === 'object' && !Array.isArray(state) ? state : null;
 }
 

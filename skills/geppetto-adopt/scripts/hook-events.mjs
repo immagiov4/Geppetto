@@ -1,5 +1,5 @@
 import { resolve, relative } from 'node:path';
-import { appendRecord, projectRoot, userHome, contained, exists } from './common.mjs';
+import { appendRecord, projectRoot, remapProjectAlias, userHome, contained, exists } from './common.mjs';
 import { isWeeklyReport } from './weekly-report.mjs';
 import { memorySettings } from './memory-config.mjs';
 import { commandArgs, commandSegments, toolName, toolCommand } from './turn-checks.mjs';
@@ -21,8 +21,10 @@ export async function logReads(event, { home = userHome(), readRoot, reference }
   const root = await projectRoot(event.cwd ?? '.'), memory = await memorySettings(root, home), input = event.tool_input; const command = toolCommand(event), direct = /^(read|read_file|read_text_file)$/i.test(toolName(event)); const readCommands = (command.match(/(?:[^"';&|\r\n]|"(?:\\.|[^"\\])*"|'[^']*')+/g) ?? []).filter(part => /^\s*(?:Get-Content|cat|type|sed|rg)\b/i.test(part) && !/^\s*rg\s+--files\b/.test(part)).join('\n'); const names = direct ? [input?.file_path ?? input?.path ?? input?.Path] : /(?:^|[;|\n])\s*(?:Get-Content|cat|type|sed|rg)\b/i.test(command) ? [...readCommands.matchAll(/"([^"\r\n]+\.md)"|'([^'\r\n]+\.md)'|([^\s"';|]+\.md)\b/gi)].map(match => match[1] ?? match[2] ?? match[3]) : [];
   const reportArguments = direct ? null : reportFileArguments(command);
   for (const name of new Set(names.filter(name => typeof name === 'string' && !name.includes('$')))) {
-    const path = resolve(input?.workdir ?? input?.cwd ?? event.cwd ?? root, name), sourcePath = readRoot && contained(readRoot, path) ? resolve(root, relative(readRoot, path)) : path;
-    const kind = readKind(sourcePath, memory, root);
+    const baseCwd = input?.workdir ?? input?.cwd ?? event.cwd ?? root;
+    const path = remapProjectAlias(root, baseCwd, resolve(baseCwd, name)), sourcePath = readRoot && contained(readRoot, path) ? resolve(root, relative(readRoot, path)) : path;
+    const canonicalMemory = memory?.localPath ? { ...memory, localPath: remapProjectAlias(root, baseCwd, memory.localPath) } : memory;
+    const kind = readKind(sourcePath, canonicalMemory, root);
     if (kind === 'weekly-report' && (reportArguments && !reportArguments.has(name) || !await exists(sourcePath))) continue;
     if (kind) await appendRecord(root, 'reads', { ts: new Date().toISOString(), session: event.session_id, kind, path: sourcePath, ...(sourcePath !== path && { readPath: path, reference }) });
   }

@@ -11,7 +11,7 @@ import { completedReviewSession, reviewMaterialSeal } from './review-evidence.mj
 import { fileURLToPath } from 'node:url';
 import { tmpdir } from 'node:os';
 import { spawn } from 'node:child_process';
-import { cli, isMain, hookMain, run, UsageError, projectRoot, userHome, jsonFile, atomicJson, ignoreLocalFiles, gitOutput, reviewGateDefaults, parseArgs, claimFile, appendRecord, recordContext, exists, contained, rejectSymlinks } from './common.mjs';
+import { cli, isMain, hookMain, run, UsageError, projectRoot, remapProjectAlias, userHome, jsonFile, atomicJson, ignoreLocalFiles, gitOutput, reviewGateDefaults, parseArgs, claimFile, appendRecord, recordContext, exists, contained, rejectSymlinks } from './common.mjs';
 import { messageCheckpoint, withTurnLock, turnStatePath, readTurnState, decisionPath, currentDecision } from './turn-messages.mjs';
 import { logHookEvent, logReads } from './hook-events.mjs';
 import { compileIntegrations } from './maintenance.mjs';
@@ -236,7 +236,7 @@ function withinPendingScope(root, event, scope) {
   const targets = move.length === 2 ? move : typeof path === 'string' ? [path] : typeof patch === 'string'
     ? [...patch.matchAll(/^\*\*\* (?:Add File|Delete File|Update File|Move to): (.+)$/gm)].map(match => match[1]) : [];
   return targets.length === 0 || targets.some(target => {
-    const absolute = resolve(event.cwd ?? root, target);
+    const absolute = remapProjectAlias(root, event.cwd, resolve(event.cwd ?? root, target));
     return contained(root, absolute) && scope.some(glob => matchesGlob(relative(root, absolute).replaceAll('\\', '/'), glob));
   });
 }
