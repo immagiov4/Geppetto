@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.29.5
+
+- Divide the Windows Node 24 pull-request tests between two jobs. Main and version tags run the full Windows and Linux matrix, and each job reports its result even when another fails.
+- Wait for the interrupted review fixture's worker threads to finish writing diagnostics before cleanup.
+
 ## 0.29.4
 
 - Run parser and diagnostic tables in process, with end-to-end tests for the hook and CLI paths.
