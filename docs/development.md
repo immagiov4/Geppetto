@@ -23,8 +23,8 @@ Package checks validate skill metadata, inventory and links. Review explains gro
 Shell behaviour fixtures also require Git, Python and ripgrep; CI installs ripgrep explicitly and uses the runners' Git and Python.
 
 Every change to shipped files in `skills/`, `plugin.json`, `hooks.json`, `hooks/`, `.claude-plugin/`, `.codex-plugin/` or `.agents/plugins/` reaching main carries a version bump.
-Keep the same version in `package.json`, `plugin.json`, `.claude-plugin/plugin.json`, `.claude-plugin/marketplace.json`, `.codex-plugin/plugin.json` and `.agents/plugins/marketplace.json`.
-Use a patch for fixes and a minor version for new or removed behaviour; run `node scripts/bump-version.mjs <x.y.z>`.
+Keep the same version in `package.json`, `plugin.json`, `.claude-plugin/plugin.json`, `.claude-plugin/marketplace.json`, `.codex-plugin/plugin.json` and `.agents/plugins/marketplace.json`, and add a non-empty `## <x.y.z>` section in `CHANGELOG.md`.
+Use a patch for fixes and a minor version for new or removed behaviour; run `node scripts/bump-version.mjs <x.y.z>`. Both `scripts/check-skills.mjs` (`npm run check` / CI) and `scripts/check-version.mjs` (commit and push hooks) verify manifest agreement and the matching `CHANGELOG.md` heading (improves: missing changelog entries per versioned release; may worsen: minor test-fixture and release-commit overhead).
 
 ## Observability
 

@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.29.1
+
+- Resolve Windows root junction workspaces consistently across `projectRoot`, turn-message discovery and hook-state checks, fixing Antigravity and Codex hook attribution when a repository is opened through a junction path.
+- Migration: update installed plugins (`claude`, `codex`, `antigravity`) and reapprove Codex hooks if `install.mjs --check-update` reports updated hook scripts.
+
 ## 0.29.0
 
 - Run two complementary discovery waves in both review profiles. The second wave uses uncovered hunks across files and a static map of callers and state references to find defects missed in the first wave.
