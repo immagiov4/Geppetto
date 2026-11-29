@@ -1,9 +1,9 @@
-import { readFile, lstat, mkdir, rename, writeFile, appendFile, open, unlink } from 'node:fs/promises';
+import { readFile, lstat, mkdir, rename, writeFile, appendFile, open, unlink, realpath } from 'node:fs/promises';
 import { dirname, resolve, relative, isAbsolute } from 'node:path';
 import { homedir, hostname } from 'node:os';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { pathToFileURL } from 'node:url';
-import { readFileSync, readdirSync } from 'node:fs';
+import { readFileSync, readdirSync, realpathSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
 import { validateTurnPolicy, defaultTurnChecks } from './turn-checks.mjs';
 import { projectDataPath } from './project-records.mjs';
@@ -52,9 +52,31 @@ export async function exists(path) { try { await lstat(path); return true; } cat
 export async function projectRoot(cwd) {
   // The home directory's .geppetto/ holds user-level config, so it never marks a project root.
   const home = resolve(userHome());
-  for (let root = resolve(cwd); ; root = dirname(root)) {
-    if ((root !== home && await exists(resolve(root, '.geppetto/config.json'))) || await exists(resolve(root, '.git'))) return root;
-    if (root === home || dirname(root) === root) return resolve(cwd);
+  const realHome = await realpath(home).catch(() => home);
+  const start = resolve(cwd);
+  for (let root = start; ; root = dirname(root)) {
+    const hasGit = await exists(resolve(root, '.git'));
+    const hasConfig = root !== home && await exists(resolve(root, '.geppetto/config.json'));
+    if (hasGit || hasConfig) {
+      const canonical = await realpath(root).catch(() => root);
+      if (hasGit || canonical !== realHome) return canonical;
+    }
+    if (root === home || dirname(root) === root) return start;
+  }
+}
+const samePath = (a, b) =>
+  process.platform === 'win32' ? a.toLowerCase() === b.toLowerCase() : a === b;
+export function remapProjectAlias(root, cwd, path) {
+  const canonicalRoot = resolve(root), absolute = resolve(path);
+  if (contained(canonicalRoot, absolute) || !cwd) return absolute;
+  const resolveReal = realpathSync.native ?? realpathSync;
+  for (let candidate = resolve(cwd); ; candidate = dirname(candidate)) {
+    try {
+      if (samePath(resolveReal(candidate), canonicalRoot)) {
+        return contained(candidate, absolute) ? resolve(canonicalRoot, relative(candidate, absolute)) : absolute;
+      }
+    } catch { /* ignore unreadable ancestor */ }
+    if (dirname(candidate) === candidate) return absolute;
   }
 }
 export async function jsonFile(path, fallback) {
@@ -115,6 +137,7 @@ export function foundationReport(config) {
 export const defaultConfig = () => ({ version: 1, docs: { root: 'docs', style: 'project', referenceRepo: null }, sections: { pr: [], featureDocs: ['Observability'], optional: ['Verification'] }, review: { engine: 'code-review' }, unitCoverage: 'behaviour', packs: [], pillars: {}, foundations: { documentation: null, observability: null }, categories: structuredClone(learningDefaults.categories), turnChecks: structuredClone(defaultTurnChecks), hooks: { reviewGate: { ...reviewGateDefaults }, learnNudge: { ...learnNudgeDefaults }, signalLearning: signalLearningDefaults() } });
 export async function ignoreLocalFiles(project, paths) {
   const ignorePath = resolve(project, '.geppetto/.gitignore'); for (const path of [dirname(ignorePath), ignorePath]) await rejectSymlinks(path, { ancestors: false });
+  if (paths.includes('/hook-state/')) await rejectSymlinks(resolve(project, '.geppetto/hook-state'));
   await mkdir(dirname(ignorePath), { recursive: true });
   let ignored = ''; try { ignored = await readFile(ignorePath, 'utf8'); } catch (error) { if (error.code !== 'ENOENT') throw error; }
   const lines = ignored.split(/\r?\n/);

@@ -1,7 +1,7 @@
 import { mkdir, unlink } from 'node:fs/promises';
 import { resolve } from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
-import { cli, isMain, hookMain, UsageError, projectRoot, userHome, jsonFile, atomicJson, ignoreLocalFiles, contained, claimFile } from './common.mjs';
+import { cli, isMain, hookMain, UsageError, projectRoot, remapProjectAlias, userHome, jsonFile, atomicJson, ignoreLocalFiles, contained, claimFile } from './common.mjs';
 import { memorySettings } from './memory-config.mjs';
 import { logHookEvent } from './hook-events.mjs';
 import { redact } from './signal.mjs';
@@ -35,9 +35,10 @@ export async function nativeMemoryEvent(event, { home = userHome() } = {}) {
   const shared = await jsonFile(resolve(project, '.claude/settings.json'), {});
   const local = await jsonFile(resolve(project, '.claude/settings.local.json'), {});
   const native = local.autoMemoryDirectory ?? shared.autoMemoryDirectory ?? user.autoMemoryDirectory;
-  const directory = native ? resolve(/^~[\\/]/.test(native) ? home : project, native.replace(/^~[\\/]/, '')) : null;
+  const rawDirectory = native ? resolve(/^~[\\/]/.test(native) ? home : project, native.replace(/^~[\\/]/, '')) : null;
+  const directory = rawDirectory ? remapProjectAlias(project, event.cwd, rawDirectory) : null;
   const codex = resolve(process.env.CODEX_HOME || resolve(home, '.codex'), 'memories');
-  const touched = paths.map(path => resolve(event.cwd ?? project, path)).filter(path => contained(codex, path) || directory && contained(directory, path) || /\/\.claude\/projects\/[^/]+\/memory\//.test(path.replaceAll('\\', '/')));
+  const touched = paths.map(path => remapProjectAlias(project, event.cwd, resolve(event.cwd ?? project, path))).filter(path => contained(codex, path) || directory && contained(directory, path) || /\/\.claude\/projects\/[^/]+\/memory\//.test(path.replaceAll('\\', '/')));
   if (!touched.length) return {};
   const turn = event.turn_id ?? (await jsonFile(turnPath, {})).turn ?? 'session';
   const marker = resolve(state, `native-${createHash('sha256').update(turn).digest('hex')}`);

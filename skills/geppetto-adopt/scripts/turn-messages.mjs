@@ -1,7 +1,7 @@
 import { createReadStream } from 'node:fs';
 import { stat } from 'node:fs/promises';
-import { resolve } from 'node:path';
-import { jsonFile, userHome } from './common.mjs';
+import { dirname, resolve } from 'node:path';
+import { jsonFile, rejectSymlinks, userHome } from './common.mjs';
 import { withLocalLock } from './local-lock.mjs';
 import { recordLockRecovery } from './health.mjs';
 import { randomUUID, createHash } from 'node:crypto';
@@ -10,7 +10,9 @@ import { randomUUID, createHash } from 'node:crypto';
 const digest = text => createHash('sha256').update(text).digest('hex'); export const decisionPath = (root, session, turn) => resolve(root, '.geppetto/hook-state', `decision-${digest(session)}-${digest(turn)}.json`);
 export const currentDecision = decision => decision && typeof decision.epoch === 'string' && decision.value && Array.isArray(decision.decisions) && decision.decisions.length ? decision : null; export const turnStatePath = (root, session, turn) => resolve(root, '.geppetto/hook-state', `review-turn-${digest(session)}${turn ? '-' + digest(turn) : ''}.json`);
 export async function readTurnState(root, session, turn) {
-  const active = await jsonFile(turnStatePath(root, session), null);
+  const activePath = turnStatePath(root, session);
+  await rejectSymlinks(activePath);
+  const active = await jsonFile(activePath, null);
   return !turn || active?.turn === turn ? active : jsonFile(turnStatePath(root, session, turn), null);
 }
 
@@ -47,7 +49,8 @@ export async function messageCheckpoint(path, cursor) {
 }
 
 /** Serialize one session's state changes and recover a verified abandoned owner. */
-export function withTurnLock(path, action, { home = userHome(), now = Date.now } = {}) {
+export async function withTurnLock(path, action, { home = userHome(), now = Date.now } = {}) {
+  await rejectSymlinks(dirname(path));
   return withLocalLock(path, action, { wait: true, now, onRecovery: healed => recordLockRecovery(home, 'lock:turn', 'an abandoned turn lock', now(), healed).catch(() => {
     console.error('Geppetto could not record the abandoned turn lock recovery attempt.');
   }) });

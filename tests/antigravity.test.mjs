@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { readFileSync, existsSync, appendFileSync, readdirSync, rmSync, mkdirSync, writeFileSync } from 'node:fs';
+import { readFileSync, existsSync, appendFileSync, readdirSync, rmSync, mkdirSync, writeFileSync, symlinkSync } from 'node:fs';
 import { delimiter, resolve } from 'node:path';
 import { repo, fixture, put, get, git, invoke, config, restoreEnv } from './helpers.mjs';
 
@@ -838,4 +838,174 @@ test('machine.mjs, maintenance.mjs, audit.mjs and update-check.mjs handle Antigr
     globalThis.fetch = originalFetch;
     console.log = originalLog;
   }
+});
+
+test('Antigravity hooks enforce turn, foundation, and review gates when workspace is opened through a root junction/symlink', t => {
+  const realRoot = fixture(t);
+  const home = fixture(t);
+  const alias = resolve(home, 'workspace-link');
+  initRepo(realRoot, { 'src/app.js': 'export const x = 1;\n' });
+  put(realRoot, '.geppetto/config.json', {
+    ...config(),
+    foundations: { documentation: 'docs/README.md', observability: 'PR Observability' },
+    hooks: {
+      ...config().hooks,
+      learnNudge: { enabled: false, benchmark: null },
+      signalLearning: { enabled: false, benchmark: null },
+    },
+  });
+  symlinkSync(realRoot, alias, process.platform === 'win32' ? 'junction' : 'dir');
+
+  const transcript = resolve(home, 'transcript.jsonl');
+  writeFileSync(transcript, JSON.stringify({
+    step_index: 0, source: 'USER_EXPLICIT', type: 'USER_INPUT', status: 'DONE',
+    content: '<USER_REQUEST>\nUpdate app.js\n</USER_REQUEST>',
+  }) + '\n');
+
+  const sid = 'ag-junction-root';
+  let res = agHook(alias, {
+    hookEventName: 'PreInvocation',
+    conversationId: sid,
+    transcriptPath: transcript,
+    invocationNum: 1,
+    lastUserInput: 'Update app.js',
+  }, { home });
+  assert.equal(res.status, 0, res.stderr);
+
+  // Unrecorded edit_file through the root junction must be denied, not fail-open.
+  res = agHook(alias, {
+    hookEventName: 'PreToolUse',
+    conversationId: sid,
+    transcriptPath: transcript,
+    toolCall: { id: 'j1', name: 'edit_file', args: { Path: resolve(alias, 'src/app.js') } },
+  }, { home });
+  assert.equal(res.status, 0, res.stderr);
+  assert.equal(JSON.parse(res.stdout).decision, 'deny');
+  assert.match(JSON.parse(res.stdout).reason, /--record-turn/);
+
+  // Pending foundation scope must still block alias-prefixed file paths.
+  let rec = invoke('hook.mjs', ['--record-turn', JSON.stringify({
+    requirements: { changes: true, what: 'Change app.js contract', foundation: { pending: ['src/**'] } },
+    feedback: { applies: false },
+    frustration: { applies: false },
+  }), '--session', sid], { cwd: alias, home });
+  assert.equal(rec.status, 0, rec.stderr);
+
+  res = agHook(alias, {
+    hookEventName: 'PreToolUse',
+    conversationId: sid,
+    transcriptPath: transcript,
+    toolCall: { id: 'j2', name: 'edit_file', args: { Path: resolve(alias, 'src/app.js') } },
+  }, { home });
+  assert.equal(res.status, 0, res.stderr);
+  assert.equal(JSON.parse(res.stdout).decision, 'deny');
+
+  // Unrelated path outside the pending foundation scope is allowed even through the root junction.
+  res = agHook(alias, {
+    hookEventName: 'PreToolUse',
+    conversationId: sid,
+    transcriptPath: transcript,
+    toolCall: { id: 'j2b', name: 'edit_file', args: { Path: resolve(alias, 'README.md') } },
+  }, { home });
+  assert.equal(res.status, 0, res.stderr);
+  assert.deepEqual(JSON.parse(res.stdout), { decision: 'allow' });
+
+  // Resolve the foundation with an ADR written through the junction, verify src/app.js is now allowed,
+  // then make >=30-line source edit and check Stop review gate.
+  const approvedDecision = [
+    '# App Contract',
+    '## Subject',
+    'Change app.js contract',
+    '## Approval',
+    'Approved by maintainer in chat.',
+    '## Decision',
+    'Keep exported constants typed cleanly.',
+    '## Alternatives',
+    '### Option A',
+    '- Pros: Simple and direct.',
+    '- Cons: Less flexible.',
+    '- Risks: Minor refactor later.',
+    '### Option B',
+    '- Pros: More abstract.',
+    '- Cons: Extra indirection.',
+    '- Risks: Unnecessary complexity.',
+    '## Assumption',
+    'Callers import named constants directly.',
+    '## Inspectability',
+    'Unit tests assert exported values.',
+  ].join('\n');
+  rec = invoke('hook.mjs', ['--record-turn', JSON.stringify({
+    requirements: {
+      changes: true,
+      what: 'Change app.js contract',
+      foundation: { adr: 'adr/001-app.md', approvedDecision },
+    },
+    feedback: { applies: false },
+    frustration: { applies: false },
+  }), '--session', sid], { cwd: alias, home });
+  assert.equal(rec.status, 0, rec.stderr);
+
+  res = agHook(alias, {
+    hookEventName: 'PreToolUse',
+    conversationId: sid,
+    transcriptPath: transcript,
+    toolCall: { id: 'j3', name: 'edit_file', args: { Path: resolve(alias, 'src/app.js') } },
+  }, { home });
+  assert.equal(res.status, 0, res.stderr);
+  assert.deepEqual(JSON.parse(res.stdout), { decision: 'allow' });
+
+  // Internal symlinks inside the project (linked ADR and linked hook-state) must remain rejected.
+  const outside = fixture(t);
+  put(outside, 'secret.md', 'outside');
+  mkdirSync(resolve(realRoot, 'adr'), { recursive: true });
+  symlinkSync(outside, resolve(realRoot, 'adr/linked'), process.platform === 'win32' ? 'junction' : 'dir');
+  const linkedAdr = invoke('hook.mjs', ['--record-turn', JSON.stringify({
+    requirements: { changes: true, what: 'Change app.js contract', foundation: 'adr/linked/secret.md' },
+    feedback: { applies: false },
+    frustration: { applies: false },
+  }), '--session', sid], { cwd: alias, home });
+  assert.notEqual(linkedAdr.status, 0, 'Internal symlink inside project must remain rejected');
+  rmSync(resolve(realRoot, 'adr/linked'), { recursive: true, force: true });
+
+  put(realRoot, 'src/app.js', Array.from({ length: 40 }, (_, i) => `export const v${i} = ${i};\n`).join(''));
+  res = agHook(alias, {
+    hookEventName: 'Stop',
+    conversationId: sid,
+    transcriptPath: transcript,
+    terminationReason: 'NO_TOOL_CALL',
+  }, { home });
+  assert.equal(res.status, 0, res.stderr);
+  assert.equal(JSON.parse(res.stdout).decision, 'continue');
+  assert.match(JSON.parse(res.stdout).reason, /independent review/);
+
+  const events = get(realRoot, '.git/geppetto/hook-events.jsonl').trim().split('\n').map(JSON.parse);
+  const errors = events.filter(e => e.status === 'error');
+  assert.deepEqual(errors, [], `Unexpected hook errors: ${JSON.stringify(errors)}`);
+
+  // An internal directory symlink inside the checkout must not escape checkout discovery.
+  const outsideDir = fixture(t);
+  symlinkSync(outsideDir, resolve(realRoot, 'linked-outside'), process.platform === 'win32' ? 'junction' : 'dir');
+  const escapedEdit = agHook(resolve(realRoot, 'linked-outside'), {
+    hookEventName: 'PreToolUse',
+    conversationId: 'ag-internal-dir-link',
+    toolCall: { id: 'esc1', name: 'edit_file', args: { Path: resolve(realRoot, 'src/app.js') } },
+  }, { home });
+  assert.equal(escapedEdit.status, 0, escapedEdit.stderr);
+  assert.equal(JSON.parse(escapedEdit.stdout).decision, 'deny');
+
+  // An internal .geppetto/hook-state symlink must never persist state into an outside target.
+  const linkedRepo = fixture(t);
+  const linkedAlias = resolve(home, 'linked-hook-state-alias');
+  const externalState = fixture(t);
+  initRepo(linkedRepo, { 'src/app.js': 'export const y = 1;\n' });
+  put(linkedRepo, '.geppetto/config.json', config());
+  symlinkSync(externalState, resolve(linkedRepo, '.geppetto/hook-state'), process.platform === 'win32' ? 'junction' : 'dir');
+  symlinkSync(linkedRepo, linkedAlias, process.platform === 'win32' ? 'junction' : 'dir');
+  agHook(linkedAlias, {
+    hookEventName: 'PreInvocation',
+    conversationId: 'ag-linked-state',
+    invocationNum: 0,
+    lastUserInput: 'Test linked state',
+  }, { home });
+  assert.deepEqual(readdirSync(externalState), [], 'Linked .geppetto/hook-state must not receive state writes');
 });
