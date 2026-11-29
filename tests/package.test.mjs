@@ -48,7 +48,9 @@ test('PR workflow reacts to body edits and runs the trusted base gate without in
 });
 
 test('package checks run for pull requests and only main-branch pushes', () => {
-  const workflow = readFileSync(resolve(repo, '.github/workflows/package-ci.yml'), 'utf8');
-  assert.match(workflow, /^  pull_request:\r?$/m);
-  assert.match(workflow, /^  push:\r?\n    branches: \[main\]\r?$/m);
+  const workflow = readFileSync(resolve(repo, '.github/workflows/package-ci.yml'), 'utf8').replaceAll('\r\n', '\n');
+  const events = workflow.match(/^on:\n((?: +[^\n]*\n|\n)*)/m)?.[1] ?? '';
+  assert.match(events, /^  pull_request:$/m);
+  const pushes = [...events.matchAll(/^  push:([^\n]*)\n((?:    [^\n]*\n|\n)*)/gm)];
+  assert.deepEqual(pushes.map(([, value, filters]) => [value.trim(), filters.trim()]), [['', 'branches: [main]']]);
 });

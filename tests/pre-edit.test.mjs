@@ -160,10 +160,14 @@ test('bare Stop and edit-free turns never request or persist a decision', async 
   assert.deepEqual(await send('Stop'), {}); assert.equal(existsSync(projectDataPath(cwd, 'turns.jsonl')), false);
 });
 test('native file writes gate, while shell reads and recording commands remain available', async t => {
-  const { send } = project(t);
-  for (const [tool_name, tool_input] of [['Write', {}], ['MultiEdit', {}], ['functions.apply_patch', '*** Begin Patch'], ['mcp__filesystem__write_file', {}], ['mcp.filesystem.edit_file', {}]]) {
-    assert.ok(denied(await send('PreToolUse', { tool_name, tool_input })), JSON.stringify(tool_input));
+  const { cwd, send } = project(t);
+  const writes = [['Write', {}], ['MultiEdit', {}], ['functions.apply_patch', '*** Begin Patch'], ['mcp__filesystem__write_file', {}], ['mcp.filesystem.edit_file', {}]];
+  for (const [tool_name, tool_input] of writes) {
+    assert.ok(denied(await send('PreToolUse', { session_id: tool_name, tool_name, tool_input })), tool_name);
   }
+  const events = get(cwd, projectDataPath(cwd, 'hook-events.jsonl')).trim().split('\n').map(JSON.parse);
+  assert.deepEqual(events.filter(row => row.hook === 'turnGate' && row.disposition === 'denied')
+    .map(row => [row.sessionId, row.retry]), writes.map(([tool_name]) => [tool_name, false]));
   for (const command of ['node hook.mjs --record-turn - --session session', 'echo "x > y"', 'rg "Set-Content" .', 'rg "writeFileSync" .', 'gh run view 42 2>&1']) assert.deepEqual(await send('PreToolUse', { tool_name: 'Bash', tool_input: { command } }), {});
 });
 
