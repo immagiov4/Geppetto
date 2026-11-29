@@ -7,6 +7,7 @@ import { fixture, put, get, git, invoke, config, restoreEnv } from './helpers.mj
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { handleEvent } from '../skills/geppetto-adopt/scripts/hook.mjs';
+import { reviewResult, turnPolicy } from '../skills/geppetto-adopt/scripts/turn-checks.mjs';
 const decision = { requirements: { changes: false }, feedback: { applies: false }, frustration: { applies: false } };
 function project(t, settings = {}, nested = false) {
   const root = fixture(t), home = fixture(t), cwd = nested ? resolve(root, 'app') : root;
@@ -72,15 +73,13 @@ test('F2: shell effects on clean, dirty, untracked and staged paths leave reads 
 });
 const feedbackObserved = cwd => get(cwd, projectDataPath(cwd, 'hook-events.jsonl')).trim().split('\n').map(JSON.parse)
   .some(row => row.status === 'feedback-result');
-test('F3: gh review intent survives options and positional argument placement', async t => {
+const defaultReviewPolicy = turnPolicy({});
+test('F3: gh review intent survives options and positional argument placement', () => {
   for (const command of ['gh api --method GET repos/o/r/pulls/12/comments', 'gh api -H "Accept: application/vnd.github+json" repos/o/r/pulls/12/comments', 'gh --repo o/r pr view 12 --comments', 'gh -R o/r pr checks 12', 'gh api --hostname github.com --jq . repos/o/r/pulls/12/reviews', 'gh api --preview fixture repos/o/r/pulls/12/comments', 'gh pr view --repo=o/r --comments=true 12', 'gh run view --job 1 12 --log-failed']) {
-    const { cwd, send, edit, record } = project(t); await send('UserPromptSubmit'); assert.equal(record(decision).status, 0);
-    await send('PostToolUse', { tool_name: 'Bash', tool_input: { command } });
-    assert.deepEqual(await edit(), {});
-    assert.ok(feedbackObserved(cwd), command);
+    assert.equal(reviewResult({ tool_name: 'Bash', tool_input: { command } }, defaultReviewPolicy), true, command);
   }
 });
-test('N1: each shell command owns its review flags and help request', async t => {
+test('N1: each shell command owns its review flags and help request', () => {
   for (const separator of [';', '&&', '||', '|', '\n', '\r\n']) {
     for (const [left, right, expected] of [
       ['gh pr view 12', 'echo --comments', false],
@@ -91,13 +90,11 @@ test('N1: each shell command owns its review flags and help request', async t =>
       ['echo done', 'gh pr view 12 --comments --help', false],
     ]) {
       const command = `${left}${separator}${right}`;
-      const { cwd, send, record } = project(t); await send('UserPromptSubmit'); assert.equal(record(decision).status, 0);
-      await send('PostToolUse', { tool_name: 'Bash', tool_input: { command } });
-      assert.equal(feedbackObserved(cwd), expected, command);
+      assert.equal(reviewResult({ tool_name: 'Bash', tool_input: { command } }, defaultReviewPolicy), expected, command);
     }
   }
 });
-test('N1: quoted separators stay within arguments and pipelines retain review intent', async t => {
+test('N1: quoted separators stay within arguments and pipelines retain review intent', () => {
   for (const [command, expected] of [
     ['echo "unrelated; gh pr view 12 --comments"', false],
     ["echo 'unrelated && gh pr view 12 --comments'", false],
@@ -109,9 +106,7 @@ test('N1: quoted separators stay within arguments and pipelines retain review in
     ['echo --help;python skills/code-review/scripts/run_review.py', true],
     ['python skills/code-review/scripts/run_review.py --help;echo done', false],
   ]) {
-    const { cwd, send, record } = project(t); await send('UserPromptSubmit'); assert.equal(record(decision).status, 0);
-    await send('PostToolUse', { tool_name: 'exec_command', tool_input: { cmd: command } });
-    assert.equal(feedbackObserved(cwd), expected, command);
+    assert.equal(reviewResult({ tool_name: 'exec_command', tool_input: { cmd: command } }, defaultReviewPolicy), expected, command);
   }
 });
 test('N2: nested project shell observation resolves dirty paths from the Git root and excludes siblings', async t => {
@@ -135,10 +130,9 @@ test('N2: nested project shell observation resolves dirty paths from the Git roo
     if (mode !== 'sibling') { assert.equal(record(decision).status, 0); await send('PostToolUse', event); assert.deepEqual(await send('PreToolUse', read), {}); }
   }
 });
-test('F4: help and unrelated gh reads preserve the decision', async t => {
+test('F4: help and unrelated gh reads have no review intent', () => {
   for (const command of ['gh pr view --comments --help', 'gh api repos/o/r/pulls/12/comments --help', 'gh run view --log-failed --help', 'gh pr checks -h', 'python skills/code-review/scripts/run_review.py --help', 'py skills/code-review/scripts/run_review.py -h', 'gh pr view 12 --comments=false', 'gh api repos/o/r/issues/12/comments', 'echo "gh pr view --comments"', 'gh api -H "repos/o/r/pulls/12/comments" repos/o/r/issues/12/comments']) {
-    const { send, edit, record } = project(t); await send('UserPromptSubmit'); assert.equal(record(decision).status, 0);
-    await send('PostToolUse', { tool_name: 'Bash', tool_input: { command } }); assert.deepEqual(await edit(), {}, command);
+    assert.equal(reviewResult({ tool_name: 'Bash', tool_input: { command } }, defaultReviewPolicy), false, command);
   }
 });
 test('F5: 0.3.1 active state starts fresh and records the upgraded turn', async t => {
@@ -166,10 +160,10 @@ test('bare Stop and edit-free turns never request or persist a decision', async 
   assert.deepEqual(await send('Stop'), {}); assert.equal(existsSync(projectDataPath(cwd, 'turns.jsonl')), false);
 });
 test('native file writes gate, while shell reads and recording commands remain available', async t => {
-  for (const [tool_name, tool_input] of [['Write', {}], ['MultiEdit', {}], ['functions.apply_patch', '*** Begin Patch'], ['mcp__filesystem__write_file', {}], ['mcp.filesystem.edit_file', {}]]) {
-    const { send } = project(t); assert.ok(denied(await send('PreToolUse', { tool_name, tool_input })), JSON.stringify(tool_input));
-  }
   const { send } = project(t);
+  for (const [tool_name, tool_input] of [['Write', {}], ['MultiEdit', {}], ['functions.apply_patch', '*** Begin Patch'], ['mcp__filesystem__write_file', {}], ['mcp.filesystem.edit_file', {}]]) {
+    assert.ok(denied(await send('PreToolUse', { tool_name, tool_input })), JSON.stringify(tool_input));
+  }
   for (const command of ['node hook.mjs --record-turn - --session session', 'echo "x > y"', 'rg "Set-Content" .', 'rg "writeFileSync" .', 'gh run view 42 2>&1']) assert.deepEqual(await send('PreToolUse', { tool_name: 'Bash', tool_input: { command } }), {});
 });
 
@@ -211,17 +205,23 @@ test('invalid and duplicate check definitions fail at the configuration boundary
 });
 test('review results are observable once and preserve the current decision', async t => {
   for (const [tool_name, command] of [['Bash', 'gh api repos/o/r/pulls/12/comments'], ['exec_command', 'gh api repos/o/r/pulls/12/reviews --paginate'], ['Bash', 'gh pr view 12 --comments'], ['Bash', 'python skills/code-review/scripts/run_review.py --base HEAD'], ['wait_agent', null], ['Bash', 'gh run view 12 --log-failed']]) {
-    const { cwd, send, edit, record, rows } = project(t); await send('UserPromptSubmit'); assert.equal(record(decision).status, 0); await edit();
-    const event = { tool_name, tool_input: command ? { command } : {}, tool_use_id: 'review-result' };
-    await send('PostToolUse', event); assert.deepEqual(await edit(), {}, command ?? tool_name);
-    await send('PostToolUse', event); assert.deepEqual(await edit(), {}); await send('Stop');
-    assert.equal(rows()[0].decisions.length, 1);
-    const events = get(cwd, projectDataPath(cwd, 'hook-events.jsonl')).trim().split('\n').map(JSON.parse);
-    assert.equal(events.filter(row => row.status === 'feedback-result').length, 1);
+    assert.equal(reviewResult({ tool_name, tool_input: command ? { command } : {} }, defaultReviewPolicy), true, command ?? tool_name);
   }
-  const { send, edit, record } = project(t); await send('UserPromptSubmit'); record(decision);
-  for (const command of ['gh api repos/o/r/issues/12/comments', 'gh pr view 12 --json body', 'echo "gh pr view --comments"', 'git diff', 'gh run view 12 --json conclusion']) await send('PostToolUse', { tool_name: 'Bash', tool_input: { command } });
+  const { cwd, send, edit, record, rows } = project(t);
+  await send('UserPromptSubmit'); assert.equal(record(decision).status, 0);
+  await edit();
+  for (const command of ['gh api repos/o/r/issues/12/comments', 'gh pr view 12 --json body', 'echo "gh pr view --comments"', 'git diff', 'gh run view 12 --json conclusion']) {
+    assert.equal(reviewResult({ tool_name: 'Bash', tool_input: { command } }, defaultReviewPolicy), false, command);
+  }
+  await send('PostToolUse', { tool_name: 'Bash', tool_input: { command: 'gh pr view --comments --help' } });
+  assert.equal(feedbackObserved(cwd), false);
   assert.deepEqual(await edit(), {});
+  const event = { tool_name: 'Bash', tool_input: { command: 'gh pr view --repo=o/r --comments=true 12; echo --help' }, tool_use_id: 'review-result' };
+  await send('PostToolUse', event); assert.deepEqual(await edit(), {});
+  await send('PostToolUse', event); assert.deepEqual(await edit(), {}); await send('Stop');
+  assert.equal(rows()[0].decisions.length, 1);
+  const events = get(cwd, projectDataPath(cwd, 'hook-events.jsonl')).trim().split('\n').map(JSON.parse);
+  assert.equal(events.filter(row => row.status === 'feedback-result').length, 1);
 });
 test('custom result matching replaces defaults and preserves a continuation decision', async t => {
   const { cwd, send, edit, record } = project(t, { turnChecks: { rearmOn: [{ tool: '^Read$', command: '^review\\.json$' }] } });

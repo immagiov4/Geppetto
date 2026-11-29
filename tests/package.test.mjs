@@ -46,3 +46,9 @@ test('PR workflow reacts to body edits and runs the trusted base gate without in
   const workflow = readFileSync(resolve(repo, '.github/workflows/pr-gate.yml'), 'utf8');
   assert.match(workflow, /types: \[opened, edited, synchronize, reopened\]/); assert.match(workflow, /workflow_call:/); assert.match(workflow, /ref: \$\{\{ github.event.pull_request.base.sha \}\}/); assert.match(workflow, /run: node \.\.\/geppetto\/skills\/geppetto-adopt\/scripts\/pr-event.mjs/); assert.doesNotMatch(workflow, /\$\{\{[^}]*\.body/);
 });
+
+test('package checks run for pull requests and only main-branch pushes', () => {
+  const workflow = readFileSync(resolve(repo, '.github/workflows/package-ci.yml'), 'utf8');
+  assert.match(workflow, /^  pull_request:\r?$/m);
+  assert.match(workflow, /^  push:\r?\n    branches: \[main\]\r?$/m);
+});

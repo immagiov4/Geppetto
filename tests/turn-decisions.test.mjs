@@ -4,7 +4,8 @@ import assert from 'node:assert/strict';
 import { symlinkSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { fixture, put, get, git, invoke, config } from './helpers.mjs';
-import { handleEvent } from '../skills/geppetto-adopt/scripts/hook.mjs';
+import { handleEvent, recordTurn } from '../skills/geppetto-adopt/scripts/hook.mjs';
+import { UsageError } from '../skills/geppetto-adopt/scripts/common.mjs';
 
 const decision = { requirements: { changes: false }, feedback: { applies: false }, frustration: { applies: false } };
 function project(t) {
@@ -18,14 +19,16 @@ function project(t) {
 }
 test('positive decisions require meaningful reasons, and continuation is accepted', async t => {
   const { cwd, send, record } = project(t); await send('UserPromptSubmit');
+  const reject = value => assert.rejects(recordTurn(cwd, 'session', 'turn', value), UsageError, JSON.stringify(value));
   for (const placeholder of ['n/a', 'none', '-', 'ok', 'no', 'TBD', '**none**', ' ']) {
     for (const value of [
       { ...decision, requirements: { changes: true, what: placeholder } },
       { ...decision, feedback: { applies: true, on: placeholder, action: 'Checked the requested correction.' } },
       { ...decision, frustration: { applies: true, cause: 'Repeated scope mistake.', prevention: placeholder } },
-    ]) assert.equal(record(value).status, 2, JSON.stringify(value));
+    ]) await reject(value);
   }
-  for (const value of [{}, { requirements: { changes: 'false' } }, { continuation: true, feedback: {} }, { ...decision, review: { status: 'reviewed' } }, { ...decision, requirements: { changes: true, what: 'A\nB' } }]) assert.equal(record(value).status, 2);
+  for (const value of [{}, { requirements: { changes: 'false' } }, { continuation: true, feedback: {} }, { ...decision, review: { status: 'reviewed' } }, { ...decision, requirements: { changes: true, what: 'A\nB' } }]) await reject(value);
+  assert.equal(record({ ...decision, requirements: { changes: true, what: 'n/a' } }).status, 2);
   assert.equal(record({ continuation: true }).status, 0); assert.deepEqual(await send('Stop'), {});
   assert.equal(JSON.parse(get(cwd, projectDataPath(cwd, 'turns.jsonl'))).continuation, true);
 });

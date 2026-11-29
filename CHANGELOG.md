@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.29.4
+
+- Run parser and diagnostic tables in process, with end-to-end tests for the hook and CLI paths.
+- Run package checks on pull requests and pushes to main, eliminating the duplicate matrix on pull request branches.
+
 ## 0.29.3
 
 - Keep the learning outcome for a frustration episode across Stop retries and automated Claude and T3 notifications.
