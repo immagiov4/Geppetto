@@ -283,6 +283,10 @@ test('a declared pending foundation blocks repeated edits until its decision is 
   assert.equal(record(approval).status, 0);
   assert.equal(record(approval).status, 0);
   assert.equal(record({ ...approval, requirements: { ...approval.requirements, foundation: { adr, approvedDecision: 'Different decision' } } }).status, 2);
+  const conflictingDecision = approvedDecision.replace('Use versioned JSON records.', 'Use versioned SQLite records.');
+  const conflict = record({ ...approval, requirements: { ...approval.requirements, foundation: { adr, approvedDecision: conflictingDecision } } });
+  assert.equal(conflict.status, 2);
+  assert.match(conflict.stderr, /ADR path already contains another decision/);
   assert.equal(get(cwd, adr).trim(), approvedDecision);
   assert.ok(!denied(await edit()));
   await send('UserPromptSubmit', { turn_id: 'local' });
