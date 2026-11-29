@@ -143,27 +143,31 @@ const noFeedback = { requirements: { changes: false }, feedback: { applies: fals
 const positiveFeedback = { ...noFeedback, feedback: { applies: true, on: 'A draft was lost.', action: 'Preserve the latest draft.' } };
 const positiveFrustration = { ...noFeedback, frustration: { applies: true, cause: 'Repeated loss of a draft.', prevention: 'Preserve the latest draft.' } };
 
-async function decisionFixture(t, learnNudge = {}) {
-  const cwd = fixture(t);
-  for (const args of [['init', '-q'], ['config', 'user.name', 'Fixture'], ['config', 'user.email', 'fixture@example.invalid']]) git(cwd, args);
-  put(cwd, '.geppetto/config.json', { ...config(), hooks: { learnNudge, signalLearning: { enabled: false } } });
-  git(cwd, ['add', '.']); git(cwd, ['commit', '-qm', 'Baseline']);
+async function decisionFixture(t, learnNudge = {}, { cwd, session = 'decision' } = {}) {
+  if (!cwd) {
+    cwd = fixture(t);
+    for (const args of [['init', '-q'], ['config', 'user.name', 'Fixture'], ['config', 'user.email', 'fixture@example.invalid']]) git(cwd, args);
+    put(cwd, '.geppetto/config.json', { ...config(), hooks: { learnNudge, signalLearning: { enabled: false } } });
+    git(cwd, ['add', '.']); git(cwd, ['commit', '-qm', 'Baseline']);
+  }
   const transcript = resolve(fixture(t), 'synthetic.jsonl'); put(cwd, transcript, userMessage('Initial request'));
-  const event = { cwd, session_id: 'decision', turn_id: 'parent', transcript_path: transcript, tool_name: 'Read', tool_input: {}, tool_use_id: 'call' };
+  const event = { cwd, session_id: session, turn_id: 'parent', transcript_path: transcript, tool_name: 'Read', tool_input: {}, tool_use_id: 'call' };
   const send = (kind, extra = {}) => handleEvent({ ...event, ...extra, hook_event_name: kind }, { now: () => 100 });
   await send('UserPromptSubmit');
   return { cwd, transcript, event, send };
 }
 
 test('current feedback and frustration trigger one reminder on tool completion, not Stop', async t => {
+  let sharedProject;
   for (const [index, value] of [positiveFeedback, positiveFrustration].entries()) {
-    const { cwd, event, send } = await decisionFixture(t);
+    const { cwd, event, send } = await decisionFixture(t, {}, { cwd: sharedProject, session: 'positive-' + index });
+    sharedProject = cwd;
     await recordTurn(cwd, event.session_id, event.turn_id, value);
     await send('PreToolUse');
     assert.match((await send('PostToolUse')).hookSpecificOutput?.additionalContext ?? '', /\$geppetto-learn/, `positive decision ${index}`);
     assert.deepEqual(await send('PostToolUse'), {}); if (value.frustration.applies) await recordTurn(cwd, event.session_id, event.turn_id, { learning: { outcome: 'one-off', reason: 'This fixture checks reminder delivery only.' } }); assert.deepEqual(await send('Stop'), {});
   }
-  const { cwd, event, send } = await decisionFixture(t);
+  const { cwd, event, send } = await decisionFixture(t, {}, { cwd: sharedProject });
   await recordTurn(cwd, event.session_id, event.turn_id, positiveFeedback);
   assert.deepEqual(await send('Stop'), {}, 'tool-free Stop remains silent');
   await send('PreToolUse'); assert.deepEqual(await send('Stop'), {});

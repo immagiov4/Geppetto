@@ -47,10 +47,26 @@ test('PR workflow reacts to body edits and runs the trusted base gate without in
   assert.match(workflow, /types: \[opened, edited, synchronize, reopened\]/); assert.match(workflow, /workflow_call:/); assert.match(workflow, /ref: \$\{\{ github.event.pull_request.base.sha \}\}/); assert.match(workflow, /run: node \.\.\/geppetto\/skills\/geppetto-adopt\/scripts\/pr-event.mjs/); assert.doesNotMatch(workflow, /\$\{\{[^}]*\.body/);
 });
 
-test('package checks run for pull requests and only main-branch pushes', () => {
+test('package checks select both Linux versions and both Windows Node 24 shards on pull requests', () => {
   const workflow = readFileSync(resolve(repo, '.github/workflows/package-ci.yml'), 'utf8').replaceAll('\r\n', '\n');
   const events = workflow.match(/^on:\n((?: +[^\n]*\n|\n)*)/m)?.[1] ?? '';
   assert.match(events, /^  pull_request:$/m);
   const pushes = [...events.matchAll(/^  push:([^\n]*)\n((?:    [^\n]*\n|\n)*)/gm)];
-  assert.deepEqual(pushes.map(([, value, filters]) => [value.trim(), filters.trim()]), [['', 'branches: [main]']]);
+  assert.deepEqual(pushes.map(([, value, filters]) => [value.trim(), filters.trim()]), [['', "branches: [main]\n    tags: ['v*']"]]);
+  assert.match(events, /^  workflow_dispatch:$/m);
+  assert.match(workflow, /^      fail-fast: false$/m);
+  assert.match(workflow, /^        os: \[ubuntu-latest, windows-latest\]$/m);
+  assert.match(workflow, /^        node: \[22, 24\]$/m);
+  const prMatrix = field => {
+    const expression = workflow.split('\n').find(line => line.startsWith('        ' + field + ':'));
+    const match = expression?.match(/fromJSON\(github\.event_name == 'pull_request' && '([^']+)' \|\| '\[\]'\)/);
+    assert.ok(match, field + ' applies to pull requests only');
+    return JSON.parse(match[1]);
+  };
+  assert.deepEqual(prMatrix('exclude'), [{ os: 'windows-latest' }]);
+  assert.deepEqual(prMatrix('include'), [
+    { os: 'windows-latest', node: 24, shard: '1/2' },
+    { os: 'windows-latest', node: 24, shard: '2/2' },
+  ]);
+  assert.match(workflow, /npm run check .*--test-shard=\{0\}.*matrix\.shard/);
 });

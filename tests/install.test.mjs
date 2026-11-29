@@ -1,7 +1,8 @@
-import { test } from 'node:test';
+import { after, test } from 'node:test';
 import assert from 'node:assert/strict';
-import { cpSync, existsSync, unlinkSync, renameSync } from 'node:fs';
+import { cpSync, existsSync, mkdtempSync, rmSync, unlinkSync, renameSync } from 'node:fs';
 import { resolve } from 'node:path';
+import { tmpdir } from 'node:os';
 import { createHash } from 'node:crypto';
 import { fixture, put, get, invoke, git, scripts, repo } from './helpers.mjs';
 import { handleEvent } from '../skills/geppetto-adopt/scripts/hook.mjs';
@@ -72,7 +73,7 @@ test('plugin reconciliation removes owned duplicate skills, retains foreign skil
 });
 
 test('permission-blocked machine registration prints one retry command and keeps evidence outside project docs', t => {
-  const cwd = fixture(t), home = fixture(t); const { root, install } = source(t);
+  const cwd = fixture(t), home = fixture(t); const { root, install } = source(t, { mutable: true });
   const path = 'skills/geppetto-adopt/scripts/machine.mjs';
   put(root, path, `export async function reconcileMachine() { throw Object.assign(new Error('fixture denied'), { code: 'EPERM' }); }\n`);
   const result = invoke(install, ['--target', 'codex', '--project', cwd, '--plugin-hooks'], { cwd, home });
@@ -90,8 +91,16 @@ test('adoption instructions preserve consent, recap and same-session bootstrap w
   assert.doesNotMatch(get(repo, 'skills/geppetto-adopt/assets/templates/AGENTS.md'), /visible Windows windows/);
 });
 
-function source(t) {
-  const root = fixture(t); cpSync(scripts, resolve(root, 'skills/geppetto-adopt/scripts'), { recursive: true });
+let sharedPackage;
+after(() => { if (sharedPackage) rmSync(sharedPackage.root, { recursive: true, force: true }); });
+
+function source(t, { mutable = false } = {}) {
+  if (mutable) return preparePackage(fixture(t));
+  return sharedPackage ??= preparePackage(mkdtempSync(resolve(tmpdir(), 'geppetto-install-source-')));
+}
+
+function preparePackage(root) {
+  cpSync(scripts, resolve(root, 'skills/geppetto-adopt/scripts'), { recursive: true });
   cpSync(resolve(repo, 'hooks'), resolve(root, 'hooks'), { recursive: true });
   for (const path of ['scripts', '.codex-plugin']) cpSync(resolve(repo, path), resolve(root, path), { recursive: true });
   put(root, 'package.json', { name: 'geppetto', version: '0.1.0' });
@@ -144,7 +153,7 @@ test('reinstallation tolerates an absent machine-local grant previously recorded
 });
 
 test('dry run is read-only, installation uses skill scripts, update reconciles hashes, uninstall preserves foreign files', t => {
-  const cwd = fixture(t), home = fixture(t); const { root, install } = source(t); const args = ['--target', 'codex', '--project', cwd];
+  const cwd = fixture(t), home = fixture(t); const { root, install } = source(t, { mutable: true }); const args = ['--target', 'codex', '--project', cwd];
   let r = invoke(install, [...args, '--dry-run'], { cwd }); assert.equal(r.status, 0, r.stderr); assert.equal(existsSync(resolve(cwd, '.geppetto')), false);
   r = invoke(install, args, { cwd }); assert.equal(r.status, 0, r.stderr); assert.match(get(cwd, '.agents/skills/geppetto-example/SKILL.md'), /Original$/);
   assert.equal(existsSync(resolve(cwd, '.geppetto/bin/pr-event.mjs')), false);
@@ -157,7 +166,7 @@ test('dry run is read-only, installation uses skill scripts, update reconciles h
 });
 
 test('local modifications block update and uninstall before any file is changed', t => {
-  const cwd = fixture(t); const { root, install } = source(t); const args = ['--target', 'claude', '--project', cwd];
+  const cwd = fixture(t); const { root, install } = source(t, { mutable: true }); const args = ['--target', 'claude', '--project', cwd];
   assert.equal(invoke(install, args, { cwd }).status, 0);
   put(cwd, '.claude/skills/geppetto-example/SKILL.md', 'My local edits'); put(root, 'skills/geppetto-adopt/SKILL.md', 'New adopt');
   for (const extra of [[], ['--uninstall']]) { const r = invoke(install, [...args, ...extra], { cwd }); assert.equal(r.status, 1); assert.match(r.stderr, /Local edits need reconciliation/); }
@@ -165,7 +174,7 @@ test('local modifications block update and uninstall before any file is changed'
 });
 
 test('user install selects the user home and multiple targets retain shared skills until the last owner uninstalls', t => {
-  const cwd = fixture(t); const home = fixture(t); const { root, install } = source(t);
+  const cwd = fixture(t); const home = fixture(t); const { root, install } = source(t, { mutable: true });
   for (const target of ['codex', 'agents']) { const r = invoke(install, ['--target', target, '--user'], { cwd, home }); assert.equal(r.status, 0, r.stderr); }
   assert.equal(existsSync(resolve(cwd, '.agents')), false); assert.match(get(home, '.agents/skills/geppetto-example/SKILL.md'), /Original$/);
   put(root, 'skills/geppetto-adopt/scripts/gate-sections.mjs', `${get(root, 'skills/geppetto-adopt/scripts/gate-sections.mjs')}\n// Updated shared gate\n`);
@@ -214,7 +223,7 @@ test('a user-installed skill can adopt a fresh project using its own recorded pa
 });
 
 test('preflight lists every unowned overlap with both hashes and adopts only identical bytes', t => {
-  const cwd = fixture(t); const { root, install } = source(t); const args = ['--target', 'codex', '--project', cwd];
+  const cwd = fixture(t); const { root, install } = source(t, { mutable: true }); const args = ['--target', 'codex', '--project', cwd];
   put(root, 'skills/another/SKILL.md', 'Another');
   put(cwd, '.agents/skills/another/SKILL.md', 'Conflict one');
   put(cwd, '.agents/skills/geppetto-adopt/SKILL.md', 'Conflict two');
@@ -263,7 +272,7 @@ for (const action of ['update', 'uninstall']) test(`${action} removes owned lega
 });
 
 test('fresh adoption pins the package gate in CI and rerun changes only its SHA', t => {
-  const cwd = fixture(t), home = fixture(t); const { root, install } = source(t);
+  const cwd = fixture(t), home = fixture(t); const { root, install } = source(t, { mutable: true });
   const args = ['--target', 'codex', '--project', cwd, '--plugin-hooks'];
   let result = invoke(install, args, { cwd, home }); assert.equal(result.status, 0, result.stderr);
   assert.equal(existsSync(resolve(cwd, '.geppetto/bin')), false);
@@ -281,7 +290,7 @@ test('fresh adoption pins the package gate in CI and rerun changes only its SHA'
 });
 
 test('a cached plugin needs an explicit immutable gate SHA and preserves it on repeat installation', t => {
-  const cwd = fixture(t), home = fixture(t); const { root, install } = source(t);
+  const cwd = fixture(t), home = fixture(t); const { root, install } = source(t, { mutable: true });
   renameSync(resolve(root, '.git'), resolve(root, 'git-metadata'));
   const args = ['--target', 'codex', '--project', cwd, '--plugin-hooks'];
   for (const extra of [[], ['--gate-sha', 'main'], ['--gate-sha', 'a'.repeat(39)]]) {

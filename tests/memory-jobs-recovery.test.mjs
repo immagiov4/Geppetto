@@ -1,15 +1,27 @@
-import { test } from 'node:test';
+import { before, after, test } from 'node:test';
 import assert from 'node:assert/strict';
-import { existsSync, renameSync } from 'node:fs';
+import { existsSync, mkdtempSync, renameSync, rmSync } from 'node:fs';
 import { resolve } from 'node:path';
+import { tmpdir } from 'node:os';
 import { fixture, put, get, git, invoke, repo } from './helpers.mjs';
 import { reconcileMachine } from '../skills/geppetto-adopt/scripts/machine.mjs';
 import { memoryJobs } from '../skills/geppetto-adopt/scripts/memory-jobs.mjs';
 
 const registration = name => ({ id: name, scheduler: 'fixture', cadence: 'weekly', nextRun: '2026-11-02T09:00:00', disable: `fixture disable ${name}` });
+let seed;
+before(() => {
+  seed = mkdtempSync(resolve(tmpdir(), 'geppetto-memory-jobs-'));
+  assert.equal(git(seed, ['init', '-q']).status, 0);
+  put(seed, 'index.md', '# Memory\n\n| Bucket | Scope | Holds |\n|---|---|---|\n| [app](buckets/app/index.md) | project | Lessons |\n');
+  put(seed, 'buckets/app/index.md', '# App\n');
+  assert.equal(git(seed, ['add', '.']).status, 0);
+  assert.equal(git(seed, ['-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', 'commit', '-qm', 'Seed']).status, 0);
+});
+after(() => { if (seed) rmSync(seed, { recursive: true, force: true }); });
+
 function shared(t) {
   const base = fixture(t), remote = resolve(base, 'remote.git');
-  assert.equal(git(base, ['init', '--bare', '-q', remote]).status, 0);
+  assert.equal(git(base, ['clone', '--bare', '-q', seed, remote]).status, 0);
   function machine(name) {
     const home = resolve(base, `${name}-home`), project = resolve(base, `${name}-project`), localPath = resolve(base, name);
     assert.equal(git(base, ['clone', remote, localPath]).status, 0);
@@ -17,13 +29,7 @@ function shared(t) {
     put(home, '.geppetto/config.json', { memory: { repo: remote, localPath, buckets: ['app'] } });
     return { home, project, localPath, machineName: name, memory: { repo: remote, localPath } };
   }
-  const a = machine('A');
-  put(a.localPath, 'index.md', '# Memory\n\n| Bucket | Scope | Holds |\n|---|---|---|\n| [app](buckets/app/index.md) | project | Lessons |\n');
-  put(a.localPath, 'buckets/app/index.md', '# App\n');
-  git(a.localPath, ['add', '.']);
-  assert.equal(git(a.localPath, ['-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', 'commit', '-qm', 'Seed']).status, 0);
-  assert.equal(git(a.localPath, ['push', '-u', 'origin', 'HEAD']).status, 0);
-  return { a, b: machine('B'), remote };
+  return { a: machine('A'), makeB: () => machine('B'), remote };
 }
 
 test('an interrupted uninstall retries machine cleanup after the remote recovers', t => {
@@ -41,7 +47,7 @@ test('an interrupted uninstall retries machine cleanup after the remote recovers
 });
 
 test('uninstall stops owned jobs before another machine can attach replacements', async t => {
-  const { a, b } = shared(t); const active = new Set();
+  const { a, makeB } = shared(t); const b = makeB(); const active = new Set();
   const options = m => ({ ...m, pluginHooks: true, scheduler: async name => { active.add(`${m.machineName}/${name}`); return registration(name); }, unscheduler: async name => { active.delete(`${m.machineName}/${name}`); return true; } });
   await reconcileMachine(a.project, 'codex', { path: repo }, options(a));
   await reconcileMachine(a.project, 'codex', null, { ...options(a), uninstall: true });
@@ -51,7 +57,7 @@ test('uninstall stops owned jobs before another machine can attach replacements'
 });
 
 test('concurrent machines publish ownership before activating jobs and remain retryable', async t => {
-  const { a, b } = shared(t), calls = [];
+  const { a, makeB } = shared(t), b = makeB(), calls = [];
   let reached, release;
   const paused = new Promise(done => { reached = done; });
   const resume = new Promise(done => { release = done; });
@@ -66,7 +72,7 @@ test('concurrent machines publish ownership before activating jobs and remain re
 });
 
 test('registering jobs never publishes unrelated locally committed memories', async t => {
-  const { a, b } = shared(t);
+  const { a, makeB } = shared(t), b = makeB();
   put(a.localPath, 'local-review.md', 'Keep this local.'); git(a.localPath, ['add', 'local-review.md']);
   assert.equal(git(a.localPath, ['-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', 'commit', '-qm', 'Keep local for review']).status, 0);
   await assert.rejects(async () => { const registry = await memoryJobs(a.memory); await registry.update(rows => rows.push({ machine: 'A', job: 'maintain-memory', scheduler: 'fixture', cadence: 'weekly', registered: 'now' })); }, /local commits|separate synchronization/i);
@@ -75,7 +81,7 @@ test('registering jobs never publishes unrelated locally committed memories', as
 });
 
 test('a losing registry writer rereads ownership without divergent local commits', async t => {
-  const { a, b } = shared(t);
+  const { a, makeB } = shared(t), b = makeB();
   assert.equal(git(b.localPath, ['config', 'core.autocrlf', 'true']).status, 0);
   const first = await memoryJobs(a.memory), second = await memoryJobs(b.memory);
   const claim = machine => rows => {
@@ -92,7 +98,7 @@ test('a losing registry writer rereads ownership without divergent local commits
 });
 
 test('registry commits preserve unrelated staged changes', async t => {
-  const { a, b } = shared(t);
+  const { a, makeB } = shared(t), b = makeB();
   put(a.localPath, 'keep-staged.md', 'Unrelated work'); git(a.localPath, ['add', 'keep-staged.md']);
   const staged = git(a.localPath, ['diff', '--cached', '--binary']).stdout;
   const registry = await memoryJobs(a.memory);
@@ -103,7 +109,7 @@ test('registry commits preserve unrelated staged changes', async t => {
 });
 
 test('an interrupted older registry publication is retried without publishing other work', async t => {
-  const { a, b } = shared(t);
+  const { a, makeB } = shared(t), b = makeB();
   put(a.localPath, 'jobs.md', '# Maintenance jobs\n\n| Machine | Job | Scheduler | Cadence | Registered |\n|---|---|---|---|---|\n| A | maintain-memory | pending | pending | now |\n');
   git(a.localPath, ['add', 'jobs.md']);
   assert.equal(git(a.localPath, ['-c', 'user.name=Geppetto', '-c', 'user.email=geppetto@localhost', 'commit', '-qm', 'Register memory maintenance']).status, 0);

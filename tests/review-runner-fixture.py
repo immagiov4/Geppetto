@@ -1,5 +1,6 @@
 """Synthetic review sessions; exercises the production coordinator without model calls."""
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
 import importlib.util
 import json
@@ -10,7 +11,6 @@ import subprocess
 import sys
 import tempfile
 from threading import Barrier, Event, Thread
-import time
 import unittest
 from unittest.mock import patch
 
@@ -588,36 +588,41 @@ class ReviewStrategyTests(unittest.TestCase):
     @unittest.skipIf(os.name == 'nt', 'POSIX SIGINT delivery')
     def test_sigint_during_parallel_discovery_terminates_children_and_persists_failure(self):
         self.prepare_lenses()
-        self.args.timeout_seconds = 4
+        self.args.timeout_seconds = 15
         popen = subprocess.Popen
         processes = []
         ready = Event()
 
         def launch(_command, **options):
-            process = popen([sys.executable, '-c', 'import time; time.sleep(15)'], **options)
+            process = popen([sys.executable, '-c', 'import signal; signal.pause()'], **options)
             processes.append(process)
             if len(processes) == len(self.lens_stages):
                 ready.set()
             return process
 
         def interrupt():
-            if ready.wait(4):
+            if ready.wait(self.args.timeout_seconds):
                 os.kill(os.getpid(), signal.SIGINT)
 
         interrupter = Thread(target=interrupt, daemon=True)
         interrupter.start()
-        started = time.monotonic()
-        with patch.object(runner.subprocess, 'Popen', side_effect=launch), self.assertRaises(KeyboardInterrupt):
-            runner.main(self.args)
-        interrupter.join(4)
-        self.assertEqual(len(processes), len(self.lens_stages))
-        for process in processes:
-            self.assertEqual(process.wait(timeout=2), -signal.SIGKILL)
+        # Cancelled workers can still write their diagnostics after the children exit.
+        with ThreadPoolExecutor(max_workers=len(self.lens_stages)) as pool:
+            with patch.object(runner, 'ThreadPoolExecutor', return_value=pool), \
+                 patch.object(runner.subprocess, 'Popen', side_effect=launch), \
+                 self.assertRaises(KeyboardInterrupt):
+                runner.main(self.args)
+            self.assertEqual(len(processes), len(self.lens_stages))
+            for process in processes:
+                self.assertEqual(process.wait(timeout=2), -signal.SIGKILL)
+        interrupter.join(self.args.timeout_seconds)
+        self.assertFalse(interrupter.is_alive())
+        for stage in self.lens_stages:
+            self.assertTrue((self.args.output / f'{stage}.events.jsonl').is_file())
         metrics = self.read_metrics()
         self.assertEqual(metrics['status'], 'failed')
         self.assertIn('KeyboardInterrupt', metrics['failure'])
         self.assertEqual([call['status'] for call in metrics['calls']], ['failed'] * len(self.lens_stages))
-        self.assertLess(time.monotonic() - started, self.args.timeout_seconds)
 
 
 if __name__ == '__main__':

@@ -3,8 +3,8 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { resolve } from 'node:path';
 import { createHash } from 'node:crypto';
-import { fixture, put, get, git, invoke, config, repo, invokeReview } from './helpers.mjs';
-import { handleEvent } from '../skills/geppetto-adopt/scripts/hook.mjs';
+import { fixture, put, get, git, invoke, config, repo, reviewFixture } from './helpers.mjs';
+import { handleEvent, recordReview, recordTurn } from '../skills/geppetto-adopt/scripts/hook.mjs';
 
 
 
@@ -61,18 +61,21 @@ test('fresh clone updates an exactly generated workflow pin but preserves user e
 test('tracked diffs over one MiB remain gated, recordable and invalidated by further source edits', async t => {
   const root = project(t), nativeHome = fixture(t), event = { cwd: root, session_id: 'large', turn_id: 'one' };
   await handleEvent({ ...event, hook_event_name: 'UserPromptSubmit' }, { codexHome: nativeHome });
-  assert.equal(invoke('hook.mjs', ['--record-turn', JSON.stringify(decision), '--session', event.session_id, '--turn', event.turn_id], { cwd: root }).status, 0);
+  await recordTurn(root, event.session_id, event.turn_id, decision);
   const source = Array.from({ length: 40000 }, (_, i) => `export const syntheticValue${i} = ${i};\n`).join(''); put(root, 'app.mjs', source);
   const bytes = git(root, ['diff', '--binary', 'HEAD'], { maxBuffer: 8 * 1024 * 1024 }).stdout; assert.ok(Buffer.byteLength(bytes) > 1024 * 1024);
-  const stop = () => invoke('hook.mjs', [], { cwd: root, input: JSON.stringify({ ...event, hook_event_name: 'Stop' }) });
-  let result = stop(); assert.equal(result.status, 0, result.stderr); assert.equal(JSON.parse(result.stdout).decision, 'block');
-  result = invokeReview(t, root, 'passed', event.session_id, event.turn_id, nativeHome); assert.equal(result.status, 0, result.stderr);
-  const hash = JSON.parse(result.stdout).hash;
+  const stop = () => handleEvent({ ...event, hook_event_name: 'Stop' }, { codexHome: nativeHome });
+  const record = () => recordReview(root, 'HEAD', 'passed', {
+    session: event.session_id, turn: event.turn_id, codexHome: nativeHome,
+    evidence: reviewFixture(t, root, 'passed', 'HEAD', nativeHome),
+  });
+  assert.equal((await stop()).decision, 'block');
+  const { hash } = await record();
   assert.equal(hash, createHash('sha256').update(bytes).digest('hex'));
-  result = stop(); assert.equal(result.status, 0, result.stderr); assert.deepEqual(JSON.parse(result.stdout), {});
+  assert.deepEqual(await stop(), {});
   assert.equal(JSON.parse(get(root, projectDataPath(root, 'turns.jsonl'))).review.status, 'reviewed');
   put(root, 'app.mjs', source + 'export const changed = true;\n');
-  result = invokeReview(t, root, 'passed', event.session_id, event.turn_id, nativeHome); assert.equal(result.status, 0, result.stderr); assert.notEqual(JSON.parse(result.stdout).hash, hash);
+  assert.notEqual((await record()).hash, hash);
 });
 
 test('SessionStart supplies a resolved command and minimal schema once, so an ordinary first turn closes without a block', async t => {

@@ -3,7 +3,7 @@ import { resolve } from 'node:path';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { fixture, put, get, git, invoke, config } from './helpers.mjs';
-import { handleEvent } from '../skills/geppetto-adopt/scripts/hook.mjs';
+import { handleEvent, recordTurn } from '../skills/geppetto-adopt/scripts/hook.mjs';
 import { projectDataPath } from '../skills/geppetto-adopt/scripts/project-records.mjs';
 const plain = { requirements: { changes: false }, feedback: { applies: false }, frustration: { applies: false } };
 async function setup(t, frustration = true) {
@@ -41,15 +41,14 @@ test('Claude Stop retries keep an accepted outcome through hook and T3 notificat
   const claude = { harness: 'claude', turn_id: undefined, transcript_path: transcript };
   put(cwd, transcript, claudeUser('The draft was lost again.'));
   await send('UserPromptSubmit', claude);
-  const record = value => invoke('hook.mjs', ['--record-turn', JSON.stringify(value), '--session', 'same'], { cwd });
+  const record = value => recordTurn(cwd, 'same', undefined, value);
   const complaint = { ...plain, frustration: { applies: true, cause: 'Repeated loss of a draft.', prevention: 'Preserve the latest draft.' } };
-  assert.equal(record(complaint).status, 0);
+  assert.deepEqual(await record(complaint), complaint);
   const blocked = await send('Stop', claude);
   assert.match(blocked.reason, /Frustration needs a learning outcome/);
 
   const learning = { outcome: 'covered', path: 'AGENTS.md', reason: 'The existing rules cover draft preservation.' };
-  const saved = record({ learning });
-  assert.equal(saved.status, 0, saved.stderr);
+  await record({ learning });
   await appendFile(transcript, claudeUser([{ type: 'text', text: blocked.reason }], { isMeta: true, rowSource: 'hook' }));
   assert.notEqual((await send('Stop', { ...claude, stop_hook_active: true })).decision, 'block');
   const events = () => get(cwd, projectDataPath(cwd, 'hook-events.jsonl')).trim().split('\n').map(JSON.parse);
@@ -61,18 +60,18 @@ test('Claude Stop retries keep an accepted outcome through hook and T3 notificat
   assert.notEqual((await send('Stop', claude)).decision, 'block');
   assert.equal(events().filter(row => row.hook === 'learningOutcome').length, 1);
   assert.equal(events().filter(row => row.status === 'user-message').length, 0);
-  assert.match(record({ learning: { ...learning, reason: 'A different reason would replace the original outcome.' } }).stderr,
+  await assert.rejects(() => record({ learning: { ...learning, reason: 'A different reason would replace the original outcome.' } }),
     /already has an outcome/);
 
   await appendFile(transcript, claudeUser('The same draft was lost again.'));
   await send('UserPromptSubmit', claude);
-  assert.equal(record(complaint).status, 0);
+  assert.deepEqual(await record(complaint), complaint);
   await appendFile(transcript, claudeUser(notification, { entrypoint: 't3-code', promptSource: 'sdk' }));
   await send('UserPromptSubmit', claude);
   assert.notEqual((await send('Stop', claude)).decision, 'block', 'a notification cannot issue the first block for a complaint');
   await appendFile(transcript, claudeUser('I am still waiting for the correction.'));
   await send('UserPromptSubmit', claude);
-  assert.equal(record(complaint).status, 0);
+  assert.deepEqual(await record(complaint), complaint);
   assert.match((await send('Stop', claude)).reason, /Frustration needs a learning outcome/);
 });
 
