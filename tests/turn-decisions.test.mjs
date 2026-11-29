@@ -1,6 +1,8 @@
 import { projectDataPath } from '../skills/geppetto-adopt/scripts/project-records.mjs';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { symlinkSync } from 'node:fs';
+import { resolve } from 'node:path';
 import { fixture, put, get, git, invoke, config } from './helpers.mjs';
 import { handleEvent } from '../skills/geppetto-adopt/scripts/hook.mjs';
 
@@ -43,10 +45,14 @@ test('a combined decision records learning and identifies the invalid field on r
     frustration: { applies: true, cause: 'Repeated loss of a draft.', prevention: 'Preserve the latest draft.' },
     learning,
   };
+  put(cwd, 'owners/rule.md', '# Rule');
+  symlinkSync(resolve(cwd, 'owners'), resolve(cwd, 'linked'), 'junction');
   for (const [value, wrongField] of [
     [{ ...combined, feedback: { applies: 'false' } }, /feedback\.applies/],
     [{ ...combined, feedback: { applies: false, unsupported: true } }, /feedback\.unsupported/],
     [{ ...combined, learning: { ...learning, reason: 'n/a' } }, /learning\.reason/],
+    [{ ...combined, learning: { ...learning, path: 'linked/rule.md' } }, /learning\.path/],
+    [{ ...combined, requirements: { changes: true, what: 'A different outcome is needed.', foundation: 42 } }, /requirements\.foundation/],
     [{ ...combined, review: {} }, /review/],
   ]) {
     const rejected = record(value);
@@ -55,6 +61,7 @@ test('a combined decision records learning and identifies the invalid field on r
   }
   const saved = record(combined);
   assert.equal(saved.status, 0, saved.stderr);
+  assert.equal(record({ ...decision, frustration: combined.frustration }).status, 0);
   assert.deepEqual(await send('Stop'), {});
   const turn = JSON.parse(get(cwd, projectDataPath(cwd, 'turns.jsonl')));
   assert.deepEqual(turn.frustration, combined.frustration);

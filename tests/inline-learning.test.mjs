@@ -56,16 +56,39 @@ test('Claude Stop retries keep an accepted outcome through hook and T3 notificat
   assert.equal(events().filter(row => row.hook === 'learningOutcome' && row.outcome === 'covered').length, 1);
 
   const notification = '[T3 Code: the agent in T3 thread "fixture" sent this message, not the user.]\n\nA review completed.';
-  await appendFile(transcript, claudeUser(notification, { promptSource: 'sdk', turnOrigin: 'sdk', rowSource: 'local' }));
+  await appendFile(transcript, claudeUser(notification, { entrypoint: 't3-code', promptSource: 'sdk' }));
   await send('UserPromptSubmit', claude);
   assert.notEqual((await send('Stop', claude)).decision, 'block');
   assert.equal(events().filter(row => row.hook === 'learningOutcome').length, 1);
   assert.equal(events().filter(row => row.status === 'user-message').length, 0);
+  assert.match(record({ learning: { ...learning, reason: 'A different reason would replace the original outcome.' } }).stderr,
+    /already has an outcome/);
 
   await appendFile(transcript, claudeUser('The same draft was lost again.'));
   await send('UserPromptSubmit', claude);
   assert.equal(record(complaint).status, 0);
+  await appendFile(transcript, claudeUser(notification, { entrypoint: 't3-code', promptSource: 'sdk' }));
+  await send('UserPromptSubmit', claude);
+  assert.notEqual((await send('Stop', claude)).decision, 'block', 'a notification cannot issue the first block for a complaint');
+  await appendFile(transcript, claudeUser('I am still waiting for the correction.'));
+  await send('UserPromptSubmit', claude);
+  assert.equal(record(complaint).status, 0);
   assert.match((await send('Stop', claude)).reason, /Frustration needs a learning outcome/);
+});
+
+test('a complaint recorded while its transcript row is incomplete still gates Stop', async t => {
+  const { cwd, send, record } = await setup(t, false);
+  const transcript = resolve(fixture(t), 'claude.jsonl');
+  put(cwd, transcript, message('Initial message'));
+  const event = { transcript_path: transcript };
+  await send('UserPromptSubmit', event);
+  const complaintRow = message('The same draft was lost again.');
+  await appendFile(transcript, complaintRow.slice(0, -1));
+  await send('UserPromptSubmit', event);
+  const complaint = { ...plain, frustration: { applies: true, cause: 'Repeated loss of a draft.', prevention: 'Preserve the latest draft.' } };
+  assert.equal(record(complaint).status, 0);
+  await appendFile(transcript, '\n');
+  assert.match((await send('Stop', event)).reason, /Frustration needs a learning outcome/);
 });
 
 test('a new user message cannot reuse a prior outcome or pre-existing dirty lesson',async t=>{

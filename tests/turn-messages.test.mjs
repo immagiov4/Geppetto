@@ -32,14 +32,15 @@ test('Claude hook and T3 agent notifications do not advance the user checkpoint'
   const claude = (content, metadata = {}) => ({ type: 'user', message: { role: 'user', content }, ...metadata });
   const records = [
     claude([{ type: 'text', text: 'Stop hook feedback' }], { isMeta: true, rowSource: 'hook' }),
-    claude(notification, { promptSource: 'sdk', turnOrigin: 'sdk' }),
+    claude(notification, { entrypoint: 't3-code', promptSource: 'sdk' }),
     claude('<task-notification>Background task finished.</task-notification>', { promptSource: 'system', turnOrigin: 'task_notification' }),
   ];
   put(root, path, records.map(JSON.stringify).join('\n') + '\n');
   const received = await messageCheckpoint(path);
   assert.equal(received.userMessages, 0);
   await appendFile(path, JSON.stringify(claude('Please check the review.', { promptSource: 'sdk', turnOrigin: 'sdk' })) + '\n');
-  assert.equal((await messageCheckpoint(path, received.cursor)).userMessages, 1);
+  await appendFile(path, JSON.stringify(claude(notification + '\n\nWhy was the draft lost?', { promptSource: 'sdk' })) + '\n');
+  assert.equal((await messageCheckpoint(path, received.cursor)).userMessages, 2);
 });
 test('incomplete UTF-8 JSONL records are reconsidered after completion', async t => {
   const root = fixture(t), path = resolve(root, 'session.jsonl'), complete = Buffer.from(user('Correzione é 中文'));
