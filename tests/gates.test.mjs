@@ -2,6 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { fixture, put, invoke, config } from './helpers.mjs';
 import { defaultConfig } from '../skills/geppetto-adopt/scripts/common.mjs';
+import { checkSections } from '../skills/geppetto-adopt/scripts/gate-sections.mjs';
 
 test('the default PR contract accepts a spelling correction without a diagnostic section', t => {
   const cwd = fixture(t);
@@ -20,33 +21,38 @@ test('section gate accepts heading icons while preserving level, body and exampl
   put(cwd, '.geppetto/config.json', { sections: { pr: ['Observability', 'Testing'] } });
   const accepted = invoke('gate-sections.mjs', ['--pr', '-'], { cwd, input: '## 👁️ Observability\nOperation events link each request to its job.\n\n## 🧪 Testing\nThe failed-job retry scenario passes.\n' });
   assert.equal(accepted.status, 0, accepted.stderr);
+  const required = ['Observability', 'Testing'];
   for (const input of ['### 👁️ Observability\nEvents record the job.\n', '## 👁️ Observability\n', '```markdown\n## 👁️ Observability\nExample only.\n```']) {
-    assert.equal(invoke('gate-sections.mjs', ['--pr', '-'], { cwd, input: input + '\n## Testing\nThe failed-job retry scenario passes.\n' }).status, 1);
+    assert.equal(checkSections(input + '\n## Testing\nThe failed-job retry scenario passes.\n', required).length, 1);
   }
 });
 
 for (const answer of ['**Not applicable**', '*Not applicable*', '`Not applicable`', 'N/A', 'n/a', '-', '.', 'TBD', 'none', '**N/A**', 'Not applicable because …']) {
-  test(`required sections reject unexplained answer ${JSON.stringify(answer)}`, t => {
-    const cwd = fixture(t); put(cwd, '.geppetto/config.json', config());
-    const result = invoke('gate-sections.mjs', ['--pr', '-'], { cwd, input: `## Observability\n${answer}` });
-    assert.equal(result.status, 1, result.stdout);
-    assert.match(result.stderr, /<stdin>:1:.*(?:Empty section|needs a reason)/);
+  test(`required sections reject unexplained answer ${JSON.stringify(answer)}`, () => {
+    const errors = checkSections(`## Observability\n${answer}`, ['Observability']);
+    assert.equal(errors.length, 1);
+    assert.match(errors[0], /<stdin>:1:.*(?:Empty section|needs a reason)/);
   });
 }
 
-test('formatted non-applicability with a concrete reason passes', t => {
-  const result = invoke('gate-sections.mjs', ['--pr', '-'], { cwd: fixture(t), input: '## Observability\n**Not applicable** because this changes spelling only.' });
-  assert.equal(result.status, 0, result.stderr);
+test('formatted non-applicability with a concrete reason passes', () => {
+  assert.deepEqual(checkSections('## Observability\n**Not applicable** because this changes spelling only.', ['Observability']), []);
 });
 
 test('PR sections accept content and reject a fenced heading, an empty section, and unexplained non-applicability', t => {
-  const cwd = fixture(t); put(cwd, '.geppetto/config.json', config());
+  const required = ['Observability'];
   for (const text of ['## Observability\nErrors are recorded.', 'Observability\n-------------\nNot applicable: this changes spelling only.', '## Observability\n```json\n{"event":"failure"}\n```', '<!--\n```\n-->\n## Observability\nLogs']) {
-    const r = invoke('gate-sections.mjs', ['--pr', '-'], { cwd, input: text }); assert.equal(r.status, 0, r.stderr);
+    assert.deepEqual(checkSections(text, required), [], text);
   }
   for (const text of ['```md\n## Observability\nLogs\n```', '~~~md\n## Observability\nLogs\n~~~', '## Observability\n<!-- TODO -->\n## Next\nElsewhere', '## Observability\nChild\n-----', '## Observability\nNot applicable']) {
-    const r = invoke('gate-sections.mjs', ['--pr', '-'], { cwd, input: text }); assert.equal(r.status, 1, r.stderr); assert.match(r.stderr, /<stdin>:\d+:/);
+    const errors = checkSections(text, required);
+    assert.equal(errors.length, 1, text);
+    assert.match(errors[0], /<stdin>:\d+:/);
   }
+  const cwd = fixture(t); put(cwd, '.geppetto/config.json', config());
+  const result = invoke('gate-sections.mjs', ['--pr', '-'], { cwd, input: '## Observability\nNot applicable' });
+  assert.equal(result.status, 1, result.stderr);
+  assert.match(result.stderr, /<stdin>:1:.*needs a reason/);
 });
 
 test('feature globs include nested files and configuration makes Verification required only when selected', t => {
@@ -82,10 +88,10 @@ test('agent gate fails on missing imports, cycles and excess lines, ignores remo
   assert.equal(invoke('gate-agents.mjs', ['--max-lines', 'zero'], { cwd }).status, 2);
 });
 
-test('the required section must be a level-two heading', t => {
+test('the required section must be a level-two heading', () => {
   for (const text of ['# Observability\nLogs', '### Observability\nLogs', 'Observability\n=============\nLogs']) {
-    const cwd = fixture(t); put(cwd, '.geppetto/config.json', config());
-    const result = invoke('gate-sections.mjs', ['--pr', '-'], { cwd, input: text });
-    assert.equal(result.status, 1, text); assert.match(result.stderr, /level-two heading/);
+    const errors = checkSections(text, ['Observability']);
+    assert.equal(errors.length, 1, text);
+    assert.match(errors[0], /level-two heading/);
   }
 });
