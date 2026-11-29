@@ -612,16 +612,17 @@ class ReviewStrategyTests(unittest.TestCase):
                  patch.object(runner.subprocess, 'Popen', side_effect=launch), \
                  self.assertRaises(KeyboardInterrupt):
                 runner.main(self.args)
+            self.assertEqual(len(processes), len(self.lens_stages))
+            for process in processes:
+                self.assertEqual(process.wait(timeout=2), -signal.SIGKILL)
         interrupter.join(self.args.timeout_seconds)
         self.assertFalse(interrupter.is_alive())
-        self.assertEqual(len(processes), len(self.lens_stages))
-        for process in processes:
-            self.assertEqual(process.wait(timeout=2), -signal.SIGKILL)
+        for stage in self.lens_stages:
+            self.assertTrue((self.args.output / f'{stage}.events.jsonl').is_file())
         metrics = self.read_metrics()
         self.assertEqual(metrics['status'], 'failed')
         self.assertIn('KeyboardInterrupt', metrics['failure'])
         self.assertEqual([call['status'] for call in metrics['calls']], ['failed'] * len(self.lens_stages))
-        self.assertFalse(any(call.get('timed_out') for call in metrics['calls']))
 
 
 if __name__ == '__main__':

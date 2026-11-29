@@ -202,7 +202,7 @@ test('configuration generates questions, validation and custom skill instruction
   assert.match(text, /Does this edit expose private material\?/); assert.match(text, /\$privacy-review/); assert.match(text, /"privacy":\{"applies":false\}/); assert.doesNotMatch(text, /\$requirements-blast-radius/);
   await send('UserPromptSubmit');
   const record = value => recordTurn(cwd, 'session', 'turn', value);
-  await assert.rejects(() => record(decision), /privacy/);
+  await assert.rejects(() => record(decision), /Unexpected turn field: requirements/);
   await assert.rejects(() => record({ privacy: { applies: true, reason: 'none' } }), /privacy/);
   await record({ privacy: { applies: true, reason: 'The export includes account details.' } });
   assert.deepEqual(await edit(), {}); await send('Stop'); assert.equal(rows()[0].privacy.applies, true);
