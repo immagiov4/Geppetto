@@ -17,7 +17,7 @@ try {
       const remoteSha = git('ls-remote', remote, 'refs/heads/main').split(/\s+/)[0];
       if (!remoteSha) throw new Error('Cannot determine remote main version');
       const files = git('diff', '--name-only', remoteSha, localSha, '--', 'skills/', 'plugin.json', 'hooks.json', 'hooks/', '.claude-plugin/', '.codex-plugin/', '.agents/plugins/');
-      const remoteVersions = versions(remoteSha, { tolerateMissing: true });
+      const remoteVersions = versions(remoteSha, { tolerateMissing: true, strict: false });
       const localVersions = versions(localSha);
       if (new Set(localVersions.map(([, v]) => v)).size !== 1) throw new Error(localVersions.map(([f, v]) => `${f}: ${v}`).join('\n'));
       if (files && remoteVersions.length && remoteVersions[0][1] === localVersions[0][1]) throw new Error(`Version bump required for ${files.replace(/\n/g, ', ')}; run node scripts/bump-version.mjs <x.y.z>`);

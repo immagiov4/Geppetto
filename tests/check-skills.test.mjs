@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, cpSync, writeFileSync, readFileSync, rmSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, cpSync, writeFileSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { resolve, dirname, basename, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -74,17 +74,34 @@ test('missing or empty CHANGELOG.md section for current version fails package va
   assert.ok(checkPack(root).errors.some(error => error.includes('CHANGELOG.md') && error.includes(version)));
   writeFileSync(resolve(root, 'CHANGELOG.md'), `# Changelog\n\n## ${version}\n\n## 0.0.1\n\n- Old.\n`);
   assert.ok(checkPack(root).errors.some(error => error.includes('CHANGELOG.md') && error.includes(version)));
+  writeFileSync(resolve(root, 'CHANGELOG.md'), `# Changelog\n\n## ${version}\n\nPrevious release\n----------------\n\n- Old.\n`);
+  assert.ok(checkPack(root).errors.some(error => error.includes('CHANGELOG.md') && error.includes(version)));
+  writeFileSync(resolve(root, 'CHANGELOG.md'), `# Changelog\n\n    ## ${version}\n\n    - Indented code.\n`);
+  assert.ok(checkPack(root).errors.some(error => error.includes('CHANGELOG.md') && error.includes(version)));
   writeFileSync(resolve(root, 'CHANGELOG.md'), `# Changelog\n\n\`\`\`md\n## ${version}\n\n- Fenced.\n\`\`\`\n`);
   assert.ok(checkPack(root).errors.some(error => error.includes('CHANGELOG.md') && error.includes(version)));
   rmSync(resolve(root, 'CHANGELOG.md'));
   assert.ok(checkPack(root).errors.some(error => error.includes('CHANGELOG.md:1: Required file missing')));
+  mkdirSync(resolve(root, 'CHANGELOG.md'));
+  assert.ok(checkPack(root).errors.some(error => error.includes('CHANGELOG.md:1: Required file missing')));
 });
 
-test('mismatched manifest versions fail package validation', t => {
+test('titled changelog links pass and malformed escapes report file-and-line errors', t => {
+  const root = fixture(t);
+  const version = JSON.parse(readFileSync(resolve(root, 'package.json'), 'utf8')).version;
+  writeFileSync(resolve(root, 'CHANGELOG.md'), `# Changelog\n\n## ${version}\n\n- See [Development](docs/development.md "Guide").\n`);
+  assert.deepEqual(checkPack(root).errors, []);
+  writeFileSync(resolve(root, 'CHANGELOG.md'), `# Changelog\n\n## ${version}\n\n- Broken [Notes](notes%.md).\n`);
+  assert.ok(checkPack(root).errors.some(error => error.includes('CHANGELOG.md:5: Malformed local link')));
+});
+
+test('mismatched or malformed manifest versions report the offending manifest', t => {
   const root = fixture(t);
   const pkgPath = resolve(root, 'plugin.json');
   const doc = JSON.parse(readFileSync(pkgPath, 'utf8'));
   doc.version = '0.0.0';
   writeFileSync(pkgPath, JSON.stringify(doc, null, 2) + '\n');
   assert.ok(checkPack(root).errors.some(error => error.includes('plugin.json') && error.includes('0.0.0')));
+  writeFileSync(pkgPath, '{');
+  assert.ok(checkPack(root).errors.some(error => error.startsWith('plugin.json:1: Invalid version manifest:')));
 });
