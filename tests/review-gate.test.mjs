@@ -3,7 +3,7 @@ import { projectDataPath } from '../skills/geppetto-adopt/scripts/project-record
 import { test } from 'node:test';
 import { metricsAudit } from '../skills/geppetto-adopt/scripts/metrics-audit.mjs';
 import assert from 'node:assert/strict';
-import { rmSync, mkdirSync } from 'node:fs';
+import { rmSync, mkdirSync, writeFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { fixture, put, get, git, invoke, config, reviewFixture, invokeReview } from './helpers.mjs';
 import { handleEvent } from '../skills/geppetto-adopt/scripts/hook.mjs';
@@ -339,3 +339,68 @@ test('tool and Stop diagnostic rows survive a broken turn state and bound repeat
   assert.equal(coverage.unjoinedEvaluations, 3);
   assert.equal(coverage.eligibleStopTurns, 1);
 });
+
+test('SessionStart ignores a pre-existing dirty file restored to its original content', async t => {
+  const { cwd, send } = project(t);
+  put(cwd, 'app.mjs', lines(100));
+  await send('SessionStart');
+  put(cwd, 'app.mjs', lines(40));
+  await send('UserPromptSubmit');
+  put(cwd, 'app.mjs', lines(100));
+  assert.deepEqual(await send('Stop'), {});
+  put(cwd, 'app.mjs', lines(140));
+  assert.equal((await send('Stop')).decision, 'block');
+});
+
+test('not-mine records a reason and exempts only the acknowledged diff', async t => {
+  const { cwd, send } = project(t);
+  await send('UserPromptSubmit');
+  put(cwd, 'app.mjs', lines(100));
+  assert.equal((await send('Stop')).decision, 'block');
+  const args = ['--record-review', '--base', 'HEAD', '--outcome', 'not-mine', '--session', 'gate', '--turn', 'one'];
+  assert.equal(invoke('hook.mjs', args, { cwd }).status, 2);
+  const record = invoke('hook.mjs', [...args, '--reason', 'The maintainer restored their editor changes.'], { cwd });
+  assert.equal(record.status, 0, record.stderr);
+  assert.equal(JSON.parse(record.stdout).outcome, 'not-mine');
+  assert.deepEqual(await send('Stop'), {});
+  put(cwd, 'app.mjs', lines(140));
+  assert.equal((await send('Stop')).decision, 'block');
+});
+
+test('an attributed deletion counts even if the same file was absent at SessionStart', async t => {
+  const { cwd, send } = project(t);
+  rmSync(resolve(cwd, 'app.mjs'));
+  await send('SessionStart');
+  put(cwd, 'app.mjs', lines(40));
+  await send('UserPromptSubmit');
+  const file = process.platform === 'win32' ? 'APP.MJS' : 'app.mjs';
+  const edit = { tool_name: 'apply_patch', tool_input: { patch: `*** Begin Patch\n*** Delete File: ${file}\n*** End Patch` } };
+  assert.deepEqual(await send('PreToolUse', edit), {});
+  rmSync(resolve(cwd, 'app.mjs'));
+  await send('PostToolUse', edit);
+  assert.equal((await send('Stop')).decision, 'block');
+  const rows = get(cwd, projectDataPath(cwd, 'hook-events.jsonl')).trim().split('\n').map(JSON.parse);
+  assert.equal(rows.findLast(row => row.hook === 'reviewGate').lines, 40);
+});
+
+for (const source of ['untracked binary', 'staged content of a deleted file']) {
+  test(`not-mine expires on ${source} even when line counts stay the same`, async t => {
+    const { cwd, send } = project(t);
+    await send('UserPromptSubmit');
+    const app = resolve(cwd, 'app.mjs'), binary = resolve(cwd, 'data.bin');
+    rmSync(app);
+    writeFileSync(binary, Buffer.from([0, 1]));
+    const args = ['--record-review', '--base', 'HEAD', '--outcome', 'not-mine', '--session', 'gate', '--turn', 'one',
+      '--reason', 'These pending edits were made in the maintainer editor.'];
+    const record = invoke('hook.mjs', args, { cwd });
+    assert.equal(record.status, 0, record.stderr);
+    assert.deepEqual(await send('Stop'), {});
+    if (source === 'untracked binary') writeFileSync(binary, Buffer.from([0, 2]));
+    else {
+      put(cwd, 'app.mjs', lines(40, 'staged'));
+      assert.equal(git(cwd, ['add', 'app.mjs']).status, 0);
+      rmSync(app);
+    }
+    assert.equal((await send('Stop')).decision, 'block', source);
+  });
+}

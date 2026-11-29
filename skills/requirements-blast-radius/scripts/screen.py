@@ -16,12 +16,15 @@ import math
 import os
 from pathlib import Path, PurePosixPath
 import re
+import signal
 import subprocess
+import sys
 import time
 import urllib.error
 import urllib.request
 
 VERSION = 'requirements-screen-v1'
+CONTEXT_TIMEOUT_SECONDS = 5
 SOURCE_SUFFIXES = set('.ts .tsx .js .jsx .mjs .cjs .py .rs .go .lua .sql .css .scss .sass .less .sh .ps1 .toml .yaml .yml .json .html .vue .svelte .c .cpp .h .hpp .java .kt .swift .rb .php .cs .fs .fsx .ex .exs .erl .hrl .hs .clj .cljs .dart .scala .r .jl .zig .nim .pl .pm .m .mm .cc .cxx .hh .hxx .s .asm .f .f90 .cmake .gradle .groovy .graphql .prisma .proto .tf .hcl .v .sv .vhd .ml .mli .elm .coffee .xml .ini .cfg .conf'.split())
 TEST_PARTS = {'test', 'tests', '__tests__', '__mocks__', 'e2e', 'fixtures', '__fixtures__', 'testdata'}
 QUESTION = ('Would this file behavior have to change or be re-checked for the request to be fully true for the user? '
@@ -38,8 +41,8 @@ REASONS = {
     'unrelated': 'No concrete behavior connected to the requested outcome.'}
 
 
-def git(repo, *args, binary=False):
-    result = subprocess.run(['git', '-C', str(repo), *args], capture_output=True, check=True,
+def git(repo, *args, binary=False, timeout=None):
+    result = subprocess.run(['git', '-C', str(repo), *args], capture_output=True, check=True, timeout=timeout,
                             creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
     return result.stdout if binary else result.stdout.decode('utf-8')
 
@@ -290,27 +293,44 @@ def latest_decider(home):
     return model
 
 
-def resolve_turn(repo, args):
+def resolve_turn(repo, args, timeout=None):
     session = getattr(args, 'session', None)
     turn = getattr(args, 'turn', None)
     hook = Path(__file__).resolve().parents[2] / 'geppetto-adopt/scripts/hook.mjs'
     if not session or turn or not hook.is_file():
         return turn
     result = subprocess.run(['node', str(hook), '--current-turn', '--session', session],
-                            cwd=repo, capture_output=True, text=True,
+                            cwd=repo, capture_output=True, text=True, timeout=timeout,
                             creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
     if result.returncode:
         raise RuntimeError('The active Geppetto turn could not be located for this session.')
     return json.loads(result.stdout)['turn']
 
 
+def prepare_receipt(repo, args):
+    args.turn = resolve_turn(repo, args, timeout=CONTEXT_TIMEOUT_SECONDS)
+    if getattr(args, 'session', None) and not args.turn:
+        raise RuntimeError('No active turn for the requested session.')
+    args._revision = git(repo, 'rev-parse', '--verify', '--end-of-options', args.ref + '^{commit}',
+                         timeout=CONTEXT_TIMEOUT_SECONDS).strip()
+    if not re.fullmatch(r'(?:[a-f0-9]{40}|[a-f0-9]{64})', args._revision):
+        raise ValueError('Git did not return a commit ID.')
+    common = Path(git(repo, 'rev-parse', '--path-format=absolute', '--git-common-dir',
+                      timeout=CONTEXT_TIMEOUT_SECONDS).strip())
+    if not common.is_absolute() or not common.is_dir():
+        raise ValueError('Git did not return an accessible common directory.')
+    args._receipt_log = common.resolve()/'geppetto/hook-events.jsonl'
+    args._receipt_log.parent.mkdir(parents=True, exist_ok=True)
+
+
+def context_failure(error):
+    print(json.dumps({'status': 'failed', 'stage': 'context',
+                      'reason': f'Could not resolve Geppetto turn, Git revision, or receipt destination ({type(error).__name__}).'}),
+          file=sys.stderr)
+    return 1
+
+
 def record_screen(repo, args, run, status, result, started):
-    try:
-        common = Path(git(repo, 'rev-parse', '--path-format=absolute', '--git-common-dir').strip())
-        directory = common / 'geppetto' if common.is_absolute() else repo / '.geppetto'
-    except subprocess.CalledProcessError:
-        directory = repo / '.geppetto'
-    directory.mkdir(parents=True, exist_ok=True)
     event = {'hook': 'requirementsScreen', 'status': status, 'runId': run,
              'ts': datetime.now(timezone.utc).isoformat(), 'host': socket.gethostname(),
              'sessionId': getattr(args, 'session', None), 'turnId': getattr(args, 'turn', None),
@@ -318,21 +338,26 @@ def record_screen(repo, args, run, status, result, started):
              'reason': result.get('reason'), 'stage': getattr(args, '_stage', 'config'), 'fileCount': result.get('file_count'),
              'completedChunks': result.get('completed_chunks'), 'chargedUsd': result.get('charged_usd'),
              'elapsedMs': round((time.perf_counter() - started) * 1000)}
-    path = directory/'hook-events.jsonl'
-    with os.fdopen(os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600), 'ab') as log:
+    with os.fdopen(os.open(args._receipt_log, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600), 'ab') as log:
         log.write((json.dumps(event, separators=(',', ':')) + '\n').encode('utf-8'))
 
 
 def run(args):
     if args.inventory_only or args.mode == 'grep':
         return run_screen(args)
-    started = time.perf_counter()
-    args._stage = 'config'
-    args._revision = None
-    identity = uuid.uuid4().hex
     repo = Path(args.repo).resolve()
     try:
-        args.turn = resolve_turn(repo, args)
+        if getattr(args, 'screen_worker', False):
+            args._revision = args.ref
+            args._receipt_log = Path(args.receipt_log)
+        else:
+            prepare_receipt(repo, args)
+    except (OSError, ValueError, KeyError, RuntimeError, subprocess.SubprocessError) as error:
+        return context_failure(error)
+    started = time.perf_counter()
+    args._stage = 'config'
+    identity = uuid.uuid4().hex
+    try:
         code = run_screen(args)
         path = Path(args.output)
         result = json.loads(path.read_text(encoding='utf-8'))
@@ -360,12 +385,13 @@ def run_screen(args):
         print(reason)
         return 0
     if any(part.casefold() == 'devdata' for part in repo.parts):
-        source = Path(git(repo, 'rev-parse', '--path-format=absolute', '--git-common-dir').strip()).resolve()
+        receipt_log = getattr(args, '_receipt_log', None)
+        source = receipt_log.parents[1] if receipt_log else Path(git(repo, 'rev-parse', '--path-format=absolute', '--git-common-dir').strip()).resolve()
         if any(part.casefold() == 'devdata' for part in source.parts):
             raise ValueError('Private data repositories are outside the source boundary.')
     args._stage = 'inventory'
     request = Path(args.request_file).read_text(encoding='utf-8-sig')
-    revision = git(repo, 'rev-parse', args.ref).strip()
+    revision = getattr(args, '_revision', None) or git(repo, 'rev-parse', args.ref).strip()
     args._revision = revision
     exclusions = []
     files, chunks = inventory(repo, revision, args.chunk_chars, args.source_suffix, exclusions)
@@ -416,7 +442,51 @@ def run_screen(args):
     return 0 if result['complete'] else 1
 
 
-def main():
+def stop_worker(process):
+    if os.name == 'nt':
+        result = subprocess.run(['taskkill.exe', '/PID', str(process.pid), '/T', '/F'],
+                                capture_output=True, timeout=CONTEXT_TIMEOUT_SECONDS,
+                                creationflags=subprocess.CREATE_NO_WINDOW)
+        if result.returncode and process.poll() is None:
+            process.kill()
+            process.wait()
+            raise RuntimeError('Could not terminate the screening process tree.')
+    else:
+        try:
+            os.killpg(process.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+    process.wait()
+
+
+def supervised_screen(args, argv):
+    repo = Path(args.repo).resolve()
+    try:
+        prepare_receipt(repo, args)
+    except (OSError, ValueError, KeyError, RuntimeError, subprocess.SubprocessError) as error:
+        return context_failure(error)
+    child_args = [sys.executable, '-B', str(Path(__file__).resolve()), *argv, '--screen-worker',
+                  '--ref', args._revision, '--receipt-log', str(args._receipt_log)]
+    if args.turn:
+        child_args += ['--turn', args.turn]
+    # A process boundary also stops workers stuck in transport threads.
+    started = time.perf_counter()
+    process = subprocess.Popen(child_args, start_new_session=os.name != 'nt',
+                               creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
+    try:
+        return process.wait(timeout=max(0, started + args.timeout_seconds - time.perf_counter()))
+    except subprocess.TimeoutExpired:
+        stop_worker(process)
+        receipt = {'screenRun': uuid.uuid4().hex, 'complete': False, 'status': 'timed-out',
+                   'reason': 'screen timed out', 'revision': args._revision}
+        args._stage = 'timeout'
+        record_screen(repo, args, receipt['screenRun'], receipt['status'], receipt, started)
+        save_json(Path(args.output), receipt)
+        print(json.dumps(receipt))
+        return 0
+
+
+def main(argv=None, *, supervise=True):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--repo', default='.')
     parser.add_argument('--user', action='store_true', help='Apply --share-source to the user default.')
@@ -434,7 +504,11 @@ def main():
     parser.add_argument('--workers', type=int, default=24, help='Transport parallelism; lower when the provider rejects admission.')
     parser.add_argument('--retries', type=int, default=2, help='Additional transport attempts for HTTP 503 only; use zero for a single attempt.')
     parser.add_argument('--chunk-chars', type=int, default=24000, help='Full-coverage character windows, sized below candidate context limits.')
-    args = parser.parse_args()
+    parser.add_argument('--timeout-seconds', type=float, default=120, help='Wall-clock budget for a semantic screen.')
+    parser.add_argument('--screen-worker', action='store_true', help=argparse.SUPPRESS)
+    parser.add_argument('--receipt-log', help=argparse.SUPPRESS)
+    argv = sys.argv[1:] if argv is None else argv
+    args = parser.parse_args(argv)
     if args.share_source:
         path = (Path.home() if args.user else Path(args.repo).resolve()) / '.geppetto/config.json'
         config = json.loads(path.read_text(encoding='utf-8-sig')) if path.exists() else {}
@@ -446,6 +520,12 @@ def main():
         parser.error('Supply --request-file, --output, --cache and --mode for screening.')
     if args.workers < 1 or args.chunk_chars < 1 or args.retries < 0 or (args.mode == 'chat' and not args.inventory_only and not args.model):
         parser.error('Use positive workers/chunk size, nonnegative retries and supply --model for chat mode.')
+    if not math.isfinite(args.timeout_seconds) or args.timeout_seconds <= 0:
+        parser.error('--timeout-seconds must be positive and finite.')
+    if args.screen_worker and not args.receipt_log:
+        parser.error('Screen workers require a resolved receipt destination.')
+    if supervise and not (args.screen_worker or args.inventory_only or args.mode == 'grep'):
+        return supervised_screen(args, argv)
     return run(args)
 
 

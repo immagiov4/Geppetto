@@ -1,7 +1,7 @@
 import { projectDataPath } from '../skills/geppetto-adopt/scripts/project-records.mjs';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { existsSync, readdirSync } from 'node:fs';
+import { existsSync, readdirSync, rmdirSync, symlinkSync, unlinkSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { fixture, put, get, git, invoke, config, restoreEnv } from './helpers.mjs';
 import { spawnSync } from 'node:child_process';
@@ -52,9 +52,9 @@ test('F2: read-only shell reproductions run without a decision request', async t
   assert.equal(get(cwd, 'README.md'), 'sed\n'); assert.deepEqual(await send('Stop'), {});
   assert.equal(existsSync(projectDataPath(cwd, 'turns.jsonl')), false);
 });
-test('F2: shell effects on clean, dirty, untracked and staged paths ask once at the next tool boundary', async t => {
+test('F2: shell effects on clean, dirty, untracked and staged paths leave reads open and require a decision before a native edit', async t => {
   for (const mode of ['clean', 'dirty', 'untracked', 'staged']) {
-    const { cwd, send, record, rows } = project(t);
+    const { cwd, send, edit, record, rows } = project(t);
     const path = mode === 'untracked' ? 'new.txt' : 'README.md';
     if (['dirty', 'untracked'].includes(mode)) put(cwd, path, 'before\n');
     await send('UserPromptSubmit');
@@ -63,16 +63,21 @@ test('F2: shell effects on clean, dirty, untracked and staged paths ask once at 
     put(cwd, path, 'after!\n'); if (mode === 'staged') git(cwd, ['add', path]);
     await send('PostToolUse', event);
     const read = { tool_name: 'Read', tool_input: { file_path: path } };
-    assert.ok(denied(await send('PreToolUse', read)), mode);
-    assert.deepEqual(await send('PreToolUse', read), {}); assert.equal(record(decision).status, 0);
+    assert.deepEqual(await send('PreToolUse', read), {});
+    assert.ok(denied(await edit()), mode);
+    assert.equal(record(decision).status, 0);
     await send('PostToolUse', event); assert.deepEqual(await send('PreToolUse', read), {});
     await send('Stop'); assert.equal(rows()[0].edited, true);
   }
 });
+const feedbackObserved = cwd => get(cwd, projectDataPath(cwd, 'hook-events.jsonl')).trim().split('\n').map(JSON.parse)
+  .some(row => row.status === 'feedback-result');
 test('F3: gh review intent survives options and positional argument placement', async t => {
   for (const command of ['gh api --method GET repos/o/r/pulls/12/comments', 'gh api -H "Accept: application/vnd.github+json" repos/o/r/pulls/12/comments', 'gh --repo o/r pr view 12 --comments', 'gh -R o/r pr checks 12', 'gh api --hostname github.com --jq . repos/o/r/pulls/12/reviews', 'gh api --preview fixture repos/o/r/pulls/12/comments', 'gh pr view --repo=o/r --comments=true 12', 'gh run view --job 1 12 --log-failed']) {
-    const { send, edit, record } = project(t); await send('UserPromptSubmit'); assert.equal(record(decision).status, 0);
-    await send('PostToolUse', { tool_name: 'Bash', tool_input: { command } }); assert.ok(denied(await edit()), command);
+    const { cwd, send, edit, record } = project(t); await send('UserPromptSubmit'); assert.equal(record(decision).status, 0);
+    await send('PostToolUse', { tool_name: 'Bash', tool_input: { command } });
+    assert.deepEqual(await edit(), {});
+    assert.ok(feedbackObserved(cwd), command);
   }
 });
 test('N1: each shell command owns its review flags and help request', async t => {
@@ -86,8 +91,9 @@ test('N1: each shell command owns its review flags and help request', async t =>
       ['echo done', 'gh pr view 12 --comments --help', false],
     ]) {
       const command = `${left}${separator}${right}`;
-      const { send, edit, record } = project(t); await send('UserPromptSubmit'); assert.equal(record(decision).status, 0);
-      await send('PostToolUse', { tool_name: 'Bash', tool_input: { command } }); assert.equal(denied(await edit()), expected, command);
+      const { cwd, send, record } = project(t); await send('UserPromptSubmit'); assert.equal(record(decision).status, 0);
+      await send('PostToolUse', { tool_name: 'Bash', tool_input: { command } });
+      assert.equal(feedbackObserved(cwd), expected, command);
     }
   }
 });
@@ -103,8 +109,9 @@ test('N1: quoted separators stay within arguments and pipelines retain review in
     ['echo --help;python skills/code-review/scripts/run_review.py', true],
     ['python skills/code-review/scripts/run_review.py --help;echo done', false],
   ]) {
-    const { send, edit, record } = project(t); await send('UserPromptSubmit'); assert.equal(record(decision).status, 0);
-    await send('PostToolUse', { tool_name: 'exec_command', tool_input: { cmd: command } }); assert.equal(denied(await edit()), expected, command);
+    const { cwd, send, record } = project(t); await send('UserPromptSubmit'); assert.equal(record(decision).status, 0);
+    await send('PostToolUse', { tool_name: 'exec_command', tool_input: { cmd: command } });
+    assert.equal(feedbackObserved(cwd), expected, command);
   }
 });
 test('N2: nested project shell observation resolves dirty paths from the Git root and excludes siblings', async t => {
@@ -122,8 +129,9 @@ test('N2: nested project shell observation resolves dirty paths from the Git roo
     assert.equal(execution.status, 0, execution.stderr); assert.equal(get(cwd, target), 'after!\n');
     await send('PostToolUse', event);
     const read = { tool_name: 'Read', tool_input: { file_path: path } };
-    assert.equal(denied(await send('PreToolUse', read)), mode !== 'sibling', mode);
     assert.deepEqual(await send('PreToolUse', read), {});
+    const events = get(cwd, projectDataPath(cwd, 'hook-events.jsonl')).trim().split('\n').map(JSON.parse);
+    assert.equal(events.some(row => row.status === 'observed-edit'), mode !== 'sibling', mode);
     if (mode !== 'sibling') { assert.equal(record(decision).status, 0); await send('PostToolUse', event); assert.deepEqual(await send('PreToolUse', read), {}); }
   }
 });
@@ -157,12 +165,32 @@ test('bare Stop and edit-free turns never request or persist a decision', async 
   for (const [tool_name, tool_input] of [['Read', {}], ['Bash', { command: 'git diff --stat' }], ['exec_command', { cmd: 'Get-Content README.md' }]]) assert.deepEqual(await send('PreToolUse', { tool_name, tool_input }), {});
   assert.deepEqual(await send('Stop'), {}); assert.equal(existsSync(projectDataPath(cwd, 'turns.jsonl')), false);
 });
-test('native file writes gate, while shell and recording commands remain available', async t => {
+test('native file writes gate, while shell reads and recording commands remain available', async t => {
   for (const [tool_name, tool_input] of [['Write', {}], ['MultiEdit', {}], ['functions.apply_patch', '*** Begin Patch'], ['mcp__filesystem__write_file', {}], ['mcp.filesystem.edit_file', {}]]) {
     const { send } = project(t); assert.ok(denied(await send('PreToolUse', { tool_name, tool_input })), JSON.stringify(tool_input));
   }
   const { send } = project(t);
-  for (const command of ['node hook.mjs --record-turn - --session session', 'echo "x > y"', 'rg "Set-Content" .', 'rg "writeFileSync" .', 'echo title > README.md', 'Set-Content README.md title', 'sed -i s/a/b/ README.md', 'python -c "open(\'README.md\',\'w\').write(\'title\')"']) assert.deepEqual(await send('PreToolUse', { tool_name: 'Bash', tool_input: { command } }), {});
+  for (const command of ['node hook.mjs --record-turn - --session session', 'echo "x > y"', 'rg "Set-Content" .', 'rg "writeFileSync" .', 'gh run view 42 2>&1']) assert.deepEqual(await send('PreToolUse', { tool_name: 'Bash', tool_input: { command } }), {});
+});
+
+test('recognized shell writes require a turn decision even next to reads and compliance commands', async t => {
+  const { send, record } = project(t);
+  await send('UserPromptSubmit');
+  const shell = command => send('PreToolUse', { tool_name: 'Bash', tool_input: { command } });
+  const writes = [
+    'echo title > README.md', 'Set-Content README.md title', 'sed -i s/a/b/ README.md',
+    'python -c "open(\'README.md\',\'w\').write(\'title\')"',
+    'node -e "require(\'fs\').writeFileSync(\'README.md\', \'title\')"',
+    'gh run view 42 && echo title > README.md',
+    'node hook.mjs --record-turn - --session session; Set-Content README.md title',
+    'node hook.mjs --record-review --base HEAD | Tee-Object -FilePath README.md',
+    'node signal.mjs "Observed a failure" && echo title >> README.md',
+    'gh run view 42 >README.md',
+    'echo title > README.md && gh run view 42',
+  ];
+  for (const command of writes) assert.ok(denied(await shell(command)), command);
+  assert.equal(record(decision).status, 0);
+  for (const command of writes) assert.deepEqual(await shell(command), {}, command);
 });
 test('configuration generates questions, validation and custom skill instructions; empty checks stay quiet', async t => {
   const { cwd, home, send, edit, record, rows } = project(t, { turnChecks: [{ id: 'privacy', question: 'Does this edit expose private material?', skill: 'privacy-review' }] });
@@ -181,25 +209,27 @@ test('invalid and duplicate check definitions fail at the configuration boundary
     const { cwd } = project(t, { turnChecks }); const result = invoke('audit.mjs', ['--json'], { cwd }); assert.notEqual(result.status, 0); assert.match(result.stderr, /turnChecks/);
   }
 });
-test('review reads rearm feedback alone, duplicate results and unrelated commands keep it valid', async t => {
+test('review results are observable once and preserve the current decision', async t => {
   for (const [tool_name, command] of [['Bash', 'gh api repos/o/r/pulls/12/comments'], ['exec_command', 'gh api repos/o/r/pulls/12/reviews --paginate'], ['Bash', 'gh pr view 12 --comments'], ['Bash', 'python skills/code-review/scripts/run_review.py --base HEAD'], ['wait_agent', null], ['Bash', 'gh run view 12 --log-failed']]) {
-    const { send, edit, record, rows } = project(t); await send('UserPromptSubmit'); assert.equal(record(decision).status, 0); await edit();
+    const { cwd, send, edit, record, rows } = project(t); await send('UserPromptSubmit'); assert.equal(record(decision).status, 0); await edit();
     const event = { tool_name, tool_input: command ? { command } : {}, tool_use_id: 'review-result' };
-    await send('PostToolUse', event); assert.ok(denied(await edit()), command ?? tool_name); assert.equal(record(null).status, 2);
-    assert.equal(record({ feedback: { applies: true, on: 'Incoming review.', action: 'Validated the finding at its owner.' } }).status, 0);
+    await send('PostToolUse', event); assert.deepEqual(await edit(), {}, command ?? tool_name);
     await send('PostToolUse', event); assert.deepEqual(await edit(), {}); await send('Stop');
-    assert.equal(rows()[0].requirements.changes, false); assert.equal(rows()[0].feedback.applies, true); assert.equal(rows()[0].decisions.length, 2);
+    assert.equal(rows()[0].decisions.length, 1);
+    const events = get(cwd, projectDataPath(cwd, 'hook-events.jsonl')).trim().split('\n').map(JSON.parse);
+    assert.equal(events.filter(row => row.status === 'feedback-result').length, 1);
   }
   const { send, edit, record } = project(t); await send('UserPromptSubmit'); record(decision);
   for (const command of ['gh api repos/o/r/issues/12/comments', 'gh pr view 12 --json body', 'echo "gh pr view --comments"', 'git diff', 'gh run view 12 --json conclusion']) await send('PostToolUse', { tool_name: 'Bash', tool_input: { command } });
   assert.deepEqual(await edit(), {});
 });
-test('custom rearm patterns replace defaults and continuation cannot bypass renewed feedback', async t => {
-  const { send, edit, record } = project(t, { turnChecks: { rearmOn: [{ tool: '^Read$', command: '^review\\.json$' }] } });
+test('custom result matching replaces defaults and preserves a continuation decision', async t => {
+  const { cwd, send, edit, record } = project(t, { turnChecks: { rearmOn: [{ tool: '^Read$', command: '^review\\.json$' }] } });
   await send('UserPromptSubmit'); record({ continuation: true });
   await send('PostToolUse', { tool_name: 'Bash', tool_input: { command: 'gh pr view --comments' } }); assert.deepEqual(await edit(), {});
-  await send('PostToolUse', { tool_name: 'Read', tool_input: { command: 'review.json' } }); assert.ok(denied(await edit())); assert.equal(record({ continuation: true }).status, 2);
-  assert.equal(record({ feedback: { applies: false } }).status, 0); assert.deepEqual(await edit(), {});
+  await send('PostToolUse', { tool_name: 'Read', tool_input: { command: 'review.json' } }); assert.deepEqual(await edit(), {});
+  const events = get(cwd, projectDataPath(cwd, 'hook-events.jsonl')).trim().split('\n').map(JSON.parse);
+  assert.equal(events.filter(row => row.status === 'feedback-result').length, 1);
 });
 test('concurrent Codex edits remain denied until a decision, and the next turn is gated', async t => {
   const { send, edit, record } = project(t); await send('UserPromptSubmit'); assert.equal((await Promise.all([edit(), edit()])).filter(denied).length, 2);
@@ -287,5 +317,82 @@ test('a scoped pending foundation blocks its own paths and permits a known unrel
   const recordCommand = 'node "' + script + '" --record-turn \'{}\' --session "session" --turn "turn"';
   assert.ok(!denied(await edit({ tool_name: 'exec_command', tool_input: { command: recordCommand } })));
   assert.ok(!denied(await edit({ tool_name: 'exec_command', tool_input: { command: recordCommand.replace(' --turn "turn"', '') } })));
-  assert.ok(denied(await edit({ tool_name: 'exec_command', tool_input: { command: recordCommand + '; Write-Output later' } })));
+  assert.ok(!denied(await edit({ tool_name: 'exec_command', tool_input: { command: recordCommand + '; Write-Output later' } })));
+});
+
+test('hook-feedback-reblock: reads and compliance commands remain available after a shell edit', async t => {
+  const { cwd, send, edit, record } = project(t);
+  await send('UserPromptSubmit');
+  put(cwd, 'README.md', 'Changed by an opaque command.');
+  await send('PostToolUse', { tool_name: 'Bash', tool_input: { command: 'opaque-program' } });
+  for (const tool_name of ['Read', 'Grep', 'Glob', 'mcp__github__pull_request_read', 'mcp__t3_code__t3_thread_read']) {
+    assert.ok(!denied(await send('PreToolUse', {tool_name, tool_input: {}})), tool_name);
+  }
+  const hook = fileURLToPath(new URL('../skills/geppetto-adopt/scripts/hook.mjs', import.meta.url)).replaceAll('\\', '/');
+  const signal = hook.replace('hook.mjs', 'signal.mjs');
+  for (const command of [
+    'gh run view 42 --log-failed',
+    `node "${hook}" --record-turn '${JSON.stringify(decision)}' --session session`,
+    `node "${hook}" --record-review --base HEAD --outcome not-mine --session session --reason "External change"`,
+    `node "${signal}" "Observed a false positive" --key hook-feedback-reblock --session session --category workflow`,
+  ]) assert.ok(!denied(await send('PreToolUse', { tool_name: 'Bash', tool_input: { command } })), command);
+  assert.ok(denied(await edit()));
+  assert.equal(record(decision).status, 0);
+  for (const [tool_name, tool_input] of [
+    ['Bash', { command: 'gh run view 42 --log-failed' }], ['wait_agent', {}], ['mcp__github__pull_request_read', {}],
+  ]) {
+    await send('PostToolUse', { tool_name, tool_input });
+    assert.ok(!denied(await edit()), tool_name);
+  }
+});
+
+test('brief-write-gate-screen: external writes bypass the edit gate while mixed patches are gated', async t => {
+  const { cwd, send, edit, record } = project(t, { screen: { shareSource: true } });
+  const outside = resolve(fixture(t), 'brief.md');
+  const write = path => send('PreToolUse', { tool_name: 'Write', tool_input: { file_path: path } });
+  const patch = paths => send('PreToolUse', { tool_name: 'apply_patch', tool_input: { input: paths.map(path => '*** Update File: ' + path).join('\n') } });
+  await send('UserPromptSubmit');
+  assert.ok(!denied(await write(outside)));
+  assert.ok(!denied(await write('../brief.md')));
+  assert.ok(!denied(await patch([outside])));
+  assert.ok(denied(await patch([outside, 'README.md'])));
+  if (process.platform === 'win32') assert.ok(denied(await write(resolve(cwd, 'README.md').toUpperCase())));
+  assert.ok(denied(await edit()));
+  const pending = { ...decision, requirements: { changes: true, what: 'Define stored records', foundation: 'pending' } };
+  assert.equal(record(pending).status, 0);
+  assert.ok(!denied(await write(outside)));
+  assert.ok(denied(await edit()));
+});
+
+test('both the link entry and the resolved write destination can put an edit inside the project', async t => {
+  const { cwd, send } = project(t);
+  const outside = fixture(t);
+  const inbound = resolve(outside, 'inbound');
+  const outbound = resolve(cwd, 'outbound');
+  const indexedPath = 'outbound/notes.md';
+  put(cwd, indexedPath, 'Indexed file.\n');
+  git(cwd, ['add', '--', indexedPath]);
+  // Git still lists this indexed path after its parent becomes a link.
+  unlinkSync(resolve(cwd, indexedPath));
+  rmdirSync(outbound);
+  put(outside, 'notes.md', 'External file.\n');
+  const directoryLink = process.platform === 'win32' ? 'junction' : 'dir';
+  symlinkSync(cwd, inbound, directoryLink);
+  symlinkSync(outside, outbound, directoryLink);
+  await send('UserPromptSubmit');
+  const write = path => send('PreToolUse', { tool_name: 'Write', tool_input: { path } });
+  const remove = path => send('PreToolUse', { tool_name: 'delete_file', tool_input: { path } });
+
+  assert.ok(denied(await remove(outbound)), 'removing a link modifies its in-project directory entry');
+  assert.ok(denied(await write(resolve(inbound, 'new.mjs'))), 'creating a child through an incoming link modifies the project');
+  assert.deepEqual(await write(resolve(outside, 'external.mjs')), {});
+  const dangling = resolve(outside, 'dangling');
+  try {
+    symlinkSync(resolve(inbound, 'missing.mjs'), dangling, 'file');
+  } catch (error) {
+    if (process.platform !== 'win32' || !['EPERM', 'EACCES'].includes(error.code)) throw error;
+    t.diagnostic('Windows denied creation of file symlinks. Directory-junction assertions ran.');
+    return;
+  }
+  assert.ok(denied(await write(dangling)), 'the missing file behind a dangling link belongs to the project');
 });

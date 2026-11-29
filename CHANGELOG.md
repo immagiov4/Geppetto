@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.29.2
+
+- Exclude unchanged session-start dirty files from the independent review threshold while counting edits attributed to the current turn. A `not-mine` disposition requires a reason and expires when the reviewable diff, staged content or untracked file contents change.
+- Keep reads and hook recording commands available. CI, review and delegate results preserve the current turn decision. Recognized shell writes need that decision even when chained with a read or recording command.
+- Keep known file writes outside the active project out of the edit gate. Check both the link entry and its resolved destination. Semantic screening resolves its receipt context before the 120-second default budget starts, then stops the worker and its descendants on timeout and records the result.
+- Accept global memory buckets and buckets linked to the project as learning owners. A new lesson still needs a change to its owner.
+
 ## 0.29.1
 
 - Resolve Windows root junction workspaces consistently across `projectRoot`, turn-message discovery and hook-state checks, fixing Antigravity and Codex hook attribution when a repository is opened through a junction path.

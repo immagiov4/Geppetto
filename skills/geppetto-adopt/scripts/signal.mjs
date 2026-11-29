@@ -48,7 +48,10 @@ export async function recordSignal(root, input) {
   const { active, turn } = await withTurnLock(`${statePath}.lock`, async () => {
     const active = (await readTurnState(root, input.session, input.turn)) ?? {}, current = active.turn && (!input.turn || active.turn === input.turn);
     const decision = current ? await jsonFile(resolve(root, '.geppetto/hook-state', `decision-${sessionHash}-${hash(active.turn)}.json`), {}) : {};
-    if (current && active.userEpoch && active.userEpoch === active.epoch && decision.epoch !== active.epoch) throw new UsageError('Record the new user message with hook.mjs --record-turn before classifying its signal.');
+    if (current && active.userEpoch && active.userEpoch === active.epoch && decision.epoch !== active.epoch) {
+      if (input.source === 'agent') return { active, turn: null };
+      throw new UsageError('Record the new user message with hook.mjs --record-turn before classifying its signal, or use --source agent for an independently observed issue.');
+    }
     const row = decision.decisions?.length ? decision : (await localRecords(root, 'turns')).findLast(row => row.sessionId === input.session && (!input.turn || row.turnId === input.turn));
     return { active, turn: userTurnDecision(row?.decisions?.length ? { decisions: row.decisions.slice(row.userDecisionIndex ?? 0) } : row) };
   });

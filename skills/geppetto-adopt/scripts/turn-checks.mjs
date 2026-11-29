@@ -28,7 +28,12 @@ export const decisionFields = id => ({ requirements: ['changes', 'what'], feedba
 export const userTurnDecision = row => row?.decisions?.[0]?.decision ?? row;
 export const toolName = event => typeof event.tool_name === 'string' ? event.tool_name.split(/[.:/]/).at(-1) : '';
 export const toolCommand = event => typeof event.tool_input === 'string' ? event.tool_input : event.tool_input?.command ?? event.tool_input?.cmd ?? event.tool_input?.CommandLine ?? '';
-export const modifyingTool = event => /^(write|edit|multiedit|apply_patch|(?:mcp__\w+__)?(?:write_file|write_text_file|append_file|edit_file|patch_file|create_file|delete_file|move_file))$/i.test(toolName(event));
+const nativeFileWriter = /^(write|edit|multiedit|apply_patch|(?:mcp__\w+__)?(?:write_file|write_text_file|append_file|edit_file|patch_file|create_file|delete_file|move_file))$/i;
+const shellTool = /^(bash|exec_command|shell_command|shell|run_command)$/i;
+const fileCommands = /^(?:set-content|add-content|clear-content|out-file|new-item|remove-item|move-item|copy-item|rename-item|rm|rmdir|mkdir|mv|cp|touch|tee|truncate|del|erase|ren)$/i;
+export const nativeFileTool = event => nativeFileWriter.test(toolName(event));
+export const modifyingTool = event => nativeFileTool(event) ||
+  (shellTool.test(toolName(event)) && commandSegments(toolCommand(event)).some(writesFromShell));
 const words = command => (command.match(/(?:[^\s"']+|"(?:\\.|[^"\\])*"|'[^']*')+/g) ?? []).map(word => word.replace(/"((?:\\.|[^"\\])*)"|'([^']*)'/g, (_, double, single) => double === undefined ? single : double.replace(/\\(["\\])/g, '$1')));
 const valueFlags = new Set(['-C', '--git-dir', '--work-tree', '--prefix', '--cwd', '--registry', '--dir', '--repo', '-R', '--hostname', '--header', '-H', '--method', '-X', '--jq', '-q', '--template', '-t', '--field', '-F', '--raw-field', '-f', '--input', '--cache', '--preview', '-p', '--json', '--limit', '-L', '--branch', '-b', '--commit', '-c', '--job', '-j', '--body-file', '--body', '--record-turn', '--session', '--turn', '--match-head-commit', '--subject', '--author-email']);
 export function commandArgs(command, { strictPrefix = false, argumentFlags = valueFlags } = {}) {
@@ -42,7 +47,25 @@ export function commandArgs(command, { strictPrefix = false, argumentFlags = val
   }
   return { executable, positional, flags };
 }
-export const commandSegments = command => (command.match(/(?:[^"';&|\r\n]|"(?:\\.|[^"\\])*"|'[^']*')+/g) ?? ['']);
+export const commandSegments = command => (command.match(/(?:[<>]&[\d-]+|>\||[^"';&|\r\n]|"(?:\\.|[^"\\])*"|'[^']*')+/g) ?? ['']);
+function writesFromShell(command) {
+  const unquoted = command.replace(/"(?:\\.|[^"\\])*"|'[^']*'|\\[<>]/g, 'x');
+  if (/(?:>>|>\|?)(?![>&])\s*[^&\s]/.test(unquoted)) return true;
+  const [name, ...args] = words(command), executable = name?.split(/[\\/]/).at(-1)?.replace(/\.exe$/i, '').toLowerCase();
+  if (fileCommands.test(executable ?? '')) return !args.some(arg => /^-(?:whatif|help|-help)$/i.test(arg));
+  if (executable === 'tee-object') return !args.some(arg => /^-variable$/i.test(arg));
+  if (executable === 'sed') return args.some(arg => /^-i|^--in-place(?:=|$)/.test(arg));
+  if (executable === 'find') return args.includes('-delete');
+  if (executable === 'node') {
+    const inline = args.findIndex(arg => ['-e', '--eval'].includes(arg));
+    return inline >= 0 && /\b(?:writeFile|appendFile|createWriteStream|unlink|rename|mkdir|rmdir|rm|copyFile|truncate)(?:Sync)?\s*\(/.test(args[inline + 1] ?? '');
+  }
+  if (/^(?:py|python(?:3(?:\.\d+)?)?)$/.test(executable ?? '')) {
+    const inline = args.indexOf('-c');
+    return inline >= 0 && /(?:\bopen\([^,\r\n]+,\s*(?:mode\s*=\s*)?['"][waxrbt]*[wax+][waxrbt+]*['"]|\.(?:write_text|write_bytes|unlink|rename|mkdir|rmdir|touch)\s*\()/.test(args[inline + 1] ?? '');
+  }
+  return false;
+}
 export const reviewResult = (event, policy) => commandSegments(toolCommand(event)).some(command => {
   const { executable, positional, flags } = commandArgs(command);
   if (words(command).some(token => ['--help', '-h'].includes(token))) return false;

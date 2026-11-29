@@ -54,7 +54,7 @@ test('an eligible substantial turn requires a provider screen event for the curr
     'spec.loader.exec_module(screen)',
     'screen.decisions_catalog = lambda: [{"id":"perplexity/pplx-decider-v1.3:free","created":1}]',
     'screen.api = lambda *args, **kwargs: {"model":"perplexity/pplx-decider-v1.3:free","answers":{"relevant":{"type":"noul","noul":0.8},"reason":{"type":"choice","choice":"capability"}}}',
-    'raise SystemExit(screen.main())',
+    'raise SystemExit(screen.main(supervise=False))',
   ].join('\n');
   const screen = spawnSync('python', ['-B', '-c', command,
     resolve(repo, 'skills/requirements-blast-radius/scripts/screen.py'),
@@ -66,4 +66,32 @@ test('an eligible substantial turn requires a provider screen event for the curr
   decision.requirements.screenRun = response.screenRun;
   assert.equal(response.served_models[0], 'perplexity/pplx-decider-v1.3:free');
   assert.deepEqual(await recordTurn(root, ctx.session_id, ctx.turn_id, decision), decision);
+});
+
+test('brief-write-gate-screen: a slow screen produces a timeout receipt that admits an edit', async t => {
+  const root = fixture(t), saved = { ...process.env };
+  t.after(() => restoreEnv(saved));
+  process.env.OPENROUTER_API_KEY = 'fixture';
+  for (const args of [['init','-q'], ['config','user.name','Fixture'], ['config','user.email','fixture@example.invalid']]) git(root, args);
+  put(root, '.geppetto/config.json', { ...config(), screen: { shareSource: true } });
+  put(root, 'source.py', 'value = True');
+  git(root, ['add','.']); git(root, ['commit','-qm','fixture']);
+  const ctx = { cwd: root, session_id: 'slow-screen', turn_id: 'active' };
+  await handleEvent({ ...ctx, hook_event_name: 'UserPromptSubmit' });
+  put(root, 'request.txt', 'Update application reports.');
+  put(root, 'sitecustomize.py', 'import time, urllib.request\nurllib.request.urlopen = lambda *a, **k: time.sleep(30)\n');
+  const responseFile = resolve(root, 'result.json');
+  const result = spawnSync('python', ['-B', resolve(repo, 'skills/requirements-blast-radius/scripts/screen.py'),
+    '--repo', root, '--request-file', resolve(root, 'request.txt'), '--cache', resolve(root, 'cache'),
+    '--session', ctx.session_id, '--output', responseFile, '--timeout-seconds', '8'],
+  { cwd: root, windowsHide: true, encoding: 'utf8', timeout: 20000, env: { ...process.env, PYTHONPATH: root } });
+  assert.equal(result.status, 0, result.stdout + result.stderr);
+  assert.ok(JSON.parse(get(root, 'result.manifest.json')).files.some(file => file.path === 'source.py'));
+  const receipt = JSON.parse(get(root, responseFile));
+  assert.equal(receipt.reason, 'screen timed out');
+  assert.equal(receipt.complete, false);
+  const decision = { requirements: { changes: true, what: 'Update application reports.', foundation: false, screenRun: receipt.screenRun },
+    feedback: { applies: false }, frustration: { applies: false } };
+  assert.deepEqual(await recordTurn(root, ctx.session_id, ctx.turn_id, decision), decision);
+  assert.deepEqual(await handleEvent({ ...ctx, hook_event_name: 'PreToolUse', tool_name: 'Edit', tool_input: { file_path: 'source.py' } }), {});
 });
