@@ -1,6 +1,7 @@
 """Check project installation and global/project hook coexistence."""
 import importlib.util
 import json
+import os
 from pathlib import Path
 import subprocess
 import tempfile
@@ -102,8 +103,11 @@ class ProjectChecks(unittest.TestCase):
         with tempfile.TemporaryDirectory() as folder:
             root=Path(folder); (root/'request.txt').write_text('Implement feature')
             (root/'.geppetto').mkdir(); (root/'.geppetto/config.json').write_text('{"screen":{"shareSource":true}}')
+            screen.git(root, 'init', '-q')
+            screen.git(root, '-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', 'commit', '--allow-empty', '-qm', 'fixture')
             args=SimpleNamespace(repo=str(root),ref='HEAD',request_file=str(root/'request.txt'),output=str(root/'out.json'),cache=str(root/'cache'),chunk_chars=10,source_suffix=[],inventory_only=False,mode='decisions',model='fixture')
-            with patch.dict('os.environ',{},clear=True), patch.object(screen,'git',return_value='fixture'), patch.object(screen,'inventory',return_value=([],[])), patch.object(screen,'api') as api:
+            with patch.dict(os.environ), patch.object(screen,'api') as api:
+                os.environ.pop('OPENROUTER_API_KEY', None)
                 self.assertEqual(screen.run(args),0)
                 self.assertFalse(api.called)
             result=json.loads((root/'out.json').read_text())

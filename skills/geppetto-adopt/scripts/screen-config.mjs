@@ -40,6 +40,6 @@ export async function matchingScreenRun(root, runId, session, turn, started) {
     row.hook === 'requirementsScreen' && row.runId === runId && row.sessionId === session &&
     row.turnId === turn && Date.parse(row.ts) >= started && row.mode === 'decisions' &&
     row.revision === git.stdout.trim() && typeof row.worktree === 'string' && samePath(root, row.worktree) &&
-    (['completed', 'partial'].includes(row.status) || row.status === 'failed' &&
+    (['completed', 'partial'].includes(row.status) || (row.status === 'timed-out' && row.reason === 'screen timed out') || row.status === 'failed' &&
       ['catalog', 'decisions'].includes(row.stage)));
 }

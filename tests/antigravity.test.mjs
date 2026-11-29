@@ -187,7 +187,7 @@ test('Antigravity PreToolUse gates edits with deny, returns explicit allow on pa
   assert.deepEqual(JSON.parse(res.stdout), {});
 });
 
-test('Antigravity PostToolUse returns {}, logs reads and metrics, re-arms on review commands, and queues learnNudge for PreInvocation', t => {
+test('Antigravity PostToolUse returns {}, logs reads and metrics, observes successful review commands, and queues learnNudge for PreInvocation', t => {
   const home = fixture(t);
   const cwd = fixture(t);
   initRepo(cwd, { 'src/app.js': 'export const a = 1;\n', 'skills/demo/SKILL.md': '---\nname: demo\ndescription: demo\n---\n' });
@@ -249,7 +249,7 @@ test('Antigravity PostToolUse returns {}, logs reads and metrics, re-arms on rev
   const metrics = get(cwd, '.git/geppetto/metrics.jsonl').trim().split('\n').map(JSON.parse);
   assert.ok(metrics.some(m => m.kind === 'suite' && m.key === 'npm test' && m.harness === 'antigravity'));
 
-  // Verify failed feedback lookup (error set) does NOT re-arm feedback, while successful lookup DOES.
+  // Verify only a successful feedback lookup is observed.
   invoke('hook.mjs', ['--record-turn', JSON.stringify({
     requirements: { changes: false }, feedback: { applies: false }, frustration: { applies: false },
   }), '--session', sid], { cwd, home });
@@ -269,7 +269,7 @@ test('Antigravity PostToolUse returns {}, logs reads and metrics, re-arms on rev
     toolCall: { id: 'gh1', name: 'run_command', args: { CommandLine: 'gh pr view --comments' } },
   }, { home });
   const events = get(cwd, '.git/geppetto/hook-events.jsonl').trim().split('\n').map(JSON.parse);
-  assert.ok(events.some(e => e.hook === 'turnGate' && e.status === 'rearmed'));
+  assert.equal(events.filter(e => e.hook === 'turnGate' && e.status === 'feedback-result').length, 1);
 });
 
 test('Antigravity transcript detects new USER_EXPLICIT USER_INPUT and ignores SYSTEM_MESSAGE', t => {
@@ -640,7 +640,7 @@ test('Antigravity steering preserves review baseline, pre-HEAD repo delivers lea
   assert.match(longDelivered.injectSteps?.[0]?.systemMessage?.systemMessage ?? '', /\$geppetto-learn/);
 });
 
-test('Daemon launches and legacy 0.25.0 rearmOn defaults behave safely', t => {
+test('Daemon launches are ignored and legacy 0.25.0 result patterns preserve decisions', t => {
   const cwd = fixture(t);
   initRepo(cwd, { 'src/app.js': 'export const x = 1;\n', 'skills/demo/SKILL.md': '---\nname: demo\ndescription: demo\n---\n' });
   // Simulate an untouched 0.25.0 project config whose rearmOn lacks run_command / invoke_subagent.
@@ -663,7 +663,7 @@ test('Daemon launches and legacy 0.25.0 rearmOn defaults behave safely', t => {
     requirements: { changes: false }, feedback: { applies: false }, frustration: { applies: false },
   }), '--session', sid], { cwd });
 
-  // Daemon launch does NOT log skill reads and does NOT re-arm feedback.
+  // Daemon launches do not log skill reads or completed feedback.
   agHook(cwd, {
     hookEventName: 'PostToolUse', conversationId: sid, transcriptPath: transcript,
     toolCall: { id: 'd-read', name: 'run_command', args: { CommandLine: 'cat skills/demo/SKILL.md', IsDaemon: true } },
@@ -677,9 +677,9 @@ test('Daemon launches and legacy 0.25.0 rearmOn defaults behave safely', t => {
     hookEventName: 'PreToolUse', conversationId: sid, transcriptPath: transcript,
     toolCall: { id: 'e-after-daemon', name: 'edit_file', args: { Path: 'src/app.js' } },
   });
-  assert.deepEqual(JSON.parse(editRes.stdout), { decision: 'allow' }, 'Daemon review launch does not re-arm feedback');
+  assert.deepEqual(JSON.parse(editRes.stdout), { decision: 'allow' }, 'Daemon launch preserves the decision');
 
-  // Executed review command DOES re-arm even on legacy 0.25.0 rearmOn config!
+  // A completed review result matches the legacy pattern and preserves the decision.
   agHook(cwd, {
     hookEventName: 'PostToolUse', conversationId: sid, transcriptPath: transcript,
     toolCall: { id: 'exec-and', name: 'run_command', args: { CommandLine: 'git status && gh pr view --comments' } },
@@ -688,10 +688,8 @@ test('Daemon launches and legacy 0.25.0 rearmOn defaults behave safely', t => {
     hookEventName: 'PreToolUse', conversationId: sid, transcriptPath: transcript,
     toolCall: { id: 'e-after-and', name: 'edit_file', args: { Path: 'src/app.js' } },
   });
-  assert.equal(JSON.parse(editRes.stdout).decision, 'deny', 'Executed && review command re-arms feedback on upgraded 0.25.0 config');
+  assert.equal(JSON.parse(editRes.stdout).decision, 'allow');
 
-  // Re-record feedback, then invoke_subagent also re-arms on upgraded 0.25.0 config.
-  invoke('hook.mjs', ['--record-turn', JSON.stringify({ feedback: { applies: false } }), '--session', sid], { cwd });
   agHook(cwd, {
     hookEventName: 'PostToolUse', conversationId: sid, transcriptPath: transcript,
     toolCall: { id: 'sub1', name: 'invoke_subagent', args: { Role: 'Reviewer' } },
@@ -700,7 +698,9 @@ test('Daemon launches and legacy 0.25.0 rearmOn defaults behave safely', t => {
     hookEventName: 'PreToolUse', conversationId: sid, transcriptPath: transcript,
     toolCall: { id: 'e-after-sub', name: 'edit_file', args: { Path: 'src/app.js' } },
   });
-  assert.equal(JSON.parse(editRes.stdout).decision, 'deny', 'invoke_subagent re-arms feedback on upgraded 0.25.0 config');
+  assert.equal(JSON.parse(editRes.stdout).decision, 'allow');
+  const events = get(cwd, '.git/geppetto/hook-events.jsonl').trim().split('\n').map(JSON.parse);
+  assert.equal(events.filter(row => row.status === 'feedback-result').length, 2);
 });
 
 test('machine.mjs, maintenance.mjs, audit.mjs and update-check.mjs handle Antigravity edge cases cleanly', async t => {

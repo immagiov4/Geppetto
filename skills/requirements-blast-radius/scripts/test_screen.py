@@ -3,7 +3,10 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import subprocess
+import sys
 import tempfile
+import time
 import unittest
 import urllib.error
 from unittest.mock import patch
@@ -13,6 +16,65 @@ screen = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(screen)
 
 class ScreenChecks(unittest.TestCase):
+    def test_revision_timeout_is_an_explicit_context_error_without_a_receipt(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            screen.git(root, 'init', '-q')
+            output = root/'result.json'
+            args = ['--repo', folder, '--request-file', str(root/'request.txt'),
+                    '--cache', str(root/'cache'), '--output', str(output), '--timeout-seconds', '0.5',
+                    '--session', 'fixture', '--turn', 'active']
+            with patch.object(screen, 'git', side_effect=subprocess.TimeoutExpired('git rev-parse', 5)):
+                self.assertEqual(screen.main(args), 1)
+            self.assertFalse(output.exists())
+            self.assertFalse((root/'.geppetto/hook-events.jsonl').exists())
+
+    def test_timeout_terminates_git_descendants_and_writes_to_the_pre_resolved_log(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            screen.git(root, 'init', '-q')
+            (root/'save.py').write_text('save = True\n', encoding='utf-8')
+            screen.git(root, 'add', 'save.py')
+            screen.git(root, '-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', 'commit', '-qm', 'fixture')
+            revision = screen.git(root, 'rev-parse', 'HEAD').strip()
+            (root/'.geppetto').mkdir()
+            (root/'.geppetto/config.json').write_text('{"screen":{"shareSource":true}}', encoding='utf-8')
+            (root/'request.txt').write_text('Save', encoding='utf-8')
+            (root/'sitecustomize.py').write_text(
+                'import os, pathlib, subprocess, sys, time\n'
+                'run = subprocess.run\n'
+                'root = pathlib.Path(os.environ["SCREEN_TEST_ROOT"])\n'
+                'def delayed(args, *rest, **kwargs):\n'
+                '    if isinstance(args, list) and args[0] == "git":\n'
+                '        if "cat-file" in args:\n'
+                '            return run([sys.executable, "-c", '
+                '"import time, pathlib; pathlib.Path(\\\"started\\\").touch(); time.sleep(4); pathlib.Path(\\\"escaped\\\").touch()", '
+                '], cwd=root, **kwargs)\n'
+                '        if "--git-common-dir" in args and (root/"started").exists():\n'
+                '            (root/"late-lookup").touch()\n'
+                '            time.sleep(4)\n'
+                '    return run(args, *rest, **kwargs)\n'
+                'subprocess.run = delayed\n', encoding='utf-8')
+            output = root/'result.json'
+            args = [sys.executable, '-B', str(Path(screen.__file__).resolve()), '--repo', folder,
+                    '--request-file', str(root/'request.txt'), '--cache', str(root/'cache'), '--output', str(output),
+                    '--timeout-seconds', '2', '--session', 'fixture', '--turn', 'active']
+            env = {**os.environ, 'PYTHONPATH': folder, 'SCREEN_TEST_ROOT': folder}
+            env.pop('OPENROUTER_API_KEY', None)
+            started = time.perf_counter()
+            result = subprocess.run(args, cwd=root, capture_output=True, text=True, timeout=15,
+                                    env=env,
+                                    creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
+            elapsed = time.perf_counter() - started
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertTrue((root/'started').exists(), result.stdout)
+            receipt = json.loads(output.read_text(encoding='utf-8'))
+            event = json.loads((root/'.git/geppetto/hook-events.jsonl').read_text(encoding='utf-8'))
+            self.assertEqual((event['status'], event['revision'], event['runId'], event['sessionId'], event['turnId']),
+                             ('timed-out', revision, receipt['screenRun'], 'fixture', 'active'))
+            time.sleep(max(0, 5 - elapsed))
+            self.assertEqual([(root/name).exists() for name in ['escaped', 'late-lookup']], [False, False])
+
     def test_latest_decider_uses_filtered_catalog_and_daily_cache(self):
         catalog = [
             {'id':'perplexity/pplx-decider-v1.2','created':1},

@@ -42,12 +42,11 @@ test('review feedback and tool-result envelopes do not become user corrections',
   const write={...event,hook_event_name:'PreToolUse',tool_name:'Write',tool_input:{path:resolve(cwd,'app.mjs'),content:'x'}};
   assert.deepEqual(await handleEvent(write),{});
   await handleEvent({...event,hook_event_name:'PostToolUse',tool_name:'wait_agent',tool_use_id:'review-result'});
-  const rearmed=await handleEvent(write);assert.equal(rearmed.hookSpecificOutput?.permissionDecision,'deny');assert.doesNotMatch(rearmed.hookSpecificOutput.permissionDecisionReason,/record requirements,/);
-  await recordTurn(cwd,event.session_id,event.turn_id,{feedback:{applies:true,on:'Independent review finding.',action:'Check the finding against code.'}});
+  assert.deepEqual(await handleEvent(write),{});
   const signal=await recordSignal(cwd,{key:'review-finding',session:event.session_id,category:'verification',text:'A reviewer found a source defect.'});assert.equal(signal.source,'agent');
 });
 
-test('pending user steering keeps Codex edits denied and cannot be recorded as an agent signal', async t => {
+test('pending user steering gates edits, while an independently observed hook issue can be recorded', async t => {
   const cwd=fixture(t);for(const args of [['init','-q'],['config','user.name','Fixture'],['config','user.email','fixture@example.invalid']])git(cwd,args);
   put(cwd,'.geppetto/config.json',{...config(),hooks:{signalLearning:{enabled:false}}});put(cwd,'app.mjs','export const stable=true;');git(cwd,['add','.']);git(cwd,['commit','-qm','Baseline']);
   const transcript=resolve(fixture(t),'session.jsonl');put(cwd,transcript,message('Implement comments.'));
@@ -56,6 +55,8 @@ test('pending user steering keeps Codex edits denied and cannot be recorded as a
   await appendFile(transcript,message('Actually, add a new explicit requirement.'));
   const observation={...event,hook_event_name:'PostToolUse',tool_name:'wait_agent',tool_use_id:'review-arrives-with-user'};assert.deepEqual(await handleEvent(observation),{});
   await assert.rejects(recordSignal(cwd,{key:'pending-message',session:event.session_id,category:'workflow',text:'A pending user message.'}),/Record the new user message/);
+  const hookIssue = await recordSignal(cwd,{key:'hook-feedback-reblock',session:event.session_id,category:'workflow',source:'agent',text:'The tool hook blocked an unrelated read.'});
+  assert.equal(hookIssue.source,'agent');
   const write={...event,hook_event_name:'PreToolUse',tool_name:'Write',tool_input:{path:resolve(cwd,'app.mjs'),content:'x'}};
   const replies=await Promise.all([handleEvent(write),handleEvent(write)]);assert.equal(replies.filter(r=>r.hookSpecificOutput?.permissionDecision==='deny').length,2);assert.match(replies.find(r=>r.hookSpecificOutput)?.hookSpecificOutput.permissionDecisionReason,/record requirements, feedback, frustration/);
   await recordTurn(cwd,event.session_id,event.turn_id,{...decision,requirements:{changes:true,foundation:false,what:'Explicitly requested additional behavior.'}});

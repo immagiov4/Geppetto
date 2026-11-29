@@ -66,3 +66,46 @@ test('a Git-ignored file cannot be the lesson owner', async t => {
   assert.equal(record({ learning: { outcome: 'lesson', path: 'LOCAL.md', reason: 'Inspect the actual saved file.' } }).status, 0);
   const first = await send('Stop'); assert.equal(first.decision, 'block'); assert.match(first.reason, /ignored by Git/);
 });
+
+test('a configured memory bucket can own a lesson and unchanged external owners still need evidence', async t => {
+  const { cwd, record } = await setup(t);
+  const memory = fixture(t);
+  git(memory, ['init', '-q']);
+  const path = resolve(memory, 'buckets/workflow/notes.md');
+  put(memory, 'buckets/workflow/notes.md', 'Existing rule.\n');
+  put(memory, 'index.md', '| Bucket | Scope | Holds |\n| --- | --- | --- |\n| [workflow](buckets/workflow/index.md) | global | Workflow rules |\n');
+  put(cwd, '.geppetto/machine.json', { memory: { localPath: memory, repo: memory } });
+  const send = kind => handleEvent({ cwd, session_id: 'same', turn_id: 'next', hook_event_name: kind }, { home: cwd });
+  await send('UserPromptSubmit');
+  const save = value => invoke('hook.mjs', ['--record-turn', JSON.stringify(value), '--session', 'same', '--turn', 'next'], { cwd });
+  assert.equal(save({ ...plain, frustration: { applies: true, cause: 'Repeated mistake.', prevention: 'Record the shared rule.' } }).status, 0);
+  const learning = { outcome: 'lesson', path, reason: 'The shared bucket owns this cross-session rule.' };
+  const result = save({ learning });
+  assert.equal(result.status, 0, result.stderr);
+  assert.match((await send('Stop')).reason, /did not change/);
+  put(memory, 'buckets/workflow/notes.md', 'Existing rule.\nCheck the actual saved file.\n');
+  assert.notEqual((await send('Stop')).decision, 'block');
+  assert.equal(record({ learning: { ...learning, outcome: 'covered', path: resolve(fixture(t), 'outside.md') } }).status, 2);
+});
+
+test('lessons can use linked and global memory buckets and reject unrelated project buckets', async t => {
+  const { cwd } = await setup(t);
+  const memory = fixture(t);
+  git(memory, ['init', '-q']);
+  put(memory, 'index.md', '| Bucket | Scope | Holds |\n| --- | --- | --- |\n' +
+    ['linked', 'unlinked', 'shared'].map(bucket => `| [${bucket}](buckets/${bucket}/index.md) | ${bucket === 'shared' ? 'global' : 'project'} | Fixture |\n`).join(''));
+  put(cwd, '.geppetto/machine.json', { memory: { localPath: memory, repo: memory } });
+  const configPath = '.geppetto/config.json';
+  put(cwd, configPath, { ...JSON.parse(get(cwd, configPath)), memory: { buckets: ['linked'] } });
+  for (const [bucket, allowed] of [['unlinked', false], ['linked', true], ['shared', true]]) {
+    const path = resolve(memory, 'buckets', bucket, 'index.md');
+    put(memory, path, 'Existing rule.\n');
+    const send = kind => handleEvent({ cwd, session_id: bucket, turn_id: 'turn', hook_event_name: kind }, { home: cwd });
+    await send('UserPromptSubmit');
+    put(memory, path, 'Existing rule.\nInspect the result after saving.\n');
+    const learning = { outcome: 'lesson', path, reason: 'The memory bucket owns the shared procedure.' };
+    const record = invoke('hook.mjs', ['--record-turn', JSON.stringify({ learning }), '--session', bucket, '--turn', 'turn'], { cwd });
+    assert.equal(record.status, allowed ? 0 : 2, bucket + ': ' + record.stderr);
+    if (allowed) assert.deepEqual(await send('Stop'), {});
+  }
+});
