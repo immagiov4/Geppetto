@@ -58,8 +58,8 @@ export function checkPack(root) {
         const rawTarget = match[1].trim();
         const dest = rawTarget.startsWith('<')
           ? (rawTarget.match(/^<([^>]+)>/)?.[1] ?? '')
-          : rawTarget.split(/\s+/)[0];
-        const target = dest.split('#')[0];
+          : rawTarget.split(/[ \t]+/)[0];
+        const target = dest.split(/[?#]/)[0];
         if (!target || /^[a-z][a-z0-9+.-]*:/i.test(target) || target.startsWith('{{')) continue;
         localLinks += 1;
         let decoded;

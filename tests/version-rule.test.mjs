@@ -44,9 +44,9 @@ test('version checks cover commits and pushes to main', () => {
   git('add', '.'); git('commit', '-m', 'add-plugin-manifest');
   git('update-ref', 'refs/heads/main', withoutPlugin);
   assert.equal(check('push', `refs/heads/main ${git('rev-parse', 'HEAD')} refs/heads/main ${withoutPlugin}\n`).status, 0);
-  // A legacy prerelease version on remote main must not block a push that repairs it.
-  writeFileSync(join(dir, 'plugin.json'), '{"version":"1.0.2-rc.1"}');
-  git('add', 'plugin.json'); git('commit', '-m', 'legacy-prerelease');
+  // A legacy prerelease or missing version on remote main must not block a push that repairs it.
+  writeFileSync(join(dir, 'plugin.json'), '{}');
+  git('add', 'plugin.json'); git('commit', '-m', 'legacy-missing-version');
   const legacyMain = git('rev-parse', 'HEAD');
   assert.equal(run(process.execPath, [join(source, 'bump-version.mjs'), '1.0.3']).status, 0);
   writeFileSync(join(dir, 'CHANGELOG.md'), '# Changelog\n\n## 1.0.3\n\n- Repair version.\n\n## 1.0.2\n\n- Add plugin manifest.\n');

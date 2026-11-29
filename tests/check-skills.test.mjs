@@ -80,6 +80,10 @@ test('missing or empty CHANGELOG.md section for current version fails package va
   assert.ok(checkPack(root).errors.some(error => error.includes('CHANGELOG.md') && error.includes(version)));
   writeFileSync(resolve(root, 'CHANGELOG.md'), `# Changelog\n\n\`\`\`md\n## ${version}\n\n- Fenced.\n\`\`\`\n`);
   assert.ok(checkPack(root).errors.some(error => error.includes('CHANGELOG.md') && error.includes(version)));
+  writeFileSync(resolve(root, 'CHANGELOG.md'), `# Changelog\n\n## ${version}#\n\n- Trailing hash.\n`);
+  assert.ok(checkPack(root).errors.some(error => error.includes('CHANGELOG.md') && error.includes(version)));
+  writeFileSync(resolve(root, 'CHANGELOG.md'), `# Changelog\n\n## ${version}\n\n- Fix followed by thematic break.\n---\n`);
+  assert.deepEqual(checkPack(root).errors, []);
   rmSync(resolve(root, 'CHANGELOG.md'));
   assert.ok(checkPack(root).errors.some(error => error.includes('CHANGELOG.md:1: Required file missing')));
   mkdirSync(resolve(root, 'CHANGELOG.md'));
@@ -89,7 +93,7 @@ test('missing or empty CHANGELOG.md section for current version fails package va
 test('titled changelog links pass and malformed escapes report file-and-line errors', t => {
   const root = fixture(t);
   const version = JSON.parse(readFileSync(resolve(root, 'package.json'), 'utf8')).version;
-  writeFileSync(resolve(root, 'CHANGELOG.md'), `# Changelog\n\n## ${version}\n\n- See [Development](docs/development.md "Guide").\n`);
+  writeFileSync(resolve(root, 'CHANGELOG.md'), `# Changelog\n\n## ${version}\n\n- See [Development](docs/development.md?view=1 "Guide").\n`);
   assert.deepEqual(checkPack(root).errors, []);
   writeFileSync(resolve(root, 'CHANGELOG.md'), `# Changelog\n\n## ${version}\n\n- Broken [Notes](notes%.md).\n`);
   assert.ok(checkPack(root).errors.some(error => error.includes('CHANGELOG.md:5: Malformed local link')));
