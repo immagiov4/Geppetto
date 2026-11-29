@@ -11,7 +11,7 @@ Add `--plugin-hooks` to both commands when a native plugin is installed for that
 
 The install contract, targets and exit codes are in [installation](../skills/geppetto-adopt/references/installation.md). Keep third-party provenance in `THIRD_PARTY_NOTICES.md`.
 
-Run `npm run check` for package integrity, router validation and behaviour tests. Pull requests run the same command on Linux with Node 22 and 24 and on Windows with Node 24. Pushes to main, version tags, and manual runs check both Node versions on both platforms. A failure leaves the other matrix jobs running so their results remain available. The Node scripts have no package dependencies, so this check does not install any.
+Run `npm run check` for package integrity, router validation and behaviour tests. Pull requests run the same command on Linux with Node 22 and 24 and on Windows with Node 24, where two jobs divide the test files between them. Pushes to main, version tags, and manual runs check both Node versions on both platforms. A failure leaves the other matrix jobs running so their results remain available. The Node scripts have no package dependencies, so this check does not install any.
 
 Change a behaviour in the source file that already owns it. The owner table is the [system map](system-map.md). Keep user-facing documentation in English. An issue or pull request for new or changed behaviour includes Inspectability. Reviewers check that it explains how to inspect the behaviour and diagnose relevant failures. Before opening the PR, run `node skills/geppetto-adopt/scripts/gate-sections.mjs --pr <body-file>`. CI runs the same gate on the PR body. That check is separate from `npm run check`.
 
