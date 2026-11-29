@@ -85,21 +85,29 @@ async function learningOwner(root, path, home) {
   }
   return { absolute: canonical, owner, name: canonicalName };
 }
-async function recordLearning(root, state, statePath, learning) {
-  if (!learning || !['lesson', 'covered', 'one-off', 'blocked'].includes(learning.outcome) || Object.keys(learning).some(key => !['outcome', 'path', 'reason', 'key'].includes(key)) || typeof learning.reason !== 'string' || /[\r\n]/.test(learning.reason) || placeholderReason(learning.reason)) throw new UsageError('Learning needs outcome and a meaningful one-line reason.');
-  if (learning.key !== undefined && !/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(learning.key)) throw new UsageError('Learning key must be a slug.');
-  if (['lesson', 'covered', 'blocked'].includes(learning.outcome) && (typeof learning.path !== 'string' || !learning.path.trim())) throw new UsageError('Learning needs its owner path.');
+async function validateLearning(root, state, learning) {
+  if (!learning || typeof learning !== 'object' || Array.isArray(learning)) throw new UsageError('learning must be an object.');
+  const unknown = Object.keys(learning).find(key => !['outcome', 'path', 'reason', 'key'].includes(key));
+  if (unknown !== undefined) throw new UsageError(`Unknown learning.${unknown} field.`);
+  if (!['lesson', 'covered', 'one-off', 'blocked'].includes(learning.outcome)) throw new UsageError('learning.outcome must be lesson, covered, one-off, or blocked.');
+  if (typeof learning.reason !== 'string' || /[\r\n]/.test(learning.reason) || placeholderReason(learning.reason)) throw new UsageError('learning.reason needs a meaningful one-line reason.');
+  if ((learning.outcome === 'blocked' || learning.key !== undefined) &&
+      (typeof learning.key !== 'string' || !/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(learning.key))) throw new UsageError('learning.key must be a signal slug.');
+  if ((learning.outcome !== 'one-off' || learning.path !== undefined) &&
+      (typeof learning.path !== 'string' || !learning.path.trim())) throw new UsageError('learning.path needs its owner path.');
   if (['lesson', 'covered'].includes(learning.outcome)) {
-    const { absolute, owner, name } = await learningOwner(root, learning.path);
-    if (!(await lstat(absolute)).isFile()) throw new UsageError('Learning owner must be a file.');
-    learning = { ...learning, path: owner === root ? name : absolute.replaceAll('\\', '/') };
+    try {
+      const { absolute, owner, name } = await learningOwner(root, learning.path);
+      if (!(await lstat(absolute)).isFile()) throw new UsageError('The owner must be a file.');
+      learning = { ...learning, path: owner === root ? name : absolute.replaceAll('\\', '/') };
+    } catch (error) {
+      if (['ENOENT', 'ENOTDIR'].includes(error.code)) throw new UsageError('learning.path must name an existing file.');
+      if (error instanceof UsageError) throw new UsageError(`learning.path: ${error.message}`);
+      throw error;
+    }
   }
-  if (learning.outcome === 'blocked' && !learning.key) throw new UsageError('Blocked learning needs a signal key.');
-  if (state.learningOutcome) {
-    if (JSON.stringify(state.learningOutcome) !== JSON.stringify(learning)) throw new UsageError('This user turn already has a learning outcome.');
-    return learning;
-  }
-  state.learningOutcome = learning; await atomicJson(statePath, state); return learning;
+  if (state.learningOutcome && !isDeepStrictEqual(state.learningOutcome, learning)) throw new UsageError('learning already has an outcome for this user message.');
+  return learning;
 }
 async function finishLearning(root, state, statePath, event) {
   const learning = state.learningOutcome; if (!learning || state.learningRecorded) return;
@@ -118,9 +126,12 @@ async function finishLearning(root, state, statePath, event) {
   state.learningRecorded = true; await atomicJson(statePath, state);
 }
 async function learningGate(root, state, statePath, event, staged, home) {
+  if (state.learningRecorded) return {};
   const marker = `${statePath}.${digest(state.userEpoch ?? state.turn)}.learning-blocked`;
   const retry = await exists(marker);
-  const outcome = state.learningOutcome, frustration = staged?.decisions.slice(staged.userDecisionIndex ?? 0).some(row => row.decision.frustration?.applies);
+  const outcome = state.learningOutcome;
+  const frustration = staged && staged.userEpoch === state.userEpoch &&
+    staged.decisions.slice(staged.userDecisionIndex ?? 0).some(row => row.decision.frustration?.applies);
   let reason = frustration && !outcome ? 'Frustration needs a learning outcome in this turn.' : '';
   if (outcome?.outcome === 'lesson') {
     const { absolute, owner, name } = await learningOwner(root, outcome.path, home);
@@ -181,24 +192,39 @@ const overrideFor = (state, gate) => state.overrides?.epoch === state.epoch && s
 const overrideCommand = (event, state, gate) => recordCommand(event.session_id, state.turn)
   .replace('<json>', JSON.stringify({ override: { gate, reason: '<specific reason>' } }));
 function turnDecision(value, checks) {
-  if (!value || typeof value !== 'object' || Array.isArray(value)) throw new UsageError('Turn decision must be an object.');
   if (value.userCorrection !== undefined && typeof value.userCorrection !== 'boolean') throw new UsageError('userCorrection must be boolean.');
   if (value.continuation === true && Object.keys(value).every(key => ['continuation', 'userCorrection'].includes(key))) return value;
-  if (Object.keys(value).some(key => key !== 'userCorrection' && !checks.some(check => check.id === key)) || checks.some(check => !Object.hasOwn(value, check.id))) throw new UsageError(`Turn decision needs ${checks.map(check => check.id).join(', ')}; review is filled by the gate.`);
+  const unknown = Object.keys(value).find(key => key !== 'userCorrection' && !checks.some(check => check.id === key));
+  if (unknown === 'review') throw new UsageError('review is filled by the gate.');
+  if (unknown !== undefined) throw new UsageError(`Unexpected turn field: ${unknown}.`);
   for (const { id } of checks) {
     const [flag, ...reasons] = decisionFields(id), section = value[id];
-    if (!section || typeof section[flag] !== 'boolean' || Object.keys(section).some(name => ![flag, ...reasons, ...(id === 'requirements' ? ['foundation', 'screenRun'] : [])].includes(name))) throw new UsageError(`Turn ${id}.${flag} must be boolean with its declared fields.`);
+    if (!section || typeof section !== 'object' || Array.isArray(section)) throw new UsageError(`Turn ${id} must be an object.`);
+    if (typeof section[flag] !== 'boolean') throw new UsageError(`Turn ${id}.${flag} must be boolean.`);
+    const unknownField = Object.keys(section).find(name => ![flag, ...reasons, ...(id === 'requirements' ? ['foundation', 'screenRun'] : [])].includes(name));
+    if (unknownField !== undefined) throw new UsageError(`Unexpected turn field: ${id}.${unknownField}.`);
     for (const name of reasons) if ((section[flag] || name in section) && (typeof section[name] !== 'string' || /[\r\n]/.test(section[name]) || section[flag] && placeholderReason(section[name]))) throw new UsageError(`Turn ${id}.${name} needs a meaningful one-line reason.`);
   }
   return value; }
-export async function recordTurn(root, session, turn, value) { return withTurnLock(`${turnStatePath(root, session)}.lock`, async () => {
+export async function recordTurn(root, session, turn, input) { return withTurnLock(`${turnStatePath(root, session)}.lock`, async () => {
   const state = currentState(await readTurnState(root, session, turn)); turn ??= state?.turn;
   if (!state || state.turn !== turn) throw new UsageError('No matching active session and turn; use the command supplied by PreToolUse.');
-  if (value && Object.keys(value).length === 1 && (value.learning || value.override)) {
-    const statePath = turnStatePath(root, session, state.turn === (await readTurnState(root, session))?.turn ? undefined : turn);
+  if (!input || typeof input !== 'object' || Array.isArray(input)) throw new UsageError('Turn decision must be an object.');
+  const { learning, ...value } = input;
+  const hasLearning = Object.hasOwn(input, 'learning');
+  const outcome = hasLearning ? await validateLearning(root, state, learning) : undefined;
+  const overrideOnly = Object.keys(input).length === 1 && Object.hasOwn(value, 'override');
+  const statePath = hasLearning || overrideOnly
+    ? turnStatePath(root, session, state.turn === (await readTurnState(root, session))?.turn ? undefined : turn)
+    : undefined;
+  if (hasLearning && Object.keys(value).length === 0) {
+    state.learningOutcome = outcome;
+    await atomicJson(statePath, state);
+    return outcome;
+  }
+  if (overrideOnly) {
     const event = { session_id: session, turn_id: turn };
-    if (value.learning) return recordLearning(root, state, statePath, value.learning);
-    const { gate, reason } = value.override;
+    const { gate, reason } = value.override ?? {};
     if (!['edit', 'stop'].includes(gate) || typeof reason !== 'string' || /[\r\n]/.test(reason) || placeholderReason(reason) || ['<specific reason>', 'whatever'].includes(reason.trim().toLowerCase())) {
       throw new UsageError('An override needs gate edit or stop and a meaningful one-line reason.');
     }
@@ -261,7 +287,12 @@ export async function recordTurn(root, session, turn, value) { return withTurnLo
   const history = previous?.decisions ?? [];
   const retained = feedbackOnly ? history : history.filter(row => row.epoch !== state.epoch);
   const decisions = [...retained, { requestedAt, decidedAt, epoch: state.epoch, disposition: 'recorded', decision: merged }];
-  await atomicJson(path, { value: merged, epoch: state.epoch, userEpoch: state.userEpoch, userDecisionIndex: state.userDecisionIndex ?? 0, decisions }, { mode: 0o600 }); return merged;
+  await atomicJson(path, { value: merged, epoch: state.epoch, userEpoch: state.userEpoch, userDecisionIndex: state.userDecisionIndex ?? 0, decisions }, { mode: 0o600 });
+  if (hasLearning) {
+    state.learningOutcome = outcome;
+    await atomicJson(statePath, state);
+  }
+  return merged;
 }); }
 const adrReference = reference => typeof reference === 'string' && /^(?:[\w-]+\/)*adrs?\/[\w-][\w.-]*\.md$/i.test(reference);
 const pendingScope = reference => reference && typeof reference === 'object' && Object.keys(reference).length === 1 &&

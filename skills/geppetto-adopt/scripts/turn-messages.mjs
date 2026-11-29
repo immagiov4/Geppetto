@@ -39,6 +39,9 @@ export async function messageCheckpoint(path, cursor) {
       }
       const message = record.type === 'response_item' ? record.payload : record.message;
       if (!message || (message.role ?? record.type) !== 'user') continue;
+      if (record.isMeta === true || record.promptSource === 'system') continue;
+      if (record.promptSource === 'sdk' && typeof message.content === 'string' &&
+          /^\[T3 Code: [^\r\n]+, not the user\.\](?:\r?\n|$)/.test(message.content)) continue;
       const metadata = message.internal_chat_message_metadata_passthrough?.content_item_metadata;
       if (Array.isArray(metadata) && metadata.length && !metadata.some(item => item?.provenance?.type === 'user')) continue;
       const text = typeof message.content === 'string' ? message.content.trim() : message.content?.some(block => ['text', 'input_text'].includes(block.type) && block.text?.trim());

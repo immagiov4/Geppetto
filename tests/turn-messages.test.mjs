@@ -25,6 +25,22 @@ test('assistant output and user tool-result envelopes are not new user messages'
   await appendFile(path, JSON.stringify({ type: 'user', message: { role: 'user', content: [{ type: 'text', text: 'Actual steering' }] } }) + '\n');
   assert.ok((await messageCheckpoint(path)).userMessage);
 });
+
+test('Claude hook and T3 agent notifications do not advance the user checkpoint', async t => {
+  const root = fixture(t), path = resolve(root, 'claude.jsonl');
+  const notification = '[T3 Code: the agent in T3 thread "fixture" sent this message, not the user.]\n\nA review completed.';
+  const claude = (content, metadata = {}) => ({ type: 'user', message: { role: 'user', content }, ...metadata });
+  const records = [
+    claude([{ type: 'text', text: 'Stop hook feedback' }], { isMeta: true, rowSource: 'hook' }),
+    claude(notification, { promptSource: 'sdk', turnOrigin: 'sdk' }),
+    claude('<task-notification>Background task finished.</task-notification>', { promptSource: 'system', turnOrigin: 'task_notification' }),
+  ];
+  put(root, path, records.map(JSON.stringify).join('\n') + '\n');
+  const received = await messageCheckpoint(path);
+  assert.equal(received.userMessages, 0);
+  await appendFile(path, JSON.stringify(claude('Please check the review.', { promptSource: 'sdk', turnOrigin: 'sdk' })) + '\n');
+  assert.equal((await messageCheckpoint(path, received.cursor)).userMessages, 1);
+});
 test('incomplete UTF-8 JSONL records are reconsidered after completion', async t => {
   const root = fixture(t), path = resolve(root, 'session.jsonl'), complete = Buffer.from(user('Correzione é 中文'));
   const split = complete.indexOf(Buffer.from('中文')) + 1;

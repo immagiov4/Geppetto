@@ -33,3 +33,29 @@ test('Stop without prior events stays silent and initializes recording and the c
   const result = invoke('hook.mjs', ['--record-turn', '-', '--session', 'session', '--turn', 'turn'], { cwd, input: JSON.stringify(decision) });
   assert.equal(result.status, 0, result.stderr); assert.deepEqual(await send('Stop'), {});
 });
+
+test('a combined decision records learning and identifies the invalid field on rejection', async t => {
+  const { cwd, send, record } = project(t);
+  await send('UserPromptSubmit');
+  const learning = { outcome: 'covered', path: 'README.md', reason: 'The existing project rule covers the complaint.' };
+  const combined = {
+    ...decision,
+    frustration: { applies: true, cause: 'Repeated loss of a draft.', prevention: 'Preserve the latest draft.' },
+    learning,
+  };
+  for (const [value, wrongField] of [
+    [{ ...combined, feedback: { applies: 'false' } }, /feedback\.applies/],
+    [{ ...combined, feedback: { applies: false, unsupported: true } }, /feedback\.unsupported/],
+    [{ ...combined, learning: { ...learning, reason: 'n/a' } }, /learning\.reason/],
+    [{ ...combined, review: {} }, /review/],
+  ]) {
+    const rejected = record(value);
+    assert.equal(rejected.status, 2);
+    assert.match(rejected.stderr, wrongField);
+  }
+  const saved = record(combined);
+  assert.equal(saved.status, 0, saved.stderr);
+  assert.deepEqual(await send('Stop'), {});
+  const turn = JSON.parse(get(cwd, projectDataPath(cwd, 'turns.jsonl')));
+  assert.deepEqual(turn.frustration, combined.frustration);
+});

@@ -33,6 +33,41 @@ test('an outcome check error lets Stop end and writes a diagnostic',async t=>{
 });
 import { appendFile } from 'node:fs/promises';
 const message = text => JSON.stringify({type:'response_item',payload:{role:'user',content:[{type:'input_text',text}]}})+'\n';
+test('Claude Stop retries keep an accepted outcome through hook and T3 notifications', async t => {
+  const { cwd, send } = await setup(t, false);
+  const transcript = resolve(fixture(t), 'claude.jsonl');
+  const claudeUser = (content, metadata = {}) =>
+    JSON.stringify({ type: 'user', message: { role: 'user', content }, ...metadata }) + '\n';
+  const claude = { harness: 'claude', turn_id: undefined, transcript_path: transcript };
+  put(cwd, transcript, claudeUser('The draft was lost again.'));
+  await send('UserPromptSubmit', claude);
+  const record = value => invoke('hook.mjs', ['--record-turn', JSON.stringify(value), '--session', 'same'], { cwd });
+  const complaint = { ...plain, frustration: { applies: true, cause: 'Repeated loss of a draft.', prevention: 'Preserve the latest draft.' } };
+  assert.equal(record(complaint).status, 0);
+  const blocked = await send('Stop', claude);
+  assert.match(blocked.reason, /Frustration needs a learning outcome/);
+
+  const learning = { outcome: 'covered', path: 'AGENTS.md', reason: 'The existing rules cover draft preservation.' };
+  const saved = record({ learning });
+  assert.equal(saved.status, 0, saved.stderr);
+  await appendFile(transcript, claudeUser([{ type: 'text', text: blocked.reason }], { isMeta: true, rowSource: 'hook' }));
+  assert.notEqual((await send('Stop', { ...claude, stop_hook_active: true })).decision, 'block');
+  const events = () => get(cwd, projectDataPath(cwd, 'hook-events.jsonl')).trim().split('\n').map(JSON.parse);
+  assert.equal(events().filter(row => row.hook === 'learningOutcome' && row.outcome === 'covered').length, 1);
+
+  const notification = '[T3 Code: the agent in T3 thread "fixture" sent this message, not the user.]\n\nA review completed.';
+  await appendFile(transcript, claudeUser(notification, { promptSource: 'sdk', turnOrigin: 'sdk', rowSource: 'local' }));
+  await send('UserPromptSubmit', claude);
+  assert.notEqual((await send('Stop', claude)).decision, 'block');
+  assert.equal(events().filter(row => row.hook === 'learningOutcome').length, 1);
+  assert.equal(events().filter(row => row.status === 'user-message').length, 0);
+
+  await appendFile(transcript, claudeUser('The same draft was lost again.'));
+  await send('UserPromptSubmit', claude);
+  assert.equal(record(complaint).status, 0);
+  assert.match((await send('Stop', claude)).reason, /Frustration needs a learning outcome/);
+});
+
 test('a new user message cannot reuse a prior outcome or pre-existing dirty lesson',async t=>{
  const {cwd,send,record}=await setup(t);const transcript=cwd+'/chat.jsonl';put(cwd,'chat.jsonl',message('Initial complaint'));await send('PreToolUse',{transcript_path:transcript,tool_name:'Read',tool_input:{}});
  put(cwd,'AGENTS.md','# Rules\nInspect the actual saved file.\n');assert.equal(record({learning:{outcome:'lesson',path:'AGENTS.md',reason:'Check the written result.'}}).status,0);assert.notEqual((await send('Stop',{transcript_path:transcript})).decision,'block');
