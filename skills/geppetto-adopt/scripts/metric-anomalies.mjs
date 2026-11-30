@@ -23,7 +23,9 @@ const positive = value => Number.isSafeInteger(value) && value > 0;
 const validKey = value => typeof value === 'string' && /^[\w.:@-]+(?: [\w.:@-]+)*$/.test(value);
 
 export function timedMetric(row) {
-  return ['command', 'suite', 'delegate'].includes(row.kind) && Number.isFinite(row.durationMs) && row.durationMs >= 0;
+  const trusted = row.kind === 'delegate' || row.kind === 'command' && /^github pr (?:create|merge)$/.test(row.key) ||
+    ['command', 'suite'].includes(row.kind) && row.durationSource === 'process';
+  return trusted && Number.isFinite(row.durationMs) && row.durationMs >= 0;
 }
 
 export function metricBaselines(rows) {
@@ -75,9 +77,11 @@ export async function metricReminder(root, row) {
   return `Geppetto timing: ${key} took ${row.durationMs} ms (${anomaly.rule}: ${anomaly.thresholdMs} ms). Record a diagnosis with node "${signalPath}" --metric '${diagnosis}' --session "${sessionId}" --turn "${turnId}" and select expected, investigate, or threshold.`;
 }
 
-export async function prTimingNote(root, event, row, execute = run) {
+export async function prTimingNote(root, event, row = {}, execute = run) {
   const structured = structuredPrAction(event);
-  if (row.ok === false || (!structured && row.ok !== true)) return '';
+  const response = typeof event.tool_response === 'string' ? event.tool_response : event.tool_response?.output ?? '';
+  const exit = event.tool_response?.exit_code ?? event.tool_response?.exitCode ?? Number(response.match(/(?:^|\n)(?:Process exited with code |Exit code:?\s*)(-?\d+)/)?.[1]);
+  if (row.ok === false || event.tool_error || (!structured && row.ok !== true && exit !== 0)) return '';
   const command = commandSegments(toolCommand(event)).map(segment => commandArgs(segment)).find(({ executable, positional, flags }) =>
     executable === 'gh' && positional[0] === 'pr' && ['create', 'merge'].includes(positional[1]) && !flags.has('--help') && !flags.has('-h'));
   if (!command && !structured) return '';
@@ -86,7 +90,6 @@ export async function prTimingNote(root, event, row, execute = run) {
   let result = payload;
   try { if (typeof payload === 'string' && structured) result = JSON.parse(payload); }
   catch { return ''; }
-  const response = typeof event.tool_response === 'string' ? event.tool_response : event.tool_response?.output ?? '';
   const pullUrl = /https:\/\/github\.com\/[^\s/]+\/[^\s/]+\/pull\/\d+/i;
   const explicit = command?.positional[2] ?? '';
   const returnedUrl = result?.pullRequest?.html_url ?? result?.pullRequest?.url ?? result?.html_url ?? result?.url;
@@ -111,7 +114,7 @@ export async function prTimingNote(root, event, row, execute = run) {
   const startCommit = head?.status === 0 && head.stdout.trim() === pr.headRefOid && pr.baseRefName && execute('git', ['log', '--reverse', '--format=%cI', `origin/${pr.baseRefName}..HEAD`], { cwd, timeout: 1500 });
   const firstCommit = startCommit?.status === 0 ? Date.parse(startCommit.stdout.split(/\r?\n/)[0]) : NaN;
   const start = Number.isFinite(firstCommit) && firstCommit <= created ? firstCommit : created;
-  const end = Date.parse(pr.mergedAt ?? row.ts);
+  const end = Date.parse(pr.mergedAt ?? row.ts ?? pr.createdAt);
   if (!Number.isFinite(start) || !Number.isFinite(end) || end < start) return `Geppetto PR #${pr.number} timing: elapsed time, review rounds and anomalous operations unavailable.`;
   const [reviews, metrics] = await Promise.all([
     projectRecords(root, 'reviews', { currentWorktree: true }),

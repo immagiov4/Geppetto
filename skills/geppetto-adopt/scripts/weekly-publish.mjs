@@ -1,0 +1,135 @@
+import { mkdir, writeFile } from 'node:fs/promises';
+import { resolve } from 'node:path';
+import { setTimeout as wait } from 'node:timers/promises';
+import { fileURLToPath } from 'node:url';
+import { atomicJson, gitOutput, jsonFile, run } from './common.mjs';
+import { learningCommand } from './learn-runner.mjs';
+import { installWeeklyRelease } from './weekly-release.mjs';
+
+export const geppettoRepository = 'immagiov4/geppetto';
+const ciBudgetMs = 30 * 60_000;
+const reviewBudgetMs = 15 * 60_000;
+const pollMs = 15_000;
+const sha = '[a-f0-9]{40}';
+const githubRepo = /^(?:https:\/\/github\.com\/|git@github\.com:)([\w.-]+\/[\w.-]+?)(?:\.git)?$/i;
+
+export function proposalRemote(project) {
+  const git = args => gitOutput(project, args, { timeout: 15_000, detail: false });
+  const remote = git(['remote', 'get-url', 'origin']);
+  const repository = githubRepo.exec(remote)?.[1];
+  if (!repository || git(['remote', 'get-url', '--push', 'origin']) !== remote) {
+    throw new Error('The project has no matching GitHub fetch and push remote.');
+  }
+  const value = git(['ls-remote', '--symref', 'origin', 'HEAD']);
+  const defaultBranch = /^ref: refs\/heads\/([^\s]+)\s+HEAD$/m.exec(value)?.[1];
+  const base = new RegExp(`^(${sha})\\s+HEAD$`, 'm').exec(value)?.[1];
+  if (!defaultBranch || !base) throw new Error('The GitHub default branch could not be resolved.');
+  return { repository, defaultBranch, base };
+}
+
+export function deliveryCommand(program, args, cwd, timeout = 30_000) {
+  const result = run(program, args, { cwd, timeout, maxBuffer: 8 * 1024 * 1024 });
+  if (result.status !== 0) throw new Error(`${program} ${args.slice(0, 2).join(' ')} failed: ${result.stderr?.trim() || result.error?.code || result.signal || result.status}`);
+  return result.stdout.trim();
+}
+
+async function reviewCandidate({ temporary, git, cwd, remote, proposal, result }) {
+  const base = remote.base, head = git(['rev-parse', 'HEAD']);
+  const review = resolve(temporary, 'review');
+  for (const [side, rev] of [['before', base], ['after', head]]) {
+    const archive = resolve(temporary, side + '.tar'), directory = resolve(review, side);
+    await mkdir(directory, { recursive: true });
+    git(['archive', '--format=tar', `--output=${archive}`, rev]);
+    deliveryCommand('tar', ['-xf', archive, '-C', directory], cwd);
+  }
+  const changed = git(['diff', '--name-only', '--no-renames', '-z', base, head]).split('\0').filter(Boolean);
+  git(['diff', '--binary', '--no-ext-diff', `--output=${resolve(review, 'diff.patch')}`, base, head]);
+  await writeFile(resolve(review, 'contract.md'), JSON.stringify({ ...proposal, trial: result }, null, 2));
+  await atomicJson(resolve(review, 'manifest.json'), { base, head, changed_files: changed });
+  const evidence = resolve(temporary, 'review-output');
+  const runner = fileURLToPath(new URL('../../code-review/scripts/run_review.py', import.meta.url));
+  const command = learningCommand('codex');
+  if (!command) throw new Error('The review requires an available Codex CLI.');
+  const codex = !command.prefix.length ? command.executable : process.platform === 'win32'
+    ? resolve(command.prefix[0], '../../../../../codex.cmd') : 'codex';
+  deliveryCommand('python', [runner, '--case', review, '--output', evidence, '--codex', codex,
+    '--strategy', 'lenses', '--profile', 'standard', '--effort', 'medium', '--verify-effort', 'high',
+    '--model', 'gpt-6.2-sol', '--timeout-seconds', String(reviewBudgetMs / 1000)], cwd, reviewBudgetMs);
+  const report = await jsonFile(resolve(evidence, 'findings.json'), null);
+  if (!Array.isArray(report?.findings) || report.findings.length) throw new Error('The independent review did not clear the candidate.');
+}
+
+async function waitForChecks(gh, pr, head) {
+  const deadline = Date.now() + ciBudgetMs;
+  while (Date.now() < deadline) {
+    const snapshot = JSON.parse(gh(['pr', 'view', pr, '--json', 'headRefOid,statusCheckRollup']));
+    if (snapshot.headRefOid !== head) throw new Error('The pull request head changed after review.');
+    const rows = snapshot.statusCheckRollup;
+    if (rows.some(row => ['FAILURE', 'CANCELLED', 'TIMED_OUT', 'ACTION_REQUIRED', 'ERROR', 'STARTUP_FAILURE'].includes(row.conclusion ?? row.state))) {
+      throw new Error('The candidate did not pass GitHub checks.');
+    }
+    const [workflow] = JSON.parse(gh(['run', 'list', '--workflow', 'package-ci.yml', '--event', 'pull_request', '--commit', head,
+      '--limit', '1', '--json', 'status,conclusion']));
+    if (workflow?.status === 'completed' && workflow.conclusion !== 'success') throw new Error('The package workflow failed.');
+    if (workflow?.conclusion === 'success' && rows.length && rows.every(row => ['SUCCESS', 'SKIPPED', 'NEUTRAL'].includes(row.conclusion ?? row.state))) return;
+    await wait(pollMs);
+  }
+  throw new Error('GitHub checks did not finish in the weekly delivery budget.');
+}
+
+export async function publishProposal(context) {
+  const { git, cwd, temporary, remote, branch, geppetto, proposal, result } = context;
+  const gh = args => deliveryCommand('gh', [...args, '--repo', remote.repository], cwd);
+  let head = git(['rev-parse', 'HEAD']);
+  const tree = git(['rev-parse', 'HEAD^{tree}']);
+  const version = geppetto && (await jsonFile(resolve(cwd, 'package.json'))).version;
+  if (geppetto) {
+    const previous = JSON.parse(git(['show', 'HEAD^:package.json'])).version;
+    if (!/^\d+\.\d+\.\d+$/.test(version) || version === previous) throw new Error('A Geppetto candidate must include a new release version.');
+    await reviewCandidate(context);
+  }
+  const bodyFile = resolve(temporary, 'pull-request.md');
+  const unit = { time: 'ms', space: 'bytes', errors: 'errors' }[proposal.benefit];
+  await writeFile(bodyFile, `## Problem\n\n${proposal.evidence}\n\n## Approach\n\n${proposal.procedure}\n\n## Verification\n\n${proposal.decisionRule}\n\n${result.reason} (${result.before} to ${result.after} ${unit}).\n\n## Inspectability\n\nThe weekly job records the original decision rule, measurements and delivery outcome in the project report and machine receipt.\n`);
+  let pr;
+  try {
+    const matches = JSON.parse(gh(['pr', 'list', '--head', branch, '--state', 'all', '--json', 'url,headRefOid,state,mergeCommit']));
+    const current = matches[0];
+    if (current?.state === 'CLOSED' || matches.length > 1) throw new Error('An existing weekly pull request owns this proposal.');
+    const previousHead = current?.headRefOid || git(['ls-remote', '--heads', 'origin', `refs/heads/${branch}`]).split('\t')[0];
+    if (previousHead && previousHead !== head) {
+      git(['fetch', '--no-tags', 'origin', previousHead]);
+      if (git(['rev-parse', `${previousHead}^{tree}`]) !== tree) throw new Error('The existing weekly branch has a different candidate.');
+      head = previousHead;
+    }
+    if (current) {
+      pr = current.url;
+    } else {
+      if (!previousHead) git(['push', 'origin', `${head}:refs/heads/${branch}`]);
+      pr = gh(['pr', 'create', '--head', branch, '--base', remote.defaultBranch, '--title', proposal.title, '--body-file', bodyFile]);
+    }
+    if (!geppetto) return { pr };
+    let merged = matches[0]?.mergeCommit?.oid;
+    if (!merged) {
+      await waitForChecks(gh, pr, head);
+      if (proposalRemote(cwd).base !== remote.base) throw new Error('The default branch changed while the proposal was being checked.');
+      gh(['pr', 'merge', pr, '--squash', '--match-head-commit', head]);
+      merged = JSON.parse(gh(['pr', 'view', pr, '--json', 'mergeCommit'])).mergeCommit?.oid;
+    }
+    if (!new RegExp(`^${sha}$`).test(merged ?? '')) throw new Error('GitHub did not report a squash-merge commit.');
+    git(['fetch', '--no-tags', 'origin', merged]);
+    if (git(['rev-parse', `${merged}^{tree}`]) !== tree) throw new Error('The merged tree differs from the checked candidate.');
+    const tag = 'v' + version;
+    const remoteTag = git(['ls-remote', '--tags', 'origin', 'refs/tags/' + tag]);
+    if (remoteTag && !remoteTag.startsWith(merged + '\t')) throw new Error('The release tag already identifies a different revision.');
+    if (!remoteTag) git(['push', 'origin', `${merged}:refs/tags/${tag}`]);
+    const lookup = run('gh', ['release', 'view', tag, '--repo', remote.repository, '--json', 'url'], { cwd });
+    const release = lookup.status === 0 ? JSON.parse(lookup.stdout).url :
+      gh(['release', 'create', tag, '--verify-tag', '--title', 'Geppetto ' + version, '--notes', result.reason]);
+    await installWeeklyRelease({ cwd, version, merged, execute: deliveryCommand });
+    return { pr, release };
+  } catch (error) {
+    if (pr) error.pr = pr;
+    throw error;
+  }
+}

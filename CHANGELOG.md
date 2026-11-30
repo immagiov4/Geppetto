@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.31.0
+
+- Measure shell commands from process results and exclude older timings that could include hours of collection delay.
+- Run useful weekly proposals in isolated worktrees and report their outcomes at the next session start. Curation receipts flag missing or refused capabilities.
+
 ## 0.30.2
 
 - Record independent reviews and external changes on large Windows diffs. Stop offers a recorded override after a checkout timeout and lets the turn close if the timeout recurs.

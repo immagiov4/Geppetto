@@ -53,11 +53,9 @@ export async function learningEvent(event, now, { runCommand } = {}) {
     records = await exists(activity) ? (await readFile(activity, 'utf8')).trim().split('\n').filter(Boolean).map(JSON.parse) : [];
     if (measured) {
       const row = await finishMetric(root, state, { ...event, turn_id: event.turn_id ?? active.turn }, records, now());
-      if (row) {
-        reminder = await metricReminder(root, row);
-        const prNote = await prTimingNote(root, event, row, runCommand);
-        reminder = [reminder, prNote].filter(Boolean).join('\n');
-      }
+      const prNote = row || records.some(record => record.kind === 'PreToolUse' && record.id === event.tool_use_id && record.operation?.key === 'gh pr')
+        ? await prTimingNote(root, event, row, runCommand) : '';
+      reminder = [row && await metricReminder(root, row), prNote].filter(Boolean).join('\n');
     }
   } catch (error) {
     if (!measured) throw error;

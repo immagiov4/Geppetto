@@ -3,6 +3,7 @@ import { appendFile, mkdir, open, readFile, stat } from 'node:fs/promises';
 import { resolve } from 'node:path';
 import { atomicJson, claimFile, exists, jsonFile, rejectSymlinks, userHome } from './common.mjs';
 import { lockGraceMs, withLocalLock } from './local-lock.mjs';
+import { weeklyOutcomeLine } from './weekly-report.mjs';
 
 export const hour = 60 * 60 * 1000;
 export const day = 24 * hour;
@@ -269,6 +270,12 @@ export async function healthContext({ home = userHome(), now, queueRepair }) {
   // Each claim is independent. A bad marker must not discard notices already delivered by this call.
   const claim = (id, throttle) => claimNotice(home, id, now, throttle).catch(() => false);
   const lines = [];
+  const weekly = value.checks[jobCheckId('curate-skills')]?.receipt;
+  if (typeof weekly?.runId === 'string' && Array.isArray(weekly.outcomes)) {
+    for (const [index, outcome] of weekly.outcomes.entries()) {
+      if (await claim('weekly-' + weekly.runId + '-' + index)) lines.push(weeklyOutcomeLine(outcome));
+    }
+  }
   for (const [id, check] of checks) {
     if (['blocked', 'broken'].includes(check.state)) {
       if (await claim(id + ':blocker', true)) {

@@ -37,6 +37,15 @@
         "type": "string"
       }
     },
+    "RunWeeklyCommand": {
+      "command": { "type": "string" }
+    },
+    "SaveWeeklyDecision": {
+      "adopt": { "type": "boolean" },
+      "reason": { "type": "string" },
+      "before": { "type": "number", "minimum": 0 },
+      "after": { "type": "number", "minimum": 0 }
+    },
     "ProposeExperiments": {
       "proposals": {
         "type": "array",
@@ -44,11 +53,15 @@
         "items": {
           "type": "object",
           "properties": {
+            "kind": { "type": "string", "enum": ["fix", "experiment"] },
+            "title": { "type": "string" },
+            "benefit": { "type": "string", "enum": ["time", "space", "errors"] },
+            "minimumImprovement": { "type": "number", "exclusiveMinimum": 0 },
             "evidence": { "type": "string" },
             "procedure": { "type": "string" },
             "decisionRule": { "type": "string" }
           },
-          "required": ["evidence", "procedure", "decisionRule"],
+          "required": ["kind", "title", "benefit", "minimumImprovement", "evidence", "procedure", "decisionRule"],
           "additionalProperties": false
         }
       }

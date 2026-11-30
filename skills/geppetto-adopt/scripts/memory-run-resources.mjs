@@ -6,11 +6,11 @@ import { processIsAlive } from './local-lock.mjs';
 
 const runRoot = home => machinePath(home, 'worktrees');
 const runPath = (home, name) => resolve(runRoot(home), name);
-const runName = /^memory-run-[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}$/i;
+const runName = /^(?:memory|weekly)-run-[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}$/i;
 const missing = error => { if (error.code !== 'ENOENT') throw error; };
 
-export async function registerMemoryRun(home, id, repo) {
-  const path = runPath(home, 'memory-run-' + id);
+export async function registerMemoryRun(home, id, repo, kind = 'memory') {
+  const path = runPath(home, kind + '-run-' + id);
   await rejectSymlinks(path);
   await mkdir(runRoot(home), { recursive: true, mode: 0o700 });
   await mkdir(path, { mode: 0o700 });
@@ -50,7 +50,7 @@ export async function removeMemoryRun(path, repo) {
   for (const record of listing.split(/\r?\n\r?\n/)) {
     const [entry, ...fields] = record.split(/\r?\n/);
     if (!entry.startsWith('worktree ') || resolve(entry.slice('worktree '.length)) !== checkout) continue;
-    if (!fields.includes('detached')) throw new Error('The memory run checkout is no longer detached.');
+    if (!fields.includes('detached')) throw new Error('The maintenance run checkout is no longer detached.');
     git(['worktree', 'remove', '--force', '--', checkout]);
   }
   await rm(path, { recursive: true, force: true });

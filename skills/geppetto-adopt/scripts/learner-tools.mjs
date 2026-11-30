@@ -1,11 +1,12 @@
 import { readFileSync } from 'node:fs';
 import { createHash } from 'node:crypto';
-import { readFile, writeFile, mkdir, readdir, lstat, realpath } from 'node:fs/promises';
+import { appendFile, readFile, writeFile, mkdir, readdir, lstat, realpath } from 'node:fs/promises';
 import { resolve, relative, dirname, sep, matchesGlob } from 'node:path';
 import { createInterface } from 'node:readline';
-import { contained, isMain, userHome, gitOutput } from './common.mjs';
+import { contained, isMain, userHome, gitOutput, rejectSymlinks } from './common.mjs';
 import { redact, maintainEvidence } from './signal.mjs';
 import { writeWeeklyProposals } from './weekly-report.mjs';
+import { saveWeeklyDecision, weeklyShell } from './weekly-trial.mjs';
 import { logReads } from './hook-events.mjs';
 const blocked = part => /^(?:\.git|\.geppetto|\.codex|\.claude|\.agents|node_modules|\.env(?:\..*)?|.*\.(?:pem|key))$/i.test(part);
 function blockedPath(parts, directory = false) {
@@ -48,6 +49,19 @@ export async function learningFileTool(root, name, args, readOnly = false, refer
     return 'Saved weekly proposals';
   }
   if (name === 'MaintainEvidence') { if (!telemetry.maintenance || readOnly) throw new Error('Maintenance capability is unavailable'); await maintainEvidence(root, args); return 'Evidence maintenance saved'; }
+  if (name === 'RunWeeklyCommand' || name === 'SaveWeeklyDecision') {
+    if (!telemetry.trial || readOnly) throw new Error('Weekly trial capability is unavailable');
+    return name === 'RunWeeklyCommand' ? weeklyShell(root, args.command, telemetry.trial) : saveWeeklyDecision(telemetry.trial.decision, args);
+  }
+  if (name === 'Read' && telemetry.maintenance) {
+    const path = resolve(requestedRoot, args.path);
+    const allowed = telemetry.weeklyReads?.find(file => memoryPathKey(file) === memoryPathKey(path));
+    if (allowed) {
+      await rejectSymlinks(allowed);
+      if (!(await lstat(allowed)).isFile()) throw new LearningScopeError('Curation context must be a regular file');
+      return read(allowed);
+    }
+  }
   if (name === 'Read' && referenceRoot) {
     const requestedReference = resolve(referenceRoot);
     referenceRoot = await realpath(referenceRoot);
@@ -89,7 +103,10 @@ export const memoryMarkdown = name => /\.md$/i.test(name) && !/(^|[/\\])(?:AGENT
 const schemas = JSON.parse(readFileSync(new URL('./learning-contracts.json', import.meta.url), 'utf8')).tools;
 if (isMain(import.meta.url)) {
   const weeklyDraft = process.argv[6] || null;
-  const root = resolve(process.argv[2]); const readOnly = process.argv[3] === 'read-only'; const allowed = JSON.parse(process.argv[4] ?? '[]'); const referenceRoot = process.argv[5] ?? null;
+  const weeklyReads = JSON.parse(process.argv[7] || '[]');
+  const weeklyErrors = process.argv[8];
+  const trial = JSON.parse(process.argv[9] || 'null');
+  const root = resolve(process.argv[2]); const readOnly = process.argv[3] === 'read-only'; const allowed = JSON.parse(process.argv[4] ?? '[]'); const referenceRoot = process.argv[5] || null;
   for await (const line of createInterface({ input: process.stdin, crlfDelay: Infinity })) {
     const request = JSON.parse(line); if (request.id === undefined) continue;
     let result;
@@ -98,9 +115,20 @@ if (isMain(import.meta.url)) {
     else if (request.method === 'tools/call') {
       try {
         if (!allowed.includes(request.params.name)) throw new Error('Tool outside the configured selection');
-        result = { content: [{ type: 'text', text: await learningFileTool(root, request.params.name, request.params.arguments, readOnly, referenceRoot, { recordRevision: true, maintenance: process.argv[3] === 'maintenance', weeklyDraft }) }] };
+        const { name, arguments: args } = request.params;
+        const text = await learningFileTool(root, name, args, readOnly, referenceRoot, { recordRevision: !trial, maintenance: process.argv[3] === 'maintenance', weeklyDraft, weeklyReads, trial });
+        if (weeklyErrors && name === 'Read') {
+          const path = weeklyReads.find(file => memoryPathKey(file) === memoryPathKey(resolve(root, args.path)));
+          if (path) await appendFile(weeklyErrors, JSON.stringify({ read: path }) + '\n', { mode: 0o600 });
+        }
+        result = { content: [{ type: 'text', text }] };
       }
-      catch { result = { isError: true, content: [{ type: 'text', text: 'File operation rejected; verify the project path, tool and exact edit match.' }] }; }
+      catch {
+        if (weeklyErrors && ['Read', 'ProposeExperiments'].includes(request.params.name)) {
+          await appendFile(weeklyErrors, JSON.stringify({ refused: request.params.name }) + '\n', { mode: 0o600 });
+        }
+        result = { isError: true, content: [{ type: 'text', text: 'File operation rejected; verify the project path, tool and exact edit match.' }] };
+      }
     } else if (request.method === 'ping') result = {};
     else { console.log(JSON.stringify({ jsonrpc: '2.0', id: request.id, error: { code: -32601, message: 'Method unavailable' } })); continue; }
     console.log(JSON.stringify({ jsonrpc: '2.0', id: request.id, result }));

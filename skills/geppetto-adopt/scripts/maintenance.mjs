@@ -8,6 +8,8 @@ import { resolve, basename, dirname, relative } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { cli, isMain, userHome, jsonFile, run, exists, filesUnder, rejectSymlinks, foundationReport } from './common.mjs';
 import { learningCommand, executeLearning } from './learn-runner.mjs';
+import { learningFileTool } from './learner-tools.mjs';
+import { executeWeeklyProposal } from './weekly-executor.mjs';
 import { credentialAssignment, redact } from './signal.mjs';
 import { memorySettings } from './memory-config.mjs';
 import { maintainMemory } from './memory-maintenance.mjs';
@@ -288,9 +290,12 @@ async function runCuration(machine, job, source) {
     const receipt = { runId, outcome: 'error', verified: false };
     let failed = false;
     try {
-      receipt.reports = await curateSkills(machine, job, source);
-      receipt.outcome = 'done';
-      receipt.verified = true;
+      const { reports, problems, outcomes } = await curateSkills(machine, job, source);
+      receipt.reports = reports;
+      receipt.outcomes = outcomes;
+      receipt.verified = problems.length === 0;
+      receipt.outcome = receipt.verified ? 'done' : 'incomplete';
+      if (!receipt.verified) receipt.reason = problems.join(' ');
     } catch (error) {
       failed = true;
       receipt.reason = redact(error.message).replace(/\s+/g, ' ');
@@ -298,13 +303,26 @@ async function runCuration(machine, job, source) {
       const now = Date.now();
       receipt.durationMs = now - started;
       await updateHealth(home, checks => finishJobCheck(checks[jobCheckId(name)], {
-        state: failed ? 'broken' : 'ok', receipt, prior, now,
+        state: failed ? 'broken' : receipt.verified ? 'ok' : 'degraded', receipt, prior, now,
       }), now);
     }
     if (failed) throw new Error(receipt.reason);
-    return 0;
+    return receipt.verified ? 0 : 1;
   }, { onRecovery: healed => recordLockRecovery(home, 'lock:maintenance', 'an abandoned maintenance lock', Date.now(), healed) });
   return exit ?? 1;
+}
+
+async function curationReadPaths(home, cwd) {
+  const paths = [machinePath(home, 'machine.json')];
+  for (const config of [machinePath(home, 'config.json'), resolve(cwd, '.geppetto/config.json')]) {
+    if (await exists(config)) paths.push(config);
+  }
+  const memory = await memorySettings(cwd, home);
+  if (memory?.localPath) {
+    const buckets = new Set(['preferences', ...memory.buckets]);
+    paths.push(resolve(memory.localPath, 'index.md'), ...[...buckets].map(bucket => resolve(memory.localPath, 'buckets', bucket, 'index.md')));
+  }
+  return [...new Set(paths)];
 }
 
 async function curateSkills(machine, job, source, dryRun = false) {
@@ -318,33 +336,59 @@ async function curateSkills(machine, job, source, dryRun = false) {
   const observedAt = Date.now();
   const { learningAudit } = await import('./audit.mjs'); const reports = await Promise.all(Object.keys(machine.projects ?? {}).map(async project => ({ project, foundations: foundationReport(await jsonFile(resolve(project, '.geppetto/config.json'), {})), evidence: await learningAudit(project), metrics: await boundedMetricsAudit(project, { since: new Date(observedAt - weeklyWindowMs).toISOString(), now: observedAt }).catch(error => ({ status: 'unavailable', reason: error.message })), companions: await compileIntegrations(project) }))); const prompt = `${await readFile(procedure, 'utf8')}\n${await readFile(source, 'utf8')}`; const log = resolve(userHome(), `.geppetto/${name}.log`);
   if (!roots.length) throw new Error('No configured curation destination.');
-  const published = [];
+  const published = [], problems = [], outcomes = [];
   const output = await open(log, 'a');
   try {
-    for (const cwd of roots) {
+    for (const cwd of Object.keys(projects)) {
       await output.write(`${cwd}\n${JSON.stringify({ reports })}\n`);
       const metrics = reports.find(report => report.project === cwd)?.metrics;
       const available = metrics && metrics.status !== 'unavailable';
-      const draft = available ? await newWeeklyDraft(cwd) : undefined;
+      if (!available) continue;
+      const draft = await newWeeklyDraft(cwd);
+      const weeklyErrors = resolve(dirname(draft), 'tool-receipts');
       try {
+        const weeklyReads = await curationReadPaths(userHome(), cwd);
+        for (const path of weeklyReads) await learningFileTool(cwd, 'Read', { path }, false, null, { maintenance: true, weeklyReads });
         const localReports = reports.map(({ metrics, ...report }) => report.project === cwd && metrics ? { ...report, metrics } : report);
         const context = JSON.stringify({ projects: machine.projects, memory: machine.memory, reports: localReports });
-        const request = prompt + '\nResolved machine context: ' + context + '. Work within the supplied file tools. Keep changes local for review.\n';
+        const request = prompt + '\nResolved machine context: ' + context + '\n' +
+          'Use ProposeExperiments for this registered project. Use Read on each of these exact context files first: ' + JSON.stringify(weeklyReads) + '.\n';
         await executeLearning({ cwd, prompt: request, host: job.host ?? 'codex', output: output.fd,
-          maintenance: true, weeklyDraft: draft });
-        if (available) {
-          const path = await publishWeeklyReport(cwd, metrics, { draft });
+          maintenance: true, weeklyDraft: draft, weeklyReads, weeklyErrors });
+        {
+          const toolReceipts = await exists(weeklyErrors) ? (await readFile(weeklyErrors, 'utf8')).trim().split('\n').map(JSON.parse) : [];
+          if (toolReceipts.some(receipt => receipt.refused)) throw new Error('A curation read or proposal call was refused.');
+          if (!await exists(draft)) throw new Error('ProposeExperiments did not submit a proposal list.');
+          const reads = new Set(toolReceipts.map(receipt => receipt.read));
+          if (!weeklyReads.every(path => reads.has(path))) throw new Error('Read did not verify every curation context file.');
+          const proposals = await jsonFile(draft, []);
+          const reportTime = Date.now();
+          const path = await publishWeeklyReport(cwd, metrics, { draft, now: reportTime });
           await output.write('Weekly metrics report: ' + path + '\n');
           published.push(path);
+          const projectOutcomes = [];
+          for (const proposal of proposals) {
+            const outcome = await executeWeeklyProposal(cwd, proposal, { home: userHome(), host: job.host ?? 'codex', log: output.fd });
+            projectOutcomes.push(outcome);
+            outcomes.push(outcome);
+            await publishWeeklyReport(cwd, metrics, { draft, now: reportTime, outcomes: projectOutcomes });
+            await output.write('Weekly proposal outcome: ' + JSON.stringify(outcome) + '\n');
+            if (outcome.status === 'failed') problems.push(`${basename(cwd)}: ${outcome.reason}`);
+          }
         }
+      } catch (error) {
+        const reason = redact(error.message).replace(/\s+/g, ' ');
+        problems.push(`${basename(cwd)}: ${reason}`);
+        await output.write('Curation degraded: ' + reason + '\n');
       } finally {
+        if (weeklyErrors && await exists(weeklyErrors)) await unlink(weeklyErrors);
         await disposeWeeklyDraft(draft);
       }
     }
   } finally { await output.close(); }
   const failed = reports.filter(row => row.metrics?.status === 'unavailable');
-  if (failed.length) throw new Error('Weekly metrics audit unavailable for ' + failed.length + ' project(s); previous reports were preserved.');
-  if (!published.length) throw new Error('Curation did not publish a weekly report.');
-  return published;
+  if (failed.length) problems.push('Weekly metrics audit unavailable for ' + failed.length + ' project(s); previous reports were preserved.');
+  if (!published.length && !problems.length) problems.push('Curation did not publish a weekly report.');
+  return { reports: published, problems, outcomes };
 }
 if (isMain(import.meta.url)) await cli(main);

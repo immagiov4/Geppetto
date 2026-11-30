@@ -6,6 +6,24 @@ import { fixture, put, get, invoke, repo, git } from './helpers.mjs';
 import { refreshMaintenanceLauncher, scheduleMaintenance } from '../skills/geppetto-adopt/scripts/maintenance.mjs';
 import { reconcileMachine } from '../skills/geppetto-adopt/scripts/machine.mjs';
 
+const fakeWeeklyCodex = (mode = 'success') => `
+  const { spawnSync } = require('node:child_process');
+  const a = process.argv.slice(2);
+  if (a[0] !== 'exec' || !a.includes('--skip-git-repo-check') || a[a.indexOf('--sandbox') + 1] !== 'read-only' || !a.includes('features.shell_tool=false')) process.exit(2);
+  process.stdin.resume();
+  const args = JSON.parse(a.find(value => value.startsWith('mcp_servers=')).match(/args=(\\[.*\\]),default_tools_approval_mode/)[1]);
+  const files = JSON.parse(args[6]);
+  const mode = ${JSON.stringify(mode)};
+  const requests = [{ jsonrpc: '2.0', id: 1, method: 'tools/list' },
+    ...files.map((path, i) => ({ jsonrpc: '2.0', id: i + 2, method: 'tools/call', params: { name: 'Read', arguments: { path } } }))];
+  if (mode === 'refused') requests.push({ jsonrpc: '2.0', id: 11, method: 'tools/call', params: { name: 'Read', arguments: { path: '../unrelated.md' } } });
+  if (mode !== 'missing') requests.push({ jsonrpc: '2.0', id: 12, method: 'tools/call', params: { name: 'ProposeExperiments', arguments: { proposals: [] } } });
+  const call = spawnSync(process.execPath, args, { input: requests.map(row => JSON.stringify(row)).join('\\n') + '\\n', encoding: 'utf8', windowsHide: true });
+  const rows = call.stdout.trim().split('\\n').map(JSON.parse);
+  if (call.status !== 0 || !rows[0].result.tools.some(row => row.name === 'ProposeExperiments')) process.exit(3);
+  if (rows.slice(1).some(row => row.result.isError && row.id !== 11)) process.exit(4);
+`;
+
 test('launcher records early failures and successful outcomes and skips absent projects', async t => {
  const home=fixture(t), project=fixture(t), missing=resolve(home,'absent');
  await refreshMaintenanceLauncher(home,{path:repo});
@@ -51,12 +69,11 @@ test('Windows launcher logs when Node cannot start', { skip: process.platform !=
 test('scheduled curation runs Codex from a plain directory with file-only tools and publishes a receipt', t => {
   const home = fixture(t), project = fixture(t);
   put(home, '.geppetto/machine.json', { jobs: { 'curate-skills': { status: 'scheduled' } }, projects: { [project]: {} } });
-  put(home, 'node_modules/@openai/codex/bin/codex.js', "const a=process.argv.slice(2); if(a[0]!=='exec')process.exit(1); if(!a.includes('--skip-git-repo-check')){console.error('Not inside a trusted directory');process.exit(1);} if(a[a.indexOf('--sandbox')+1]!=='read-only'||!a.includes('features.shell_tool=false'))process.exit(2); require('node:fs').writeFileSync('codex-call.txt', 'curated'); process.stdin.resume();");
+  put(home, 'node_modules/@openai/codex/bin/codex.js', fakeWeeklyCodex());
   const result = invoke('maintenance.mjs', ['--run', 'curate-skills'], {
     home, cwd: home, env: { PATH: home + delimiter + process.env.PATH },
   });
   assert.equal(result.status, 0, get(home, '.geppetto/curate-skills.log'));
-  assert.equal(get(project, 'codex-call.txt'), 'curated');
   assert.match(get(home, '.geppetto/curate-skills.log'), /Weekly metrics report:/);
   const check = JSON.parse(get(home, '.geppetto/health.json')).checks['job:curate-skills'];
   assert.equal(check.state, 'ok');
@@ -72,8 +89,21 @@ test('failed scheduled curation publishes non-success health and retains its rea
   });
   assert.equal(result.status, 1, result.stderr);
   const check = JSON.parse(get(home, '.geppetto/health.json')).checks['job:curate-skills'];
-  assert.equal(check.state, 'broken');
+  assert.equal(check.state, 'degraded');
   assert.match(check.receipt.reason, /Learning CLI failed \(exit 7\)/);
+});
+
+for (const mode of ['missing', 'refused']) test(`scheduled curation degrades when a capability is ${mode}`, t => {
+  const home = fixture(t), project = fixture(t);
+  put(home, '.geppetto/machine.json', { jobs: { 'curate-skills': { status: 'scheduled' } }, projects: { [project]: {} } });
+  put(home, 'node_modules/@openai/codex/bin/codex.js', fakeWeeklyCodex(mode));
+  const result = invoke('maintenance.mjs', ['--run', 'curate-skills'], {
+    home, cwd: home, env: { PATH: home + delimiter + process.env.PATH },
+  });
+  assert.equal(result.status, 1, result.stderr);
+  const check = JSON.parse(get(home, '.geppetto/health.json')).checks['job:curate-skills'];
+  assert.equal(check.state, 'degraded');
+  assert.match(check.receipt.reason, mode === 'missing' ? /ProposeExperiments/ : /refused/);
 });
 
 

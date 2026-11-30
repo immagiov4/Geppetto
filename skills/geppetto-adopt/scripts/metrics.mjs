@@ -48,17 +48,22 @@ export function metricOperation(event, config) {
 export async function finishMetric(root, state, event, records, endedAt) {
   const start = records.findLast(row => row.kind === 'PreToolUse' && row.id === event.tool_use_id);
   if (!start?.operation || endedAt < start.at) return;
-  const { kind, key, scoped, always, limits } = start.operation, durationMs = endedAt - start.at;
+  const { kind, key, scoped, always, limits } = start.operation;
   const response = event.tool_response, output = typeof response === 'string' ? response : '';
-  if (kind !== 'delegate' && (response?.session_id || response?.sessionId || response?.backgroundTaskId || /(?:Process running with session ID|^Session ID:|Command running in background with ID)/im.test(output))) return;
+  const durationSource = kind === 'delegate' || structuredPrAction(event) ? 'tool' : 'process';
+  const header = /^Chunk ID: [\w-]+\r?\nWall time: (\d+(?:\.\d+)?) seconds\r?\nProcess exited with code (-?\d+)\b/.exec(output);
+  const exit = response?.exit_code ?? response?.exitCode ?? Number(header?.[2]);
+  const seconds = response?.wall_time_seconds ?? (toolName(event) === 'exec_command' ? Number(header?.[1]) : NaN);
+  const durationMs = durationSource === 'tool' ? endedAt - start.at : Math.round(seconds * 1000);
+  if (durationSource === 'process' && (!Number.isInteger(exit) || !Number.isSafeInteger(durationMs) ||
+      durationMs < 0 || response?.session_id || response?.sessionId || response?.backgroundTaskId)) return;
   if (kind === 'command' && !always && durationMs < minimumCommandMs && !limits?.expectedMs && !limits?.warnMs) return;
   const claim = resolve(state, 'metric-' + createHash('sha256').update(event.tool_use_id).digest('hex'));
   if (!await claimFile(claim)) return;
-  const exit = response?.exit_code ?? response?.exitCode ?? Number(output.match(/(?:Process exited with code |(?:^|\n)Exit code:?\s*)(-?\d+)/)?.[1]);
   const ok = event.tool_error || response?.isError || response?.is_error ? false : Number.isInteger(exit) ? exit === 0 : undefined;
   try {
     const identity = recordContext.getStore();
-    const row = redactValue({ ts: new Date(endedAt).toISOString(), kind, key, scoped, durationMs, ...(limits && { limits }), metricId: createHash('sha256').update(event.session_id + ':' + event.tool_use_id).digest('hex'),
+    const row = redactValue({ ts: new Date(endedAt).toISOString(), kind, key, scoped, durationMs, durationSource, ...(limits && { limits }), metricId: createHash('sha256').update(event.session_id + ':' + event.tool_use_id).digest('hex'),
       ...(kind === 'delegate' && { startedAt: start.at, endedAt }), exit: Number.isInteger(exit) ? exit : undefined,
       ok, sessionId: event.session_id, turnId: event.turn_id ?? identity?.turnId ?? null, host: hostname(), ...identity });
     await appendRecord(root, 'metrics', row);

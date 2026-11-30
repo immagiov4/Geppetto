@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { resolve } from 'node:path';
 import { test } from 'node:test';
 import { fixture, get, git, put } from './helpers.mjs';
 import { appendRecord } from '../skills/geppetto-adopt/scripts/common.mjs';
@@ -6,6 +7,7 @@ import { learningFileTool } from '../skills/geppetto-adopt/scripts/learner-tools
 import { handleEvent } from '../skills/geppetto-adopt/scripts/hook.mjs';
 import { metricsAudit } from '../skills/geppetto-adopt/scripts/metrics-audit.mjs';
 import { logReads } from '../skills/geppetto-adopt/scripts/hook-events.mjs';
+import { newCheck, updateHealth } from '../skills/geppetto-adopt/scripts/health.mjs';
 import { latestWeeklyReport, newWeeklyDraft, publishWeeklyReport } from '../skills/geppetto-adopt/scripts/weekly-report.mjs';
 
 const dayMs = 86_400_000;
@@ -18,7 +20,7 @@ const snapshot = {
   mergedPrs: [{ number: 8, changedFiles: 3, additions: 10, deletions: 3, durationMs: 35, ts: new Date(now - 7 * dayMs + 1800_000).toISOString() }],
   prCycle: { count: 1 }, decisionWaits: [{ ts: new Date(now - dayMs).toISOString(), durationMs: 6, decisions: 1 }], coverage: { prs: { status: 'available', observed: 1, limit: 100 } },
 };
-const proposal = { evidence: 'node --test took 900 ms this week.', procedure: 'Compare two identical test runs before changing the default.', decisionRule: 'Keep only if median duration decreases and failures remain unchanged.' };
+const proposal = { kind: 'experiment', title: 'Reuse test setup', benefit: 'time', minimumImprovement: 10, evidence: 'node --test took 900 ms this week.', procedure: 'Compare two identical test runs before changing the default.', decisionRule: 'Keep only if median duration decreases and failures remain unchanged.' };
 
 test('weekly curation publishes measured trends and at most two written proposals', async t => {
   const root = fixture(t);
@@ -36,6 +38,16 @@ test('weekly curation publishes measured trends and at most two written proposal
   assert.ok(get(root, report).includes('Generated: ' + new Date(now + 3600_001).toISOString()));
   await publishWeeklyReport(root, { status: 'unavailable' }, { now: now + dayMs });
   assert.equal(await latestWeeklyReport(root), report);
+});
+
+test('weekly curation can read exact registered context files without allowing adjacent files', async t => {
+  const root = fixture(t), local = fixture(t);
+  const registry = resolve(local, '.geppetto/machine.json');
+  put(local, registry, '{"projects":{}}');
+  put(local, '.geppetto/other.json', '{"unrelated":true}');
+  const weekly = { maintenance: true, weeklyReads: [registry] };
+  assert.equal(await learningFileTool(root, 'Read', { path: registry }, false, null, weekly), '{"projects":{}}');
+  await assert.rejects(learningFileTool(root, 'Read', { path: resolve(local, '.geppetto/other.json') }, false, null, weekly), /outside/);
 });
 
 test('SessionStart mentions overdue reports only, and actual reads have their own evidence', async t => {
@@ -64,11 +76,23 @@ test('SessionStart mentions overdue reports only, and actual reads have their ow
   assert.equal(Object.keys(rereads.weeklyReportReads.reports).length, 1);
 });
 
+test('the next fresh session gets each weekly outcome once, including a proposed project PR', async t => {
+  const root = fixture(t), home = fixture(t);
+  put(root, '.geppetto/config.json', { turnChecks: [] });
+  const outcome = { status: 'proposed', project: 'fixture', title: 'Reuse test setup', benefit: 'time', before: 411, after: 12, pr: 'https://github.com/example/fixture/pull/42' };
+  await updateHealth(home, checks => { checks['job:curate-skills'] = { ...newCheck(), state: 'ok', receipt: { runId: 'fixture', outcomes: [outcome] } }; }, now);
+  const start = session_id => handleEvent({ cwd: root, session_id, hook_event_name: 'SessionStart' }, {
+    home, now: () => now, runCommand: () => ({ status: 0, stdout: '' }), queueHealthRepair: () => {},
+  });
+  assert.match(JSON.stringify(await start('first')), /Geppetto weekly: proposed Reuse test setup \(fixture, −399 ms\), https:\/\/github.com\/example\/fixture\/pull\/42/);
+  assert.doesNotMatch(JSON.stringify(await start('second')), /Geppetto weekly: proposed/);
+});
+
 test('historical weekly totals exclude observations received after the fixed audit cutoff', async t => {
   const root = fixture(t);
   git(root, ['init', '-q']);
   const ts = new Date(now + 1000).toISOString();
-  await appendRecord(root, 'metrics', { kind: 'command', key: 'fixture', durationMs: 37, ts });
+  await appendRecord(root, 'metrics', { kind: 'command', key: 'fixture', durationMs: 37, durationSource: 'process', ts });
   await appendRecord(root, 'hook-events', { hook: 'turnContext', injectedBytes: 300, ts });
   const execute = () => ({ status: 0, stdout: JSON.stringify([
     { number: 8, createdAt: new Date(now - dayMs).toISOString(), mergedAt: ts },
