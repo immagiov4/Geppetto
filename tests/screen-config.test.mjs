@@ -68,6 +68,17 @@ test('an eligible substantial turn requires a provider screen event for the curr
   assert.deepEqual(await recordTurn(root, ctx.session_id, ctx.turn_id, decision), decision);
 });
 
+test('provider screening checks paid selection, admission and the calibrated deadline', () => {
+  const result = spawnSync('python', ['-B', 'skills/requirements-blast-radius/scripts/test_screen.py',
+    'ScreenChecks.test_latest_decider_uses_filtered_catalog_and_daily_cache',
+    'ScreenChecks.test_rate_limit_honors_retry_after_and_reports_http_time_separately',
+    'ScreenChecks.test_free_admission_keeps_spacing_when_a_cooldown_ends',
+    'ScreenChecks.test_screen_budget_covers_the_repository_at_observed_provider_throughput',
+    'ScreenChecks.test_supervisor_waits_for_calibrated_budget_but_honors_an_explicit_cap',
+  ], { cwd: repo, windowsHide: true, encoding: 'utf8' });
+  assert.equal(result.status, 0, result.stdout + result.stderr);
+});
+
 test('brief-write-gate-screen: a slow screen produces a timeout receipt that admits an edit', async t => {
   const root = fixture(t), saved = { ...process.env };
   t.after(() => restoreEnv(saved));
