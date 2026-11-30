@@ -343,7 +343,9 @@ def save_json(path, value):
         Path(temporary.name).unlink(missing_ok=True)
 
 
-DECIDER_MODEL = re.compile(r'^perplexity/pplx-decider-v(\d+(?:\.\d+)*)(?:-\d{8})?$')
+LIQUID_ULTRA_MODEL = re.compile(r'^liquid/d(\d+\.\d+)-ultra$')
+PERPLEXITY_DECIDER_MODEL = re.compile(r'^perplexity/pplx-decider-v(\d+(?:\.\d+)*)(?:-\d{8})?$')
+LIQUID_ULTRA_UNAVAILABLE = 'No paid Liquid Ultra model was listed by OpenRouter.'
 UTC_DAY_SECONDS = 86400
 CATALOG_ROUTE = 'https://openrouter.ai/api/v1/models?endpoints=%2Fapi%2Falpha%2Fdecisions'
 
@@ -377,20 +379,29 @@ def latest_decider(home):
         saved = json.loads(cache.read_text(encoding='utf-8'))
     except (FileNotFoundError, ValueError):
         saved = {}
-    if isinstance(saved, dict) and saved.get('day') == day and saved.get('paid') is True and isinstance(saved.get('model'), str) and DECIDER_MODEL.fullmatch(saved['model']):
-        return saved['model']
+    if isinstance(saved, dict) and saved.get('day') == day and saved.get('paid') is True:
+        model = saved.get('model')
+        if isinstance(model, str) and LIQUID_ULTRA_MODEL.fullmatch(model):
+            return model, None
+        if (isinstance(model, str) and PERPLEXITY_DECIDER_MODEL.fullmatch(model)
+                and saved.get('fallback_reason') == LIQUID_ULTRA_UNAVAILABLE):
+            return model, LIQUID_ULTRA_UNAVAILABLE
     models = []
     for row in decisions_catalog():
         model = row.get('id', '')
-        match = DECIDER_MODEL.fullmatch(model) if isinstance(model, str) else None
+        if not isinstance(model, str):
+            continue
+        ultra = LIQUID_ULTRA_MODEL.fullmatch(model)
+        match = ultra or PERPLEXITY_DECIDER_MODEL.fullmatch(model)
         if match and has_paid_pricing(row.get('pricing')):
             version = tuple(int(part) for part in match[1].split('.'))
-            models.append((version, row.get('created') or 0, model))
+            models.append((ultra is not None, version, row.get('created') or 0, model))
     if not models:
-        raise NoPaidDecider('No paid Perplexity Decider was listed by OpenRouter.')
-    model = max(models)[-1]
-    save_json(cache, {'day': day, 'model': model, 'paid': True})
-    return model
+        raise NoPaidDecider(f'{LIQUID_ULTRA_UNAVAILABLE} No paid Perplexity Decider was listed either.')
+    preferred, _, _, model = max(models)
+    fallback_reason = None if preferred else LIQUID_ULTRA_UNAVAILABLE
+    save_json(cache, {'day': day, 'model': model, 'paid': True, 'fallback_reason': fallback_reason})
+    return model, fallback_reason
 
 
 def resolve_turn(repo, args, timeout=None):
@@ -435,7 +446,8 @@ def record_screen(repo, args, run, status, result, started):
              'ts': datetime.now(timezone.utc).isoformat(), 'host': socket.gethostname(),
              'sessionId': getattr(args, 'session', None), 'turnId': getattr(args, 'turn', None),
              'revision': result.get('revision') or getattr(args, '_revision', None), 'worktree': str(repo), 'mode': args.mode, 'model': result.get('model'), 'servedModels': result.get('served_models'),
-             'reason': result.get('reason'), 'stage': getattr(args, '_stage', 'config'), 'fileCount': result.get('file_count'),
+             'reason': result.get('reason'), 'modelFallbackReason': result.get('model_fallback_reason'),
+             'stage': getattr(args, '_stage', 'config'), 'fileCount': result.get('file_count'),
              'completedChunks': result.get('completed_chunks'), 'chargedUsd': result.get('charged_usd'),
              'elapsedMs': round((time.perf_counter() - started) * 1000),
              'budgetSeconds': result.get('budget_seconds'), 'calibrationChunksPerSecond': result.get('calibration_chunks_per_second'),
@@ -468,7 +480,8 @@ def run(args):
         result = json.loads(path.read_text(encoding='utf-8'))
     except Exception as error:
         reason = str(error) if isinstance(error, NoPaidDecider) else type(error).__name__
-        result = {'complete': False, 'reason': reason}
+        result = {'complete': False, 'reason': reason,
+                  'model_fallback_reason': getattr(args, '_model_fallback_reason', None)}
         status, code = 'failed', 1
     else:
         status = 'skipped' if result.get('skipped') else 'completed' if code == 0 else 'partial'
@@ -534,7 +547,8 @@ def run_screen(args):
         return 0
     if args.mode == 'decisions' and not args.model:
         args._stage = 'catalog'
-        args.model = latest_decider(Path.home())
+        args.model, args._model_fallback_reason = latest_decider(Path.home())
+    model_fallback_reason = getattr(args, '_model_fallback_reason', None)
     args._stage = 'decisions'
     rows, errors = [], []
     if args.mode == 'grep':
@@ -545,8 +559,10 @@ def run_screen(args):
             rows.append({'path': chunk['path'], 'line': chunk['line'], 'score': len(hits) / max(1, len(terms)), 'reason': ', '.join(hits), 'cost_usd': 0, 'charged_usd': 0})
     else:
         budget = screen_provider(args, request, chunks, cache, rows, errors, start,
-                                 {'revision': revision, 'file_count': len(files), 'chunk_count': len(chunks)})
+                                 {'revision': revision, 'file_count': len(files), 'chunk_count': len(chunks),
+                                  'model_fallback_reason': model_fallback_reason})
     result = {'revision': revision, 'mode': args.mode, 'model': args.model if args.mode != 'grep' else None,
+              'model_fallback_reason': model_fallback_reason,
               'file_count': len(files), 'chunk_count': len(chunks), 'errors': errors,
               'complete': len(rows) == len(chunks), 'wall_seconds': time.perf_counter() - start,
               'uncached_equivalent_usd': sum(row['cost_usd'] or 0 for row in rows),

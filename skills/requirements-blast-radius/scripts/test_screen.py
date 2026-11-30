@@ -84,14 +84,26 @@ class ScreenChecks(unittest.TestCase):
             {'id':'perplexity/pplx-decider-v1.3-20261112','created':2,'pricing':{'prompt':'0'}},
             {'id':'perplexity/pplx-decider-flash-v2.0','created':3},
         ]
-        with tempfile.TemporaryDirectory() as folder, patch.object(screen, 'decisions_catalog', create=True, return_value=catalog) as listing:
-            home = Path(folder)
-            cache = home/'.geppetto/latest-decider.json'
-            screen.save_json(cache, {'day': int(time.time() / screen.UTC_DAY_SECONDS),
-                                     'model': 'perplexity/pplx-decider-v1.3:free'})
-            self.assertEqual(screen.latest_decider(home), 'perplexity/pplx-decider-v1.2')
-            self.assertEqual(screen.latest_decider(home), 'perplexity/pplx-decider-v1.2')
-            self.assertEqual(listing.call_count, 1)
+        catalog += [
+            {'id':'liquid/d2.0-ultra:free','pricing':{'prompt':'0.1'}},
+            {'id':'liquid/d2.0-ultra','pricing':{'prompt':'0'}},
+            {'id':'liquid/~d2-ultra-latest','pricing':{'prompt':'0.1'}},
+            {'id':'liquid/d2.0','pricing':{'prompt':'0.1'}},
+        ]
+        d12 = {'id':'liquid/d1.2-ultra','created':3,'pricing':{'prompt':'0.1'}}
+        d13 = {'id':'liquid/d1.3-ultra','created':2,'pricing':{'prompt':'0.1'}}
+        cases = [([d13, d12], d13['id'], None), ([d12], d12['id'], None),
+                 ([], 'perplexity/pplx-decider-v1.2', 'No paid Liquid Ultra model was listed by OpenRouter.')]
+        for ultras, expected_model, expected_reason in cases:
+            with self.subTest(model=expected_model), tempfile.TemporaryDirectory() as folder, \
+                 patch.object(screen, 'decisions_catalog', return_value=catalog + ultras) as listing:
+                home = Path(folder)
+                cache = home/'.geppetto/latest-decider.json'
+                screen.save_json(cache, {'day': int(time.time() / screen.UTC_DAY_SECONDS),
+                                         'model': 'perplexity/pplx-decider-v1.2', 'paid': True})
+                self.assertEqual(screen.latest_decider(home), (expected_model, expected_reason))
+                self.assertEqual(screen.latest_decider(home), (expected_model, expected_reason))
+                self.assertEqual(listing.call_count, 1)
 
     def test_screen_budget_covers_the_repository_at_observed_provider_throughput(self):
         with tempfile.TemporaryDirectory() as folder:
