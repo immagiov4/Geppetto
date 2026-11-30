@@ -77,15 +77,131 @@ class ScreenChecks(unittest.TestCase):
 
     def test_latest_decider_uses_filtered_catalog_and_daily_cache(self):
         catalog = [
-            {'id':'perplexity/pplx-decider-v1.2','created':1},
+            {'id':'perplexity/pplx-decider-v1.1','created':1,'pricing':{'prompt':'0.1'}},
+            {'id':'perplexity/pplx-decider-v1.2','created':2,'pricing':{'prompt':'0.1'}},
+            {'id':'perplexity/pplx-decider-v1.2:free','created':2},
             {'id':'perplexity/pplx-decider-v1.3:free','created':2},
+            {'id':'perplexity/pplx-decider-v1.3-20261112','created':2,'pricing':{'prompt':'0'}},
             {'id':'perplexity/pplx-decider-flash-v2.0','created':3},
         ]
         with tempfile.TemporaryDirectory() as folder, patch.object(screen, 'decisions_catalog', create=True, return_value=catalog) as listing:
             home = Path(folder)
-            self.assertEqual(screen.latest_decider(home), 'perplexity/pplx-decider-v1.3:free')
-            self.assertEqual(screen.latest_decider(home), 'perplexity/pplx-decider-v1.3:free')
+            cache = home/'.geppetto/latest-decider.json'
+            screen.save_json(cache, {'day': int(time.time() / screen.UTC_DAY_SECONDS),
+                                     'model': 'perplexity/pplx-decider-v1.3:free'})
+            self.assertEqual(screen.latest_decider(home), 'perplexity/pplx-decider-v1.2')
+            self.assertEqual(screen.latest_decider(home), 'perplexity/pplx-decider-v1.2')
             self.assertEqual(listing.call_count, 1)
+
+    def test_screen_budget_covers_the_repository_at_observed_provider_throughput(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            screen.git(root, 'init', '-q')
+            (root/'src.py').write_text('abcdefghij', encoding='utf-8')
+            screen.git(root, 'add', 'src.py')
+            screen.git(root, '-c', 'user.name=Test', '-c', 'user.email=test@example.invalid',
+                       'commit', '-qm', 'fixture')
+            request = root/'request.txt'
+            request.write_text('Save files', encoding='utf-8')
+            output = root/'screen.json'
+            elapsed = 0
+            pending = {}
+
+            def submit(function, *args):
+                future = screen.concurrent.futures.Future()
+                pending[future] = (function, args)
+                return future
+
+            def as_completed(futures):
+                for future in futures:
+                    function, args = pending[future]
+                    future.set_result(function(*args))
+                    yield future
+
+            def provider(*args, **kwargs):
+                nonlocal elapsed
+                elapsed += 40 if elapsed == 0 else 80
+                return {'model': 'fixture', 'usage': {'cost': .01}, 'answers': {
+                    'relevant': {'type': 'noul', 'noul': .8},
+                    'reason': {'type': 'choice', 'choice': 'capability'}}}
+
+            with patch.dict(os.environ, {'OPENROUTER_API_KEY': 'synthetic'}), \
+                 patch.object(screen, 'share_source', return_value=(True, 'project')), \
+                 patch.object(screen, 'api', side_effect=provider), \
+                 patch.object(screen.time, 'perf_counter', side_effect=lambda: elapsed), \
+                 patch.object(screen.concurrent.futures, 'as_completed', side_effect=as_completed), \
+                 patch.object(screen.concurrent.futures, 'ThreadPoolExecutor') as executor:
+                executor.return_value.__enter__.return_value.submit.side_effect = submit
+                code = screen.main(['--repo', folder, '--request-file', str(request), '--output', str(output),
+                                    '--cache', str(root/'cache'), '--workers', '1', '--model', 'fixture',
+                                    '--chunk-chars', '2'], supervise=False)
+
+            result = json.loads(output.read_text(encoding='utf-8'))
+            self.assertEqual(code, 0)
+            self.assertEqual((result['completed_chunks'], result['chunk_count']), (5, 5))
+            self.assertAlmostEqual(result['charged_usd'], .05)
+            self.assertEqual(result.get('calibration_chunks_per_second'), 1 / 40)
+            self.assertEqual(result['observed_chunks_per_second'], 5 / 360)
+            self.assertEqual(result['wall_seconds'], 360)
+            self.assertEqual(result['budget_seconds'], 432)
+
+    def test_supervisor_waits_for_calibrated_budget_but_honors_an_explicit_cap(self):
+        from types import SimpleNamespace
+        for explicit_limit in (None, 120):
+            with self.subTest(explicit_limit=explicit_limit), tempfile.TemporaryDirectory() as folder:
+                root = Path(folder)
+                result = root/'result.json'
+                args = SimpleNamespace(repo=folder, turn='active', mode='decisions',
+                                       timeout_seconds=explicit_limit, output=str(result),
+                                       _revision='a'*40, _receipt_log=root/'receipts.jsonl')
+                elapsed = 0
+
+                def child(command, **kwargs):
+                    checkpoint = Path(command[command.index('--checkpoint') + 1])
+
+                    def wait(timeout):
+                        nonlocal elapsed
+                        elapsed += timeout
+                        if elapsed == 1:
+                            screen.publish_checkpoint(checkpoint, {
+                                'budget_seconds': 186, 'calibration_chunks_per_second': .05,
+                            })
+                        if elapsed >= 180:
+                            screen.save_json(result, {'complete': True, 'budget_seconds': 186})
+                            screen.publish_checkpoint(checkpoint, {
+                                'finished': True, 'stage': 'decisions', 'status': 'completed',
+                            })
+                            return 0
+                        raise subprocess.TimeoutExpired(command, timeout)
+
+                    return SimpleNamespace(wait=wait, poll=lambda: 0 if elapsed >= 180 else None)
+
+                with patch.object(screen, 'prepare_receipt'), patch.object(screen, 'stop_worker') as stop, \
+                     patch.object(screen.subprocess, 'Popen', side_effect=child), \
+                     patch.object(screen.time, 'perf_counter', side_effect=lambda: elapsed):
+                    self.assertEqual(screen.supervised_screen(args, []), 0)
+                output = json.loads(result.read_text(encoding='utf-8'))
+                self.assertEqual(stop.called, explicit_limit is not None)
+                self.assertEqual(output['complete'], explicit_limit is None)
+                self.assertEqual(output['budget_seconds'], explicit_limit or 186)
+
+    def test_free_admission_keeps_spacing_when_a_cooldown_ends(self):
+        elapsed = 0
+
+        def wait(timeout):
+            nonlocal elapsed
+            elapsed += timeout
+
+        admission = screen.ProviderAdmission(4, request_interval=3)
+        with patch.object(screen.time, 'perf_counter', side_effect=lambda: elapsed), \
+             patch.object(admission.condition, 'wait', side_effect=wait):
+            first = admission.enter()
+            admission.leave(first, retry_after=10)
+            second = admission.enter()
+            admission.leave(second)
+            third = admission.enter()
+            admission.leave(third)
+        self.assertEqual((first, second, third), (0, 10, 13))
 
     def test_screen_consent_precedence_and_anonymous_public_default(self):
         with tempfile.TemporaryDirectory() as folder:
@@ -190,12 +306,38 @@ class ScreenChecks(unittest.TestCase):
         with patch.dict(os.environ, {'OPENROUTER_API_KEY': 'synthetic'}), patch.object(screen.urllib.request, 'urlopen', side_effect=[unavailable, response]) as transport, patch.object(screen.time, 'sleep'):
             self.assertEqual(screen.api('/fixture', {}, retries=1)['model'], 'fixture')
             self.assertEqual(transport.call_count, 2)
-        for status in [401, 429, 503]:
+        for status in [401, 503]:
             error = urllib.error.HTTPError('https://example.invalid', status, 'failure', {}, None)
             with patch.dict(os.environ, {'OPENROUTER_API_KEY': 'synthetic'}), patch.object(screen.urllib.request, 'urlopen', side_effect=error) as transport, patch.object(screen.time, 'sleep'):
                 with self.assertRaisesRegex(RuntimeError, f'HTTP {status}'):
                     screen.api('/fixture', {}, retries=1)
                 self.assertEqual(transport.call_count, 2 if status == 503 else 1)
+
+    def test_rate_limit_honors_retry_after_and_reports_http_time_separately(self):
+        from io import BytesIO
+        elapsed = 0
+
+        def transport(request, **kwargs):
+            nonlocal elapsed
+            elapsed += 1
+            if elapsed == 1:
+                raise urllib.error.HTTPError(request.full_url, 429, 'limited', {'Retry-After': '7'}, None)
+            self.assertEqual(elapsed, 9)
+            return BytesIO(b'{"id":"gen-synthetic","usage":{"cost":0.01}}')
+
+        def sleep(seconds):
+            nonlocal elapsed
+            elapsed += seconds
+
+        with patch.dict(os.environ, {'OPENROUTER_API_KEY': 'synthetic'}), \
+             patch.object(screen.urllib.request, 'urlopen', side_effect=transport), \
+             patch.object(screen.time, 'sleep', side_effect=sleep), \
+             patch.object(screen.time, 'perf_counter', side_effect=lambda: elapsed):
+            response = screen.api('/fixture', {}, retries=1)
+        self.assertEqual(response['rate_limits'], 1)
+        self.assertEqual(response['queue_seconds'], 7)
+        self.assertEqual(response['provider_request_seconds'], 2)
+        self.assertNotIn('model_seconds', response)
 
     def test_retried_503_cost_gaps_survive_a_later_transport_failure(self):
         unavailable = urllib.error.HTTPError('https://example.invalid', 503, 'unavailable', {}, None)
