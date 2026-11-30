@@ -1,12 +1,14 @@
 import { createReadStream } from 'node:fs';
 import { stat } from 'node:fs/promises';
 import { dirname, resolve } from 'node:path';
-import { jsonFile, rejectSymlinks, userHome } from './common.mjs';
+import { commandSignal, jsonFile, remainingCommandTime, rejectSymlinks, userHome, withCommandDeadline } from './common.mjs';
 import { withLocalLock } from './local-lock.mjs';
 import { recordLockRecovery } from './health.mjs';
 import { randomUUID, createHash } from 'node:crypto';
 
 
+// Native hooks allow 30 seconds. Leave five seconds for abort, cleanup and output.
+export const hookWorkBudgetMs = 25_000;
 const digest = text => createHash('sha256').update(text).digest('hex'); export const decisionPath = (root, session, turn) => resolve(root, '.geppetto/hook-state', `decision-${digest(session)}-${digest(turn)}.json`);
 export const currentDecision = decision => decision && typeof decision.epoch === 'string' && decision.value && Array.isArray(decision.decisions) && decision.decisions.length ? decision : null; export const turnStatePath = (root, session, turn) => resolve(root, '.geppetto/hook-state', `review-turn-${digest(session)}${turn ? '-' + digest(turn) : ''}.json`);
 export async function readTurnState(root, session, turn) {
@@ -23,7 +25,8 @@ export async function messageCheckpoint(path, cursor) {
   const start = cursor?.path === path && cursor.identity === identity && Number.isSafeInteger(cursor.offset) && cursor.offset >= 0 && cursor.offset <= size ? cursor.offset : 0;
   let offset = start, bytesRead = 0, pending = Buffer.alloc(0), userMessage = null, userMessages = 0;
   let userPosition, notification = false;
-  if (size > start) for await (const chunk of createReadStream(path, { start, end: size - 1 })) {
+  if (size > start) for await (const chunk of createReadStream(path, { start, end: size - 1, signal: commandSignal() })) {
+    remainingCommandTime();
     bytesRead += chunk.length; pending = Buffer.concat([pending, chunk]); let end;
     while ((end = pending.indexOf(10)) !== -1) {
       const position = offset, line = pending.subarray(0, end).toString('utf8');
@@ -61,9 +64,13 @@ export async function messageCheckpoint(path, cursor) {
 }
 
 /** Serialize one session's state changes and recover a verified abandoned owner. */
-export async function withTurnLock(path, action, { home = userHome(), now = Date.now } = {}) {
-  await rejectSymlinks(dirname(path));
-  return withLocalLock(path, action, { wait: true, now, onRecovery: healed => recordLockRecovery(home, 'lock:turn', 'an abandoned turn lock', now(), healed).catch(() => {
-    console.error('Geppetto could not record the abandoned turn lock recovery attempt.');
-  }) });
+export function withTurnLock(path, action, { home = userHome(), now = Date.now, timeoutMs = hookWorkBudgetMs } = {}) {
+  return withCommandDeadline(timeoutMs, async () => {
+    await rejectSymlinks(dirname(path));
+    return withLocalLock(path, action, { wait: true, now, signal: commandSignal(),
+      onRecovery: healed => recordLockRecovery(home, 'lock:turn', 'an abandoned turn lock', now(), healed).catch(() => {
+        console.error('Geppetto could not record the abandoned turn lock recovery attempt.');
+      }),
+    });
+  });
 }

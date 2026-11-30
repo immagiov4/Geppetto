@@ -30,7 +30,7 @@ async function deadOwner(path, now) {
 }
 
 /** A hard link publishes a complete owner PID. The recovery lock serializes stale unlink. */
-export async function withLocalLock(path, action, { wait = false, now = Date.now, onRecovery } = {}) {
+export async function withLocalLock(path, action, { wait = false, now = Date.now, onRecovery, signal } = {}) {
   const owner = path + '.' + process.pid + '.' + randomUUID();
   await mkdir(dirname(path), { recursive: true });
   const file = await open(owner, 'wx', 0o600);
@@ -38,6 +38,7 @@ export async function withLocalLock(path, action, { wait = false, now = Date.now
   try {
     try { await file.writeFile(String(process.pid)); } finally { await file.close(); }
     for (;;) {
+      signal?.throwIfAborted();
       try { await link(owner, path); acquired = true; break; }
       catch (error) { if (error.code !== 'EEXIST') throw error; }
       let status = await deadOwner(path, now());
@@ -50,7 +51,7 @@ export async function withLocalLock(path, action, { wait = false, now = Date.now
           try { await unlink(path); }
           catch (error) { await onRecovery?.(false); throw error; }
           return true;
-        }, { now });
+        }, { now, signal });
         if (removed) { reclaimed = true; continue; }
         if (status === 'gone') continue;
       }
@@ -59,7 +60,7 @@ export async function withLocalLock(path, action, { wait = false, now = Date.now
         return undefined;
       }
       if (status === 'recent') throw new Error('Geppetto lock owner exited within the 10-minute recovery grace period.');
-      await delay(pollInterval);
+      await delay(pollInterval, undefined, { signal });
     }
     if (reclaimed) await onRecovery?.(true);
     return await action();

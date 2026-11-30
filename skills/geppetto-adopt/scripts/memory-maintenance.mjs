@@ -9,12 +9,13 @@ import { MemoryRemoteError, verifiedMemoryRemote } from './memory-setup.mjs';
 import { LearningContractError } from './learn-runner.mjs';
 import { memoryPathKey, memoryScope } from './learner-tools.mjs';
 import { withLocalLock } from './local-lock.mjs';
-import { iso, machinePath, maintenanceCadence, memoryJobId, newCheck, notice, recordLockRecovery, updateHealth } from './health.mjs';
+import { finishJobCheck, machinePath, maintenanceCadence, memoryJobId, recordLockRecovery, startJobCheck, updateHealth } from './health.mjs';
 import { dirtyPaths, git, protectedBy, scanMemory, splitPaths, trackedTree, verifyEdits } from './memory-scan.mjs';
 import { makeBatch, parseProposal, parseReview, reviewInput } from './memory-ops.mjs';
 import { codexMemoryRunner, LearningAuthError } from './memory-runner.mjs';
 import { registerMemoryRun, removeMemoryRun } from './memory-run-resources.mjs';
 
+const publicationTimeoutMs = 2 * 60 * 1000;
 const shaPattern = /^(?:[a-f\d]{40}|[a-f\d]{64})$/;
 function revisionWindows(cwd, head, prior, selected) {
   const buckets = git(cwd, ['ls-tree', '-d', '-r', '--name-only', '-z', head, '--', 'buckets'], { trim: false })
@@ -68,7 +69,16 @@ async function fastForward({ cwd, args, head, branch, candidate }) {
   }
 }
 
-async function integrate({ cwd, head, branch, temporary, edits, log, execute }) {
+function publishMemory(cwd, settings, { branch, commit }) {
+  const remote = verifiedMemoryRemote(settings ?? {}, args => git(cwd, args));
+  if (!remote) return false;
+  const result = run('git', ['push', '--no-verify', '--no-follow-tags', '--recurse-submodules=no', '--', remote, commit + ':' + branch], {
+    cwd, timeout: publicationTimeoutMs, env: { ...process.env, GIT_TERMINAL_PROMPT: '0', GCM_INTERACTIVE: 'never' },
+  });
+  return result.status === 0;
+}
+
+async function integrate({ cwd, head, branch, temporary, edits, log, execute, beforeFastForward }) {
   const isolated = resolve(temporary, 'checkout'), hooks = resolve(temporary, 'no-hooks');
   const args = ['-c', 'core.hooksPath=' + hooks, '-c', 'commit.gpgSign=false'];
   const gitLocal = (root, subcommand, options = {}) => git(root, [...args, ...subcommand], options);
@@ -93,6 +103,7 @@ async function integrate({ cwd, head, branch, temporary, edits, log, execute }) 
   if (gitLocal(isolated, ['rev-parse', candidate + '^']) !== head) throw new Error('Candidate parent differs from the scanned base.');
   await log({ phase: 'integration', candidate });
   if (!branch || !sameBase(cwd, head, branch) || hasDirtyPath(cwd, paths, execute)) return null;
+  await beforeFastForward?.(candidate);
   if (!await fastForward({ cwd, args, head, branch, candidate })) return null;
   return candidate;
 }
@@ -113,7 +124,7 @@ function verifiedSubset(scan, mechanical, approved) {
   return { edits, excluded: approved.map(([path]) => path).filter(path => !edits.has(path)) };
 }
 
-async function runInCheckout({ home, cwd, settings, runId, prior, template, started, buckets, cadence, runner, usage, details, log, execute }) {
+async function runInCheckout({ home, cwd, settings, runId, prior, template, started, buckets, cadence, runner, usage, details, log, execute, updatePublication }) {
   if (!cwd || contained(cwd, machinePath(home, '.'))) throw new LearningContractError('Configure a dedicated machine memory checkout.');
   cwd = await realpath(cwd);
   const root = git(cwd, ['rev-parse', '--show-toplevel']);
@@ -122,8 +133,24 @@ async function runInCheckout({ home, cwd, settings, runId, prior, template, star
   const origin = remote ? git(cwd, ['config', '--get', 'remote.' + remote + '.url']) : '';
   const repo = createHash('sha256').update(cwd + '\0' + origin).digest('hex');
   const head = currentHead(cwd), branch = currentBranch(cwd);
-  const { windows, lastRunSha } = revisionWindows(cwd, head, prior.cursors?.[repo] ?? {}, buckets);
-  const previous = prior.consolidation?.[repo] ?? {};
+  const pending = prior.pendingPublication;
+  if (pending) {
+    if (pending.repo !== repo || pending.branch !== branch) return {
+      outcome: 'refused', reason: 'A pending memory commit belongs to a different checkout or branch. Restore that checkout to publish it.',
+    };
+    if (run('git', ['merge-base', '--is-ancestor', pending.commit, head], { cwd }).status === 0) {
+      Object.assign(details, { commit: pending.commit, published: false });
+      if (!remote || !publishMemory(cwd, settings, pending)) return {
+        outcome: 'refused', reason: 'The memory commit is local. Check write access and branch alignment on the configured remote.',
+      };
+      details.published = true;
+      await log({ phase: 'publication', commit: pending.commit, published: true });
+    }
+    await updatePublication(null);
+  }
+  const oldReviewedReceipt = prior.receipt?.outcome === 'reviewed' && prior.receipt.proposed == null;
+  const { windows, lastRunSha } = revisionWindows(cwd, head, oldReviewedReceipt ? {} : prior.cursors?.[repo] ?? {}, buckets);
+  const previous = oldReviewedReceipt ? {} : prior.consolidation?.[repo] ?? {};
   const scan = scanMemory({ cwd, head, windows, dirty: dirtyPaths(cwd), selected: buckets, prior: previous, started, cadence });
   const batch = makeBatch(scan, template);
   let edits = new Map(scan.mechanics);
@@ -152,8 +179,11 @@ async function runInCheckout({ home, cwd, settings, runId, prior, template, star
           throw error;
         }
       };
-      const proposed = parseProposal(await ask('proposer', batch.stdin), batch);
-      if (!proposed) return { outcome: 'incomplete', reason: 'The memory proposer omitted, refused or returned an invalid item.' };
+      const proposalResult = parseProposal(await ask('proposer', batch.stdin), batch);
+      if (!proposalResult) return { outcome: 'incomplete', reason: 'The memory proposer omitted or returned an invalid item.' };
+      if (proposalResult.refused) return { outcome: 'refused', reason: 'The memory proposer refused to assess an item. Check the subscription runner.' };
+      const proposed = proposalResult.rewrites;
+      details.proposed = proposed.length;
       for (const { path, review } of proposed) review.newText = scan.completeIndexRepair(path, review.newText);
       const proposal = new Map([...edits, ...proposed.map(({ path, review }) => [path, review.newText])]);
       if (!verifyEdits(scan, proposal)) return { outcome: 'incomplete', reason: 'The memory proposal failed link or index verification.' };
@@ -189,8 +219,21 @@ async function runInCheckout({ home, cwd, settings, runId, prior, template, star
     }
     if (!verifyEdits(scan, edits)) return { outcome: 'incomplete', reason: 'The approved subset did not pass link or index verification.' };
     if (!sameBase(cwd, head, branch)) return { outcome: 'retry', reason: 'The memory checkout changed during maintenance.' };
-    const integrated = edits.size ? await integrate({ cwd, head, branch, temporary, edits, log, execute }) : head;
-    if (!integrated) return { outcome: 'retry', reason: 'The memory checkout changed or Git could not fast-forward safely.' };
+    const beforeFastForward = remote ? commit => updatePublication({ repo, branch, commit }) : undefined;
+    const integrated = edits.size ? await integrate({ cwd, head, branch, temporary, edits, log, execute, beforeFastForward }) : head;
+    if (!integrated) {
+      if (remote) await updatePublication(null);
+      return { outcome: 'retry', reason: 'The memory checkout changed or Git could not fast-forward safely.' };
+    }
+    if (edits.size) details.commit = integrated;
+    if (edits.size && remote) {
+      details.published = publishMemory(cwd, settings, { branch, commit: integrated });
+      await log({ phase: 'publication', commit: integrated, published: details.published });
+      if (!details.published) return {
+        outcome: 'refused', reason: 'The memory commit is local. Check write access and branch alignment on the configured remote.',
+      };
+      await updatePublication(null);
+    }
     for (const scope of Object.keys(windows)) if (lastRunSha[scope] === head) lastRunSha[scope] = integrated;
     const finalTree = integrated === head ? scan.tree : trackedTree(cwd, integrated);
     for (const path of edits.keys()) {
@@ -203,9 +246,9 @@ async function runInCheckout({ home, cwd, settings, runId, prior, template, star
       : scan.rotation;
     for (const path of Object.keys(findings)) if (!Object.hasOwn(seen, path) || edits.has(path)) delete findings[path];
     const consolidation = { pending: [...scan.pending].sort(), seen, findings, conflicts, rotation };
-    Object.assign(details, { revision: integrated, commit: edits.size ? integrated : null, deferred: scan.pending.size, conflicts: Object.keys(conflicts).length });
+    Object.assign(details, { revision: integrated, commit: details.commit ?? null, deferred: scan.pending.size, conflicts: Object.keys(conflicts).length });
     return {
-      outcome: details.conflicts ? 'needs_human' : edits.size ? 'done' : usage.calls ? 'reviewed' : 'no_change',
+      outcome: details.conflicts ? 'needs_human' : details.commit ? 'done' : usage.calls ? 'reviewed' : 'no_change',
       repo, lastRunSha, consolidation, verified: true,
     };
   } finally {
@@ -217,12 +260,12 @@ export async function maintainMemory({ home, cwd, job, template, runner, now = D
   const lock = machinePath(home, 'maintain-memory.lock');
   await rejectSymlinks(lock);
   const exit = await withLocalLock(lock, async () => {
-    const started = now(), runId = randomUUID(), cadence = maintenanceCadence(job.cadence);
-    const prior = await updateHealth(home, checks => {
-      const previous = checks[memoryJobId] ?? newCheck();
-      checks[memoryJobId] = { ...previous, cadenceMs: cadence, monitoredSince: previous.monitoredSince ?? iso(started), lastRun: iso(started), runId, phase: 'running' };
-      return previous;
-    }, started);
+    const started = now(), runId = randomUUID();
+    const prior = await startJobCheck(home, 'maintain-memory', job, runId, started);
+    const cadence = maintenanceCadence(job.cadence);
+    const updatePublication = pending => updateHealth(home, checks => {
+      checks[memoryJobId].pendingPublication = pending;
+    }, now());
     const usage = { calls: 0, tokens: 0 }, details = {};
     const journal = machinePath(home, 'maintain-memory.log');
     const log = async row => {
@@ -233,7 +276,7 @@ export async function maintainMemory({ home, cwd, job, template, runner, now = D
     try {
       const settings = await memorySettings(home, home);
       const buckets = (settings?.buckets ?? []).map(memoryPathKey);
-      result = await runInCheckout({ home, cwd: cwd ?? settings?.localPath, settings, runId, prior, template, started, cadence, buckets, runner, usage, details, log, execute });
+      result = await runInCheckout({ home, cwd: cwd ?? settings?.localPath, settings, runId, prior, template, started, cadence, buckets, runner, usage, details, log, execute, updatePublication });
     } catch (error) {
       const identified = error instanceof LearningAuthError || error instanceof LearningContractError || error instanceof MemoryRemoteError;
       const blocked = identified || ['EACCES', 'EPERM', 'ENOENT'].includes(error.code ?? error.cause?.code);
@@ -241,17 +284,14 @@ export async function maintainMemory({ home, cwd, job, template, runner, now = D
     }
     const { outcome, repo, lastRunSha, consolidation, verified = false } = result, finished = now();
     const reason = result.reason ?? (outcome === 'needs_human' ? 'A memory consolidation conflict requires a decision. See the maintain-memory run log.' : null);
-    const receipt = { runId, outcome, verified, usage, durationMs: Math.max(0, finished - started), ...details };
-    try { await log({ ...receipt, phase: 'receipt', reason }); }
+    const receipt = { runId, outcome, verified, usage, durationMs: Math.max(0, finished - started), ...details, reason };
+    try { await log({ ...receipt, phase: 'receipt' }); }
     finally {
       await updateHealth(home, checks => {
         const check = checks[memoryJobId];
         const state = outcome === 'needs_human' || outcome === 'refused' ? 'blocked' : verified ? 'ok' : 'degraded';
-        const summary = reason ?? 'maintain-memory has no verified completion receipt.';
-        const newNotice = state === 'ok' ? null : check.fingerprint === outcome && check.pendingNotice?.summary === summary ? check.pendingNotice : notice(state === 'blocked' ? 'blocker' : 'repair', summary, finished);
-        Object.assign(check, { state, phase: null, outcome, receipt, fails: state === 'ok' ? 0 : prior.fails + 1,
-          fingerprint: state === 'ok' ? null : outcome, escalation: state === 'blocked' ? summary : null, pendingNotice: newNotice });
-        if (verified) Object.assign(check, { lastOk: iso(finished), lastRunSha, cursors: { ...prior.cursors, [repo]: lastRunSha },
+        finishJobCheck(check, { state, receipt, prior, now: finished });
+        if (verified) Object.assign(check, { lastRunSha, cursors: { ...prior.cursors, [repo]: lastRunSha },
           consolidation: { ...prior.consolidation, [repo]: consolidation } });
       }, finished);
     }

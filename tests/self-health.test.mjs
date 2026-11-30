@@ -6,6 +6,7 @@ import { delimiter, resolve } from 'node:path';
 import { fixture, get, put, invoke, git, repo, restoreEnv } from './helpers.mjs';
 import { handleEvent } from '../skills/geppetto-adopt/scripts/hook.mjs';
 import { withTurnLock } from '../skills/geppetto-adopt/scripts/turn-messages.mjs';
+import { run } from '../skills/geppetto-adopt/scripts/common.mjs';
 import { newCheck } from '../skills/geppetto-adopt/scripts/health.mjs';
 
 const hour = 60 * 60 * 1000;
@@ -349,3 +350,49 @@ async function waitFor(done) {
   }
   assert.fail('Detached repair did not finish.');
 }
+
+
+test('an active turn hook times out a hung Git operation and releases its session lock', async t => {
+  const home = fixture(t);
+  const lock = resolve(home, 'turn.lock');
+  const result = await withTurnLock(lock, () => {
+    return run(process.execPath, ['-e', 'setTimeout(() => {}, 800)'], { timeout: 0 });
+  }, { home, timeoutMs: 200 });
+  assert.equal(result.error?.code, 'ETIMEDOUT');
+  assert.equal(await withTurnLock(lock, () => 'entered', { home }), 'entered');
+  assert.equal(existsSync(lock), false);
+  assert.equal(existsSync(resolve(home, '.geppetto/self-heal.jsonl')), false);
+});
+
+test('health observes scheduled jobs with no receipts, including a future job name', async t => {
+  const { heal } = await import('../skills/geppetto-adopt/scripts/heal.mjs');
+  const home = fixture(t);
+  put(home, '.geppetto/machine.json', { jobs: {
+    'maintain-memory': { status: 'scheduled' },
+    'curate-skills': { status: 'scheduled' },
+    'future-job': { status: 'scheduled' },
+    'disabled-job': { status: 'disabled' },
+  } });
+  await heal({ home, now });
+  const checks = health(home).checks;
+  for (const name of ['maintain-memory', 'curate-skills', 'future-job']) {
+    assert.equal(checks['job:' + name]?.state, 'degraded', name);
+    assert.equal(checks['job:' + name]?.outcome, 'no_receipt', name);
+  }
+  assert.equal(checks['job:disabled-job'], undefined);
+});
+
+test('a new blocked or broken check reaches SessionStart while an earlier check is throttled', async t => {
+  const home = fixture(t);
+  writeHealth(home, { [jobId]: { ...healthy, state: 'blocked' } });
+  assert.match(context(await start(home)), /maintain-memory/);
+  const second = 'lock:turn';
+  writeHealth(home, { [jobId]: { ...healthy, state: 'blocked' }, [second]: { state: 'blocked' } });
+  const secondOutput = context(await start(home, { now: () => now + hour }));
+  assert.match(secondOutput, /lock:turn/);
+  assert.doesNotMatch(secondOutput, /maintain-memory/);
+  writeHealth(home, { [jobId]: { ...healthy, state: 'blocked' }, [second]: { state: 'blocked' }, 'job:curate-skills': { state: 'broken' } });
+  const thirdOutput = context(await start(home, { now: () => now + 2 * hour }));
+  assert.match(thirdOutput, /curate-skills/);
+  assert.equal(thirdOutput.split('\n').length, 1);
+});

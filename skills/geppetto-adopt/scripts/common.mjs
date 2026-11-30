@@ -9,7 +9,29 @@ import { validateTurnPolicy, defaultTurnChecks } from './turn-checks.mjs';
 import { projectDataPath } from './project-records.mjs';
 export class UsageError extends Error {}
 export const userHome = () => homedir();
-export const run = (command, args, options = {}) => spawnSync(command, args, { encoding: 'utf8', timeout: 15000, ...options, windowsHide: true, shell: false });
+const commandDeadline = new AsyncLocalStorage();
+
+export function withCommandDeadline(ms, action) {
+  if (commandDeadline.getStore()) return action();
+  return commandDeadline.run({ expires: performance.now() + ms, signal: AbortSignal.timeout(ms) }, action);
+}
+
+export function remainingCommandTime() {
+  const deadline = commandDeadline.getStore();
+  if (!deadline) return Infinity;
+  const remaining = Math.ceil(deadline.expires - performance.now());
+  if (remaining <= 0) throw new Error('Geppetto hook exceeded its execution budget.');
+  return remaining;
+}
+
+export const commandSignal = () => commandDeadline.getStore()?.signal;
+
+export function run(command, args, { timeout = 15000, ...options } = {}) {
+  const budget = remainingCommandTime();
+  const boundedTimeout = budget === Infinity ? timeout : Math.min(timeout || budget, budget);
+  return spawnSync(command, args, { encoding: 'utf8', ...options, timeout: boundedTimeout, windowsHide: true, shell: false });
+}
+
 export function gitOutput(root, args, { execute = run, prefix = [], trim = true, label = 'Git operation', detail = true, ...options } = {}) {
   const result = execute('git', [...prefix, ...args], { cwd: root, timeout: 0, maxBuffer: Infinity, ...options });
   if (result.status !== 0) throw new Error(`${label} failed${detail ? `: ${result.stderr?.trim() || result.error?.message || 'unknown error'}` : '.'}`);

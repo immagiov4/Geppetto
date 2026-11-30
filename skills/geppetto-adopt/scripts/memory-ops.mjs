@@ -96,12 +96,16 @@ function validRewrite(op, candidate) {
 
 export function parseProposal(stdout, batch) {
   const rows = response(stdout, 'items'), seen = new Set(), rewrites = [];
+  let refused = false;
   if (rows.length !== batch.byId.size) return null;
   for (const row of rows) {
     const candidate = batch.byId.get(row?.id);
     if (!candidate || seen.has(row.id)) return null;
     seen.add(row.id);
-    if (row.status === 'unchanged' && exactKeys(row, ['id', 'status'])) continue;
+    if (exactKeys(row, ['id', 'status'])) {
+      if (row.status === 'unchanged') continue;
+      if (row.status === 'refused') { refused = true; continue; }
+    }
     if (row.status !== 'rewrite' || !validRewrite(row, candidate)) return null;
     const evidenceIds = new Set(row.claims.flatMap(claim => claim.evidenceIds));
     rewrites.push({ path: candidate.item.path, review: {
@@ -109,7 +113,7 @@ export function parseProposal(stdout, batch) {
       behaviorChange: row.behaviorChange, evidence: candidate.item.evidence.filter(({ id }) => evidenceIds.has(id)),
     } });
   }
-  return rewrites;
+  return { rewrites, refused };
 }
 
 export function reviewInput(rewrites) {

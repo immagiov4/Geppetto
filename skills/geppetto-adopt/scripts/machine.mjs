@@ -6,6 +6,7 @@ import { memorySettings } from './memory-config.mjs';
 import { setupMemory, bridgeNativeMemory } from './memory-setup.mjs';
 import { memoryJobs } from './memory-jobs.mjs';
 import { scheduleMaintenance, disableMaintenance, maintenanceJobs, refreshMaintenanceLauncher } from './maintenance.mjs';
+import { syncScheduledChecks, updateHealth } from './health.mjs';
 async function stopJobs(machine, path, jobs, unscheduler, execute) {
   for (const name of maintenanceJobs) {
     const previous = machine.jobs[name];
@@ -186,6 +187,10 @@ export async function reconcileMachine(project, target, source, { pluginHooks = 
     machine.maintenanceSource = source.path;
     if (local.maintenance?.enabled === false) await stopJobs(machine, path, jobs, unscheduler, execute); else await attachJobs(machine, path, registry, { home, harness, source, jobs, scheduler, addJobs, machineName });
     await atomicJson(path, machine);
+    if (Object.keys(machine.jobs ?? {}).length) {
+      const now = Date.now();
+      await updateHealth(home, checks => syncScheduledChecks(checks, machine.jobs, now), now);
+    }
     return machine;
   } finally { await lock.close(); await unlink(lockPath); }
 }
