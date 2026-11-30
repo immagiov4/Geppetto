@@ -8,9 +8,9 @@ import { redact } from './signal.mjs';
 const dayMs = 86_400_000;
 export const weeklyWindowMs = 14 * dayMs;
 const staleAfterMs = 8 * dayMs;
-const reportName = /^\d{4}-\d{2}-\d{2}\.md$/;
+const reportName = /^\d{4}-\d{2}-\d{2}(?:T\d{2}-\d{2}-\d{2}-\d{3}Z)?\.md$/;
 const reportsFolder = 'weekly-metrics';
-const proposalFields = ['evidence', 'procedure', 'decisionRule'];
+const proposalTextFields = ['kind', 'title', 'benefit', 'evidence', 'procedure', 'decisionRule'];
 
 export function isWeeklyReport(root, path) {
   if (basename(dirname(path)).toLowerCase() !== reportsFolder || !reportName.test(basename(path))) return false;
@@ -26,8 +26,8 @@ export async function latestWeeklyReport(root) {
     throw error;
   });
   const name = entries.filter(entry => entry.isFile() && reportName.test(entry.name))
-    .map(entry => entry.name).sort().at(-1);
-  return name ? resolve(directory, name) : null;
+    .map(entry => entry.name.slice(0, -3)).sort().at(-1);
+  return name ? resolve(directory, name + '.md') : null;
 }
 
 export async function weeklyReportState(root, now) {
@@ -45,7 +45,7 @@ export async function weeklyReportState(root, now) {
 export async function weeklyReportNotice(root, now) {
   const report = await weeklyReportState(root, now);
   return report.status === 'stale'
-    ? 'Geppetto weekly metrics report is overdue. Read "' + report.latest + '" for the last successful report.' : '';
+    ? 'Geppetto weekly metrics report is overdue.' : '';
 }
 
 async function reportsDirectory(root) {
@@ -61,12 +61,14 @@ export async function newWeeklyDraft(root) {
 
 export async function writeWeeklyProposals(draft, proposals) {
   if (!Array.isArray(proposals) || proposals.length > 2 ||
-      proposals.some(proposal => !proposal || Object.keys(proposal).length !== proposalFields.length ||
-        !proposalFields.every(key => typeof proposal[key] === 'string' && proposal[key].trim()))) {
-    throw new UsageError('Propose zero to two experiments with evidence, procedure and a fixed decision rule.');
+      proposals.some(proposal => !proposal || Object.keys(proposal).length !== proposalTextFields.length + 1 ||
+        !['fix', 'experiment'].includes(proposal.kind) || !['time', 'space', 'errors'].includes(proposal.benefit) ||
+        !Number.isFinite(proposal.minimumImprovement) || proposal.minimumImprovement <= 0 ||
+        !proposalTextFields.every(key => typeof proposal[key] === 'string' && proposal[key].trim()))) {
+    throw new UsageError('Propose zero to two fixes or experiments with a practical benefit, evidence, procedure and a fixed decision rule.');
   }
-  await atomicJson(draft, proposals.map(proposal => Object.fromEntries(proposalFields
-    .map(key => [key, redact(proposal[key].trim())]))));
+  await atomicJson(draft, proposals.map(proposal => ({ minimumImprovement: proposal.minimumImprovement,
+    ...Object.fromEntries(proposalTextFields.map(key => [key, redact(proposal[key].trim())])) })));
 }
 
 export async function disposeWeeklyDraft(draft) {
@@ -79,7 +81,15 @@ const sum = values => values.reduce((total, value) => total + value, 0);
 const title = text => String(text).replaceAll(/[\r\n]+/g, ' ').replaceAll('|', '\\|');
 const shown = (value, unit = '') => Number.isFinite(value) ? '' + value + unit : 'unknown';
 
-function renderReport(report, date, proposals) {
+export function weeklyOutcomeLine(outcome) {
+  const { status, project, title: subject, benefit, before, after, reason, pr } = outcome;
+  const unit = { time: 'ms', space: 'bytes', errors: 'errors' }[benefit];
+  const adopted = status === 'adopted' || status === 'proposed';
+  const detail = adopted ? `−${+(before - after).toPrecision(4)} ${unit}` : title(reason).slice(0, 180);
+  return `Geppetto weekly: ${status} ${title(subject)} (${title(project)}, ${detail})${pr ? ', ' + title(pr) : ''}`;
+}
+
+function renderReport(report, date, proposals, outcomes) {
   const output = [
     '# Geppetto weekly metrics', '', 'Generated: ' + date,
     'Project: ' + title(report.project ?? 'unknown'), 'Observed window: ' + (report.since ?? 'unknown') + ' through ' + (report.asOf ?? 'unknown'), '',
@@ -95,6 +105,7 @@ function renderReport(report, date, proposals) {
       ' | ' + window(key?.lastWeek) + ' | ' + window(key?.previousWeek) + ' |');
   }
   if (!report.topTimeSinks.length) output.push('| No timed operations observed | unknown | unknown | unknown | unknown |');
+  if (report.excludedCommandTimings) output.push('', `Excluded ${report.excludedCommandTimings} historical timings without process duration.`);
 
   output.push('', '## Storage concentration', '');
   for (const row of report.sizes.toSorted((a, b) => (b.bytes ?? -1) - (a.bytes ?? -1))) {
@@ -130,25 +141,36 @@ function renderReport(report, date, proposals) {
     const limit = coverage.limit ? ' (up to ' + coverage.limit + ')' : '';
     output.push('- ' + title(name) + ': ' + coverage.status + ', ' + coverage.observed + ' observations' + span + limit + '.');
   }
-  output.push('', '## Proposed experiments', '');
-  if (!proposals.length) output.push('No experiments proposed.');
-  for (const [index, proposal] of proposals.entries()) {
-    output.push('### Experiment ' + (index + 1), '', '- Evidence: ' + title(proposal.evidence),
-      '- Procedure: ' + title(proposal.procedure), '- Decision rule: ' + title(proposal.decisionRule), '');
+  output.push('', '## Proposed changes', '');
+  if (!proposals.length) output.push('No changes proposed.');
+  for (const proposal of proposals) {
+    output.push('### ' + title(proposal.title), '', '- Kind: ' + proposal.kind + ' (' + proposal.benefit + ')', '- Evidence: ' + title(proposal.evidence),
+      '- Procedure: ' + title(proposal.procedure), '- Decision rule: ' + title(proposal.decisionRule),
+      '- Minimum improvement: ' + proposal.minimumImprovement + ' ' + ({ time: 'ms', space: 'bytes', errors: 'errors' }[proposal.benefit]), '');
+  }
+  if (outcomes.length) {
+    output.push('', '## Executor outcomes', '');
+    for (const outcome of outcomes) {
+      output.push('- ' + weeklyOutcomeLine(outcome));
+      if (Number.isFinite(outcome.before) && Number.isFinite(outcome.after)) {
+        output.push(`  Baseline: ${outcome.before}. Candidate: ${outcome.after}. ${title(outcome.reason)}`);
+      }
+      if (outcome.release) output.push('  Release: ' + title(outcome.release));
+    }
   }
   return output.join('\n').trimEnd() + '\n';
 }
 
-export async function publishWeeklyReport(root, report, { draft, now = Date.now() } = {}) {
+export async function publishWeeklyReport(root, report, { draft, now = Date.now(), outcomes = [], archiveRun = false } = {}) {
   if (report.status === 'unavailable') return null;
   const directory = await reportsDirectory(root);
   const date = new Date(now).toISOString();
-  const destination = resolve(directory, date.slice(0, 10) + '.md');
+  const destination = resolve(directory, (archiveRun ? date.replace(/[:.]/g, '-') : date.slice(0, 10)) + '.md');
   await rejectSymlinks(destination);
   const temporary = resolve(directory, '.' + randomUUID() + '.tmp');
   const proposals = draft ? await jsonFile(draft, []) : [];
   try {
-    await writeFile(temporary, redact(renderReport(report, date, proposals)), { flag: 'wx', mode: 0o600 });
+    await writeFile(temporary, redact(renderReport(report, date, proposals, outcomes)), { flag: 'wx', mode: 0o600 });
     await rename(temporary, destination);
     return destination;
   } finally {

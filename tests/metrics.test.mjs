@@ -15,17 +15,22 @@ test('native hook pairs completed calls once and drops command arguments', async
   await send('PreToolUse', 'other', 10, { tool_input: { cmd: 'bun --version' } });
   await send('PostToolUse', 'other', 20);
   await send('PostToolUse', 'missing', 30);
-  await send('PostToolUse', 'test', 80, { tool_response: 'Process exited with code 1' });
-  await send('PostToolUse', 'test', 90);
+  await send('PostToolUse', 'test', 34_500_000, { tool_response: 'Chunk ID: 123abc\nWall time: 0.080 seconds\nProcess exited with code 1\nOutput:\nfailed' });
+  await send('PostToolUse', 'test', 34_500_001);
+  await send('PreToolUse', 'untimed', 35_000_000);
+  await send('PostToolUse', 'untimed', 70_000_000, { tool_response: 'Process exited with code 0' });
   const rows = await projectRecords(cwd, 'metrics');
   assert.deepEqual(rows.map(({ kind, key, scoped, durationMs, exit, ok }) =>
     ({ kind, key, scoped, durationMs, exit, ok })),
   [{ kind: 'suite', key: 'npm test', scoped: true, durationMs: 80, exit: 1, ok: false }]);
   assert.doesNotMatch(JSON.stringify(rows), /private-test|sample\.test/);
+  const { appendRecord } = await import('../skills/geppetto-adopt/scripts/common.mjs');
+  await appendRecord(cwd, 'metrics', { kind: 'suite', key: 'npm test', durationMs: 34_500_000, ts: rows[0].ts });
   const audit = invoke('audit.mjs', ['--metrics', '--json', '--key', 'npm test'], { cwd });
   assert.equal(audit.status, 0, audit.stderr);
   const report = JSON.parse(audit.stdout);
   assert.equal(report.keys[0].medianMs, 80);
+  assert.equal(report.keys[0].count, 1);
   assert.equal(report.coverage.turns.status, 'missing');
 });
 

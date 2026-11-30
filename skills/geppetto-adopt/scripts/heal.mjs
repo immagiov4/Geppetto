@@ -220,7 +220,7 @@ export async function heal({ home = userHome(), now = Date.now() } = {}) {
       }, action: 'pruned missing worktree registrations', verifiedBy: 'Git lists no remaining managed orphan',
     });
     await repair(home, now, {
-      id: 'worktrees:memory-runs', issue: 'abandoned memory maintenance resources', inspect: () => orphanMemoryRuns(home),
+      id: 'worktrees:memory-runs', issue: 'abandoned maintenance resources', inspect: () => orphanMemoryRuns(home),
       fix: names => removeOrphanMemoryRuns(home, names), action: 'removed isolated profiles and worktree registrations',
       verifiedBy: 'no registered memory run remains for a dead owner',
     });

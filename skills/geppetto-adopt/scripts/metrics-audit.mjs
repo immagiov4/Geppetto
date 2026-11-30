@@ -144,6 +144,7 @@ export async function metricsAudit(project, { since, key, now = Date.now(), exec
   const sizes = key && key !== 'disk-size' ? [] : await auditSizes(project, metrics.rows, now, home).catch(error => [{ status: 'unavailable', reason: error.code ?? 'resource roots unavailable' }]);
   const observed = metrics.rows.filter(row => inWindow(row) && (!key || row.key === key));
   const rows = observed.filter(timedMetric);
+  const excludedCommandTimings = observed.filter(row => ['command', 'suite'].includes(row.kind)).length - rows.filter(row => row.kind !== 'delegate').length;
   const reminderId = row => JSON.stringify([row.sessionId, row.turnId, row.key]);
   const diagnosed = new Set(metrics.rows.filter(row => row.kind === 'diagnosis' && row.evidence && Date.parse(row.ts) <= now).map(reminderId));
   const delivered = observed.filter(row => row.kind === 'reminder');
@@ -176,7 +177,7 @@ export async function metricsAudit(project, { since, key, now = Date.now(), exec
     catch { /* An unreadable host response leaves coverage unknown. */ }
   }
   const prCycle = prs?.filter(inWindow) ?? [];
-  return { project, since: since ?? null, asOf: new Date(now).toISOString(), key: key ?? null, keys, topTimeSinks,
+  return { project, since: since ?? null, asOf: new Date(now).toISOString(), key: key ?? null, keys, topTimeSinks, excludedCommandTimings,
     delegates: { wallMs: mergedWall(delegates), resourceMs: sum(delegates.map(row => row.durationMs)), count: delegates.length },
     resources, sizes, compliance, reminders, geppettoOverhead, weeklyReportReads, mergedPrs: prCycle, decisionWaits, prCycle: prs ? distribution(prCycle.flatMap(row => row.durationMs === null ? [] : [row.durationMs])) : null,
     coverage: { metrics: metrics.coverage, turns: turns.coverage, 'hook events': events.coverage, reads: reads.coverage, prs: { status: prs ? 'available' : 'unknown', observed: prs?.length ?? 0, limit: 100 } } };
@@ -200,6 +201,7 @@ if (isMain(import.meta.url)) {
 
 export function printMetrics(report) {
   console.log(`Geppetto metrics: ${report.project}`);
+  if (report.excludedCommandTimings) console.log(`Excluded ${report.excludedCommandTimings} historical timings without process duration.`);
   for (const [source, coverage] of Object.entries(report.coverage)) {
     console.log(`${source}: ${coverage.status}, ${coverage.observed} observed${coverage.limit ? ` (latest ${coverage.limit} maximum)` : ''}${coverage.first ? `, ${coverage.first} to ${coverage.last}` : ''}`);
   }

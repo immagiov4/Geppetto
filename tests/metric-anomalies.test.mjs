@@ -16,7 +16,7 @@ test('PostToolUse delivers one cold-start timing reminder per key and turn', asy
   const event = { cwd, session_id: 'session', turn_id: 'turn', tool_name: 'Bash', tool_input: { command: 'git status' } };
   async function complete(id, start, duration) {
     await learningEvent({ ...event, tool_use_id: id, hook_event_name: 'PreToolUse' }, () => start);
-    return learningEvent({ ...event, tool_use_id: id, hook_event_name: 'PostToolUse', tool_response: { exit_code: 0 } }, () => start + duration);
+    return learningEvent({ ...event, tool_use_id: id, hook_event_name: 'PostToolUse', tool_response: { exit_code: 0, wall_time_seconds: duration / 1000 } }, () => start + duration);
   }
   assert.deepEqual(await complete('fast', 1000, 59999), {});
   assert.match((await complete('slow', 75000, 60000)).hookSpecificOutput?.additionalContext ?? '', /git status/);
@@ -28,7 +28,8 @@ test('PostToolUse delivers one cold-start timing reminder per key and turn', asy
 
 test('expectation takes precedence and warmed thresholds use only prior timed runs', () => {
   const key = 'git status';
-  const baseline = metricBaselines([1000, 2000, 3000, 4000, 8000].map(durationMs => ({ key, kind: 'command', durationMs })))[key];
+  const baseline = metricBaselines([{ key, kind: 'command', durationMs: 34_500_000 },
+    ...[1000, 2000, 3000, 4000, 8000].map(durationMs => ({ key, kind: 'command', durationMs, durationSource: 'process' }))])[key];
   assert.deepEqual(baseline, { n: 5, p50: 3000, p90: 8000 });
   assert.equal(metricAnomaly({ kind: 'command', durationMs: 10000 }, baseline), null);
   assert.equal(metricAnomaly({ kind: 'command', durationMs: 10001 }, baseline).rule, 'observed baseline');
@@ -51,7 +52,7 @@ test('a diagnosed reminder counts once and an investigation creates an efficienc
   await recordMetricNote(cwd, { kind: 'expectation', key, expectedMs: 100 }, { session, turn });
   await learningEvent({ ...event, tool_use_id: 'call', hook_event_name: 'PreToolUse' }, () => 1000);
   await recordMetricNote(cwd, { kind: 'expectation', key, expectedMs: 500 }, { session, turn });
-  const result = await learningEvent({ ...event, tool_use_id: 'call', hook_event_name: 'PostToolUse', tool_response: { exit_code: 0 } }, () => 1200);
+  const result = await learningEvent({ ...event, tool_use_id: 'call', hook_event_name: 'PostToolUse', tool_response: { exit_code: 0, wall_time_seconds: 0.2 } }, () => 1200);
   assert.match(result.hookSpecificOutput.additionalContext, /expectation: 100 ms/);
   await assert.rejects(recordMetricNote(cwd, { kind: 'diagnosis', key, verdict: 'expected', reason: 'whatever' }, { session, turn }), /evidence/i);
   const legacyState = createHash('sha256').update(JSON.stringify([session, turn, key])).digest('hex');

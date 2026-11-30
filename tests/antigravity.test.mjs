@@ -187,7 +187,7 @@ test('Antigravity PreToolUse gates edits with deny, returns explicit allow on pa
   assert.deepEqual(JSON.parse(res.stdout), {});
 });
 
-test('Antigravity PostToolUse returns {}, logs reads and metrics, observes successful review commands, and queues learnNudge for PreInvocation', t => {
+test('Antigravity PostToolUse logs reads, skips untimed commands, observes review lookups and queues learnNudge', async t => {
   const home = fixture(t);
   const cwd = fixture(t);
   initRepo(cwd, { 'src/app.js': 'export const a = 1;\n', 'skills/demo/SKILL.md': '---\nname: demo\ndescription: demo\n---\n' });
@@ -233,7 +233,7 @@ test('Antigravity PostToolUse returns {}, logs reads and metrics, observes succe
   const nudged = JSON.parse(res.stdout);
   assert.match(nudged.injectSteps[0]?.systemMessage?.systemMessage ?? '', /\$geppetto-learn/);
 
-  // Paired PreToolUse+PostToolUse records suite duration metrics.
+  // Pairing alone cannot establish when the process exited.
   agHook(cwd, {
     hookEventName: 'PreToolUse', conversationId: sid, transcriptPath: transcript,
     toolCall: { id: 'cmd1', name: 'run_command', args: { CommandLine: 'npm test' } },
@@ -243,11 +243,11 @@ test('Antigravity PostToolUse returns {}, logs reads and metrics, observes succe
     toolCall: { id: 'cmd1', name: 'run_command', args: { CommandLine: 'npm test' } },
   }, { home });
 
-  // Verify reads.jsonl and metrics.jsonl recorded the Antigravity tool calls.
   const reads = get(cwd, '.git/geppetto/reads.jsonl').trim().split('\n').map(JSON.parse);
   assert.ok(reads.some(r => r.kind === 'skill' && r.harness === 'antigravity'));
-  const metrics = get(cwd, '.git/geppetto/metrics.jsonl').trim().split('\n').map(JSON.parse);
-  assert.ok(metrics.some(m => m.kind === 'suite' && m.key === 'npm test' && m.harness === 'antigravity'));
+  const { projectRecords } = await import('../skills/geppetto-adopt/scripts/project-records.mjs');
+  const metrics = await projectRecords(cwd, 'metrics');
+  assert.ok(metrics.every(m => m.kind !== 'suite' || m.key !== 'npm test'));
 
   // Verify only a successful feedback lookup is observed.
   invoke('hook.mjs', ['--record-turn', JSON.stringify({
