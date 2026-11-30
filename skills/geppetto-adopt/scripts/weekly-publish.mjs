@@ -2,20 +2,38 @@ import { mkdir, unlink, writeFile } from 'node:fs/promises';
 import { resolve } from 'node:path';
 import { setTimeout as wait } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
-import { atomicJson, gitOutput, jsonFile, rejectSymlinks, run } from './common.mjs';
+import { atomicJson, gitOutput, jsonFile, rejectSymlinks } from './common.mjs';
 import { projectDataPath } from './project-records.mjs';
 import { learningCommand } from './learn-runner.mjs';
-import { installWeeklyRelease } from './weekly-release.mjs';
+import { runWeeklyHost } from './weekly-trial.mjs';
+import { installTimeout, installWeeklyRelease } from './weekly-release.mjs';
 
 export const geppettoRepository = 'immagiov4/geppetto';
 const ciBudgetMs = 30 * 60_000;
 const reviewBudgetMs = 15 * 60_000;
+const deliveryCommandBudgetMs = 30_000;
 const pollMs = 15_000;
 const sha = '[a-f0-9]{40}';
 const githubRepo = /^(?:https:\/\/github\.com\/|git@github\.com:)([\w.-]+\/[\w.-]+?)(?:\.git)?$/i;
 
+export function weeklyDeliveryReserve(remote) {
+  if (remote.local) return 4 * deliveryCommandBudgetMs;
+  if (remote.repository.toLowerCase() !== geppettoRepository) return 6 * deliveryCommandBudgetMs;
+  // Three targets can each need a marketplace refresh, plugin update, version check and installation.
+  return reviewBudgetMs + ciBudgetMs + 12 * installTimeout + 20 * deliveryCommandBudgetMs;
+}
+
+function timeLeft(deadline, limit) {
+  const remaining = Math.min(deadline - Date.now(), limit);
+  if (remaining <= 0) throw new Error('The weekly run reached its time limit during delivery.');
+  return remaining;
+}
+
 export function proposalRemote(project) {
-  const git = args => gitOutput(project, args, { timeout: 15_000, detail: false });
+  const git = args => gitOutput(project, args, { execute: runWeeklyHost, timeout: 15_000, detail: false });
+  if (!git(['remote']).split(/\r?\n/).includes('origin')) {
+    return { local: true, base: git(['rev-parse', '--verify', 'HEAD^{commit}']), url: project };
+  }
   const remote = git(['remote', 'get-url', 'origin']);
   const repository = githubRepo.exec(remote)?.[1];
   if (!repository || git(['remote', 'get-url', '--push', 'origin']) !== remote) {
@@ -28,13 +46,13 @@ export function proposalRemote(project) {
   return { repository, defaultBranch, base, url: remote };
 }
 
-export function deliveryCommand(program, args, cwd, timeout = 30_000) {
-  const result = run(program, args, { cwd, timeout, maxBuffer: 8 * 1024 * 1024 });
+export function deliveryCommand(program, args, cwd, timeout = deliveryCommandBudgetMs) {
+  const result = runWeeklyHost(program, args, { cwd, timeout, maxBuffer: 8 * 1024 * 1024 });
   if (result.status !== 0) throw new Error(`${program} ${args.slice(0, 2).join(' ')} failed: ${result.stderr?.trim() || result.error?.code || result.signal || result.status}`);
   return result.stdout.trim();
 }
 
-async function reviewCandidate({ temporary, git, cwd, remote, proposal, result }) {
+async function reviewCandidate({ temporary, git, cwd, remote, proposal, result, runDeadline }) {
   const base = remote.base, head = git(['rev-parse', 'HEAD']);
   const review = resolve(temporary, 'review');
   for (const [side, rev] of [['before', base], ['after', head]]) {
@@ -55,13 +73,13 @@ async function reviewCandidate({ temporary, git, cwd, remote, proposal, result }
     ? resolve(command.prefix[0], '../../../../../codex.cmd') : 'codex';
   deliveryCommand('python', [runner, '--case', review, '--output', evidence, '--codex', codex,
     '--strategy', 'lenses', '--profile', 'standard', '--effort', 'medium', '--verify-effort', 'high',
-    '--model', 'gpt-6.2-sol', '--timeout-seconds', String(reviewBudgetMs / 1000)], cwd, reviewBudgetMs);
+    '--model', 'gpt-6.2-sol', '--timeout-seconds', String(timeLeft(runDeadline, reviewBudgetMs) / 1000)], cwd, timeLeft(runDeadline, reviewBudgetMs));
   const report = await jsonFile(resolve(evidence, 'findings.json'), null);
   if (!Array.isArray(report?.findings) || report.findings.length) throw new Error('The independent review did not clear the candidate.');
 }
 
-async function waitForChecks(gh, pr, head) {
-  const deadline = Date.now() + ciBudgetMs;
+async function waitForChecks(gh, pr, head, runDeadline) {
+  const deadline = Math.min(runDeadline, Date.now() + ciBudgetMs);
   while (Date.now() < deadline) {
     const snapshot = JSON.parse(gh(['pr', 'view', pr, '--json', 'headRefOid,statusCheckRollup']));
     if (snapshot.headRefOid !== head) throw new Error('The pull request head changed after review.');
@@ -73,14 +91,29 @@ async function waitForChecks(gh, pr, head) {
       '--limit', '1', '--json', 'status,conclusion']));
     if (workflow?.status === 'completed' && workflow.conclusion !== 'success') throw new Error('The package workflow failed.');
     if (workflow?.conclusion === 'success' && rows.length && rows.every(row => ['SUCCESS', 'SKIPPED', 'NEUTRAL'].includes(row.conclusion ?? row.state))) return;
-    await wait(pollMs);
+    await wait(Math.max(0, Math.min(pollMs, deadline - Date.now())));
   }
   throw new Error('GitHub checks did not finish in the weekly delivery budget.');
 }
 
 export async function publishProposal(context) {
-  const { git, cwd, temporary, remote, branch, geppetto, proposal, result } = context;
-  const gh = args => deliveryCommand('gh', [...args, '--repo', remote.repository], cwd);
+  const { git, cwd, temporary, remote, branch, geppetto, proposal, result, runDeadline = Infinity } = context;
+  if (remote.local) {
+    const ref = 'refs/heads/' + branch;
+    const refs = git(['for-each-ref', '--format=%(refname)', ref], remote.url).split('\n');
+    if (refs.includes(ref)) {
+      if (git(['rev-parse', ref + '^{tree}'], remote.url) !== git(['rev-parse', 'HEAD^{tree}']) ||
+          git(['rev-parse', ref + '^'], remote.url) !== remote.base) {
+        throw new Error('The existing local weekly branch has a different candidate.');
+      }
+    } else {
+      const head = git(['rev-parse', 'HEAD']);
+      git(['fetch', '--no-tags', '--no-write-fetch-head', '--', cwd, head], remote.url);
+      git(['update-ref', ref, head, '0'.repeat(head.length)], remote.url);
+    }
+    return { branch };
+  }
+  const gh = args => deliveryCommand('gh', [...args, '--repo', remote.repository], cwd, timeLeft(runDeadline, deliveryCommandBudgetMs));
   let head = git(['rev-parse', 'HEAD']);
   const tree = git(['rev-parse', 'HEAD^{tree}']);
   const version = geppetto && (await jsonFile(resolve(cwd, 'package.json'))).version;
@@ -114,7 +147,7 @@ export async function publishProposal(context) {
     await rejectSymlinks(pending);
     const checkpoint = { remote, head, tree, version, pr, proposal, result };
     await atomicJson(pending, checkpoint, { mode: 0o600 });
-    return await finishDelivery(cwd, git, checkpoint, pending);
+    return await finishDelivery(cwd, git, checkpoint, pending, runDeadline);
   } catch (error) {
     if (pr) error.pr = pr;
     throw error;
@@ -123,14 +156,14 @@ export async function publishProposal(context) {
 
 const deliveryPath = project => projectDataPath(project, 'weekly-metrics/pending-delivery.json');
 
-async function finishDelivery(cwd, git, checkpoint, pending) {
+async function finishDelivery(cwd, git, checkpoint, pending, runDeadline = Infinity) {
   const { remote, head, tree, pr, version, result } = checkpoint;
-  const gh = args => deliveryCommand('gh', [...args, '--repo', remote.repository], cwd);
+  const gh = args => deliveryCommand('gh', [...args, '--repo', remote.repository], cwd, timeLeft(runDeadline, deliveryCommandBudgetMs));
   const view = () => JSON.parse(gh(['pr', 'view', pr, '--json', 'headRefOid,mergeCommit,state']));
   let state = view();
   if (state.headRefOid !== head || state.state === 'CLOSED') throw new Error('The reviewed pull request changed or was closed.');
   if (state.state !== 'MERGED') {
-    await waitForChecks(gh, pr, head);
+    await waitForChecks(gh, pr, head, runDeadline);
     git(['fetch', '--no-tags', '--no-write-fetch-head', 'origin', head]);
     if (git(['rev-list', '--parents', '-1', head]) !== `${head} ${remote.base}` || git(['rev-parse', `${head}^{tree}`]) !== tree) {
       throw new Error('The reviewed candidate is not one commit on the checked base.');
@@ -148,15 +181,15 @@ async function finishDelivery(cwd, git, checkpoint, pending) {
   const remoteTag = git(['ls-remote', '--tags', 'origin', 'refs/tags/' + tag]);
   if (remoteTag && !remoteTag.startsWith(merged + '\t')) throw new Error('The release tag already identifies a different revision.');
   if (!remoteTag) git(['push', 'origin', `${merged}:refs/tags/${tag}`]);
-  const lookup = run('gh', ['release', 'view', tag, '--repo', remote.repository, '--json', 'url'], { cwd });
+  const lookup = runWeeklyHost('gh', ['release', 'view', tag, '--repo', remote.repository, '--json', 'url'], { cwd });
   const release = lookup.status === 0 ? JSON.parse(lookup.stdout).url :
     gh(['release', 'create', tag, '--verify-tag', '--title', 'Geppetto ' + version, '--notes', result.reason]);
-  await installWeeklyRelease({ cwd, version, merged, execute: deliveryCommand });
+  await installWeeklyRelease({ cwd, version, merged, execute: (program, args, directory, timeout) => deliveryCommand(program, args, directory, timeLeft(runDeadline, timeout)) });
   await unlink(pending);
   return { pr, release };
 }
 
-export async function resumeWeeklyDelivery(project) {
+export async function resumeWeeklyDelivery(project, runDeadline = Infinity) {
   const pending = deliveryPath(project);
   await rejectSymlinks(pending);
   const checkpoint = await jsonFile(pending, null);
@@ -165,11 +198,11 @@ export async function resumeWeeklyDelivery(project) {
   const outcome = { ...result, title: proposal.title, benefit: proposal.benefit, pr };
   try {
     const current = proposalRemote(project);
-    if (current.repository.toLowerCase() !== geppettoRepository || current.url !== remote.url || current.defaultBranch !== remote.defaultBranch) {
+    if (current.repository?.toLowerCase() !== geppettoRepository || current.url !== remote.url || current.defaultBranch !== remote.defaultBranch) {
       throw new Error('The pending delivery belongs to another repository or default branch.');
     }
-    const git = args => gitOutput(project, ['-c', `core.hooksPath=${resolve(pending, '../no-hooks')}`, ...args], { timeout: 30_000 });
-    return { ...outcome, ...await finishDelivery(project, git, checkpoint, pending), status: 'adopted' };
+    const git = args => gitOutput(project, ['-c', `core.hooksPath=${resolve(pending, '../no-hooks')}`, ...args], { execute: runWeeklyHost, timeout: 30_000 });
+    return { ...outcome, ...await finishDelivery(project, git, checkpoint, pending, runDeadline), status: 'adopted' };
   } catch (error) {
     return { ...outcome, status: 'failed', reason: error.message };
   }

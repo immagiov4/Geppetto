@@ -155,7 +155,12 @@ export async function metricsAudit(project, { since, key, now = Date.now(), exec
   const groups = Map.groupBy(rows, row => row.key);
   const keys = [...groups].map(([key, group]) => {
     const times = group.map(row => row.durationMs);
-    return { key, ...distribution(times), scoped: group.filter(row => row.scoped).length,
+    const suite = group.filter(row => row.kind === 'suite');
+    const timingsByScope = suite.length ? {
+      full: distribution(suite.filter(row => !row.scoped).map(row => row.durationMs)),
+      filtered: distribution(suite.filter(row => row.scoped).map(row => row.durationMs)),
+    } : undefined;
+    return { key, ...distribution(times), ...(timingsByScope && { timingsByScope }), scoped: group.filter(row => row.scoped).length,
       lastWeek: distribution(group.filter(row => Date.parse(row.ts) >= now - weekMs && Date.parse(row.ts) <= now).map(row => row.durationMs)),
       previousWeek: distribution(group.filter(row => Date.parse(row.ts) >= now - 2 * weekMs && Date.parse(row.ts) < now - weekMs).map(row => row.durationMs)) };
   }).sort((a, b) => b.totalMs - a.totalMs || a.key.localeCompare(b.key));

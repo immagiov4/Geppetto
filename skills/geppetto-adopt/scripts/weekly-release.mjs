@@ -3,7 +3,7 @@ import { resolve } from 'node:path';
 import { exists, gitOutput, jsonFile, rejectSymlinks, userHome } from './common.mjs';
 import { learningCommand } from './learn-runner.mjs';
 
-const installTimeout = 2 * 60_000;
+export const installTimeout = 2 * 60_000;
 
 async function releaseSource(home, cwd, version, merged, execute) {
   const releases = resolve(home, '.geppetto/releases'), destination = resolve(releases, version);

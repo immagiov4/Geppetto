@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.32.0
+
+- Run weekly proposals in the host OS sandbox with the project's pinned Node and Bun.
+- Keep accepted proposals for projects without an origin as local branches.
+- Size each trial from recorded command timings and skip oversized proposals before launch.
+
 ## 0.31.1
 
 - Give the weekly curator the absolute reference directory and preserve valid proposals when an additional refused call degrades a run.
