@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.30.2
+
+- Record independent reviews and external changes on large Windows diffs. Stop offers a recorded override after a checkout timeout and lets the turn close if the timeout recurs.
+
 ## 0.30.1
 
 - Run scheduled skill curation from plain directories with file-only tools and record the result of each scheduled job.

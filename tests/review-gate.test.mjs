@@ -1,12 +1,14 @@
 import { turnStatePath } from '../skills/geppetto-adopt/scripts/turn-messages.mjs';
 import { projectDataPath } from '../skills/geppetto-adopt/scripts/project-records.mjs';
 import { test } from 'node:test';
+import { setTimeout as delay } from 'node:timers/promises';
+import { createHash } from 'node:crypto';
 import { metricsAudit } from '../skills/geppetto-adopt/scripts/metrics-audit.mjs';
 import assert from 'node:assert/strict';
 import { rmSync, mkdirSync, writeFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { fixture, put, get, git, invoke, config, reviewFixture, reviewMaterialFixture, invokeReview } from './helpers.mjs';
-import { UsageError } from '../skills/geppetto-adopt/scripts/common.mjs';
+import { UsageError, withCommandDeadline } from '../skills/geppetto-adopt/scripts/common.mjs';
 import { handleEvent, recordReview, recordTurn } from '../skills/geppetto-adopt/scripts/hook.mjs';
 
 const lines = (n, prefix = 'line') => Array.from({ length: n }, (_, i) => `${prefix} ${i}\n`).join('');
@@ -48,6 +50,27 @@ test('untracked source blocks Codex Stop retries until an override, with a fresh
   assert.equal((await send('Stop', { turn_id: 'two' })).decision, 'block');
   assert.equal(git(cwd, ['check-ignore', '.geppetto/reviews.jsonl']).status, 0);
   assert.match(get(cwd, projectDataPath(cwd, 'hook-events.jsonl')), /reviewGate/);
+});
+
+test('a checkout timeout offers and honors a recorded Stop override', async t => {
+  const { cwd, send } = project(t);
+  await send('UserPromptSubmit');
+  const timedOutStop = extra => withCommandDeadline(1, async () => {
+    await delay(5);
+    return send('Stop', extra);
+  });
+  const blocked = await timedOutStop();
+  assert.equal(blocked.decision, 'block');
+  assert.match(blocked.reason, /--record-turn.*"gate":"stop".*--session "gate" --turn "one"/);
+  assert.deepEqual(await timedOutStop(), {}, 'a repeated checkout timeout cannot trap the turn');
+  await send('UserPromptSubmit', { turn_id: 'two' });
+  const error = 'Geppetto hook exceeded its execution budget.';
+  const override = JSON.stringify({ override: { gate: 'stop', reason: error } });
+  assert.equal(invoke('hook.mjs', ['--record-turn', override, '--session', 'gate', '--turn', 'two'], { cwd }).status, 0);
+  assert.deepEqual(await timedOutStop({ turn_id: 'two' }), {}, 'the override clears the first timeout in that turn');
+  const events = get(cwd, projectDataPath(cwd, 'hook-events.jsonl')).trim().split('\n').map(JSON.parse);
+  assert.equal(events.find(row => row.hook === 'completion').error, error);
+  assert.equal(events.find(row => row.hook === 'gateOverride').reason, error);
 });
 test('matching review passes, small post-review edits pass, substantial post-review edits block', async t => {
   const { cwd, send, nativeHome } = project(t); await send('UserPromptSubmit'); put(cwd, 'app.mjs', lines(80));
@@ -370,6 +393,58 @@ test('not-mine records a reason and exempts only the acknowledged diff', async t
   assert.equal(JSON.parse(record.stdout).outcome, 'not-mine');
   assert.deepEqual(await send('Stop'), {});
   put(cwd, 'app.mjs', lines(140));
+  assert.equal((await send('Stop')).decision, 'block');
+});
+
+test('records a review for thousands of staged and unstaged long paths', async t => {
+  const { cwd, send } = project(t);
+  await send('UserPromptSubmit');
+  const names = Array.from({ length: 2200 }, (_, index) =>
+    `source/${index.toString().padStart(4, '0')} ${'long-filename-'.repeat(7)}[é].mjs`);
+  mkdirSync(resolve(cwd, 'source'));
+  for (const name of names) writeFileSync(resolve(cwd, name), 'staged\n');
+  assert.equal(git(cwd, ['add', 'source']).status, 0);
+  put(cwd, names[0], 'worktree\n');
+  put(cwd, 'docs/ignored.md', 'excluded staged file\n');
+  assert.equal(git(cwd, ['add', 'docs']).status, 0);
+
+  const args = ['--record-review', '--base', 'HEAD', '--outcome', 'not-mine', '--session', 'gate', '--turn', 'one',
+    '--reason', 'The maintainer reorganized this checkout.'];
+  const record = invoke('hook.mjs', args, { cwd });
+  assert.equal(record.status, 0, record.stderr);
+  assert.equal(JSON.parse(record.stdout).outcome, 'not-mine');
+  put(cwd, 'docs/ignored.md', 'excluded edit after recording\n');
+  assert.deepEqual(await send('Stop'), {});
+  put(cwd, names.at(-1), 'changed since recording\n');
+  assert.equal((await send('Stop')).decision, 'block');
+});
+
+test('scoped patch fingerprints retain Git formatting and existing attributes', async t => {
+  const { cwd, send, nativeHome } = project(t);
+  const name = 'café [raw].mjs';
+  put(nativeHome, 'attributes', '*.mjs -diff');
+  for (const [option, value] of [['core.attributesFile', resolve(nativeHome, 'attributes')], ['core.quotePath', 'false'],
+    ['color.ui', 'always'], ['diff.noprefix', 'true']]) assert.equal(git(cwd, ['config', option, value]).status, 0);
+  await send('UserPromptSubmit');
+  put(cwd, name, lines(40, 'staged'));
+  put(cwd, 'docs/ignored.md', 'excluded staged file\n');
+  assert.equal(git(cwd, ['add', '.']).status, 0);
+  put(cwd, name, lines(40, 'changed'));
+
+  const legacyPatch = args => {
+    const result = git(cwd, ['--literal-pathspecs', 'diff', '--binary', '--no-ext-diff', '--no-textconv',
+      '--no-renames', '--relative', ...args, '--', name], { encoding: 'buffer' });
+    assert.equal(result.status, 0);
+    return result.stdout;
+  };
+  const indexHash = createHash('sha256').update(legacyPatch(['--cached', 'HEAD'])).digest('hex');
+  const expected = createHash('sha256').update(legacyPatch(['HEAD'])).update(`index\0${indexHash}\n`).digest('hex');
+  const record = await recordReview(cwd, 'HEAD', 'not-mine', {
+    session: 'gate', turn: 'one', reason: 'The maintainer prepared these changes externally.',
+  });
+  assert.equal(record.hash, expected);
+  assert.deepEqual(await send('Stop'), {});
+  put(cwd, name, lines(40, 'changed after recording'));
   assert.equal((await send('Stop')).decision, 'block');
 });
 

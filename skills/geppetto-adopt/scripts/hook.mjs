@@ -3,7 +3,7 @@ import { weeklyReportNotice } from './weekly-report.mjs';
 import { updateNotice } from './update-check.mjs';
 import { captureResources } from './resource-metrics.mjs';
 import { readFileSync } from 'node:fs';
-import { readFile, writeFile, unlink, lstat, mkdir, readlink, realpath } from 'node:fs/promises';
+import { readFile, writeFile, unlink, lstat, mkdir, mkdtemp, readlink, realpath, rm } from 'node:fs/promises';
 import { resolve, relative, matchesGlob, dirname } from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
@@ -437,11 +437,49 @@ async function diffDigest(root, args, suffix) {
   remainingCommandTime();
   const hash = createHash('sha256');
   await new Promise((done, reject) => {
-    const child = spawn('git', args, { cwd: root, windowsHide: true, shell: false, signal: commandSignal(), stdio: ['ignore', 'pipe', 'pipe'] }); let stderr = '';
-    child.stdout.on('data', chunk => hash.update(chunk)); child.stderr.on('data', chunk => { stderr += chunk; });
-    child.once('error', reject); child.once('close', code => code === 0 ? done() : reject(new Error(`Git diff failed: ${stderr.trim() || code}`)));
+    const child = spawn('git', args, { cwd: root, windowsHide: true, shell: false, signal: commandSignal(), stdio: ['ignore', 'pipe', 'pipe'] });
+    let stderr = '';
+    child.stdout.on('data', chunk => hash.update(chunk));
+    child.stderr.on('data', chunk => { stderr += chunk; });
+    child.once('error', reject);
+    child.once('close', code => code === 0 ? done() : reject(new Error(`Git diff failed: ${stderr.trim() || code}`)));
   });
-  return hash.update(suffix).digest('hex'); }
+  return hash.update(suffix).digest('hex');
+}
+
+const reviewPatch = ['diff', '--binary', '--no-ext-diff', '--no-textconv', '--no-renames', '--relative'];
+
+function attributeRule(path, attribute) {
+  const pattern = ('/' + path).replace(/[\\*?\[]/g, '\\$&');
+  const quoted = pattern.replace(/[\\\"\x00-\x1f\x7f]/g, character =>
+    character === '\\' || character === '"' ? '\\' + character : '\\' + character.charCodeAt(0).toString(8).padStart(3, '0'));
+  return '"' + quoted + '" ' + attribute + '\n';
+}
+
+async function scopedDiffDigest(root, args, paths, totalPaths, suffix) {
+  if (paths.length === totalPaths.size) return diffDigest(root, [...reviewPatch, ...args, '--'], suffix);
+
+  const configured = run('git', ['config', '--path', '--null', '--get', 'core.attributesFile'], { cwd: root });
+  if (configured.status !== 0 && configured.status !== 1) throw new Error('Git attributes configuration could not be read.');
+  const globalPath = configured.status === 0 ? configured.stdout.slice(0, -1)
+    : resolve(process.env.XDG_CONFIG_HOME || resolve(process.env.HOME || userHome(), '.config'), 'git/attributes');
+  const existing = globalPath ? await readFile(resolve(root, globalPath)).catch(error => {
+    if (error.code === 'ENOENT' || error.code === 'ENOTDIR') return Buffer.alloc(0);
+    throw error;
+  }) : Buffer.alloc(0);
+  // An attribute pathspec lets Git read the selection from a file before generating patches.
+  const attribute = 'geppetto-review-' + randomUUID();
+  const include = paths.length <= totalPaths.size / 2;
+  const allowed = new Set(paths);
+  const selected = include ? paths : [...totalPaths].filter(path => !allowed.has(path));
+  const pathspec = ':(attr:' + (include ? attribute : '!' + attribute) + ')';
+  const directory = await mkdtemp(resolve(tmpdir(), 'geppetto-review-'));
+  const attributes = resolve(directory, 'attributes');
+  try {
+    await writeFile(attributes, Buffer.concat([existing, Buffer.from('\n' + selected.map(path => attributeRule(path, attribute)).join(''))]));
+    return await diffDigest(root, ['--no-literal-pathspecs', '-c', 'core.attributesFile=' + attributes, ...reviewPatch, ...args, '--', pathspec], suffix);
+  } finally { await rm(directory, { recursive: true, force: true }); }
+}
 /** Only hashes leave this function: line fingerprints permit later comparisons without retaining source. */
 async function reviewSnapshot(root, base, policy, watch = new Set()) {
   const git = args => gitOutput(root, args, { trim: false });
@@ -481,12 +519,11 @@ async function reviewSnapshot(root, base, policy, watch = new Set()) {
     }
     if (watched) spans[name][1] = snapshot.length * fingerprintLineLength;
   }
-  const diff = ['--literal-pathspecs', 'diff', '--binary', '--no-ext-diff', '--no-textconv', '--no-renames', '--relative'];
   if (watch !== 'dirty' && stagedPaths.length) {
-    patch += `index\0${await diffDigest(root, [...diff, '--cached', 'HEAD', '--', ...stagedPaths], '')}\n`;
+    patch += `index\0${await scopedDiffDigest(root, ['--cached', 'HEAD'], stagedPaths, staged, '')}\n`;
   }
   const hash = watch !== 'dirty' && changedPaths.length
-    ? await diffDigest(root, [...diff, base, '--', ...changedPaths], patch) : digest(patch);
+    ? await scopedDiffDigest(root, [base], changedPaths, changed, patch) : digest(patch);
   return { hash, snapshot: snapshot.length ? `${snapshot.join('\n')}\n` : '', ...(watch === 'dirty' || watch.size ? { spans } : {}) };
 }
 function withoutPaths(state, paths) {
@@ -845,30 +882,33 @@ async function handleWithEvidence(event, options) {
     const phase = event?.hook_event_name;
     if (!['PreToolUse', 'PostToolUse', 'Stop'].includes(phase)) throw error;
     const diagnostic = error => redact(error.message).replace(/[\r\n]+/g, ' ').slice(0, 500);
-    let journalError;
+    let journalError, stopState, firstError;
     try {
       await withCommandDeadline(2500, async () => {
         const root = await projectRoot(event.cwd ?? '.');
         const statePath = turnStatePath(root, event.session_id ?? 'unknown');
         // Recovery must tolerate the state corruption that brought the hook here.
-        const state = await jsonFile(statePath, null).catch(() => null);
+        const state = currentState(await readTurnState(root, event.session_id ?? 'unknown', event.turn_id).catch(() => null));
         const context = recordContext.getStore();
         if (context && state && (!event.turn_id || event.turn_id === state.turn)) {
           context.turnId ??= state.turn;
           context.epoch ??= state.epoch;
+          if (phase === 'Stop') stopState = state;
         }
         await ignoreLocalFiles(root, ['/hook-state/']);
         await mkdir(dirname(statePath), { recursive: true });
         const marker = statePath + '.' + digest(JSON.stringify([context?.turnId, context?.epoch, phase])) + '.error';
-        if (await claimFile(marker)) try {
+        firstError = await claimFile(marker);
+        if (firstError) try {
           await logHookEvent(root, { hook: 'completion', phase, status: 'error', eligibleEdit: phase === 'PreToolUse' && modifyingTool(event), error: diagnostic(error) }, event);
         } catch (cause) { await unlink(marker); throw cause; }
       }, { renew: timedOut });
     } catch (cause) {
       journalError = cause;
     }
-    if (timedOut && phase === 'Stop' && (event.harness === 'codex' || !event.stop_hook_active)) {
-      return { decision: 'block', reason: 'Geppetto could not finish checking this turn before the hook deadline. Retry the check with the checkout available.' };
+    if (timedOut && phase === 'Stop' && !journalError && firstError && stopState &&
+        !event.stop_hook_active && !overrideFor(stopState, 'stop')) {
+      return { decision: 'block', reason: `Geppetto could not finish checking this turn before the hook deadline. Retry with the checkout available, or record the error with ${overrideCommand(event, stopState, 'stop')}.` };
     }
     if (phase !== 'Stop' || journalError) {
       const fallback = journalError ? ' Journal error: ' + diagnostic(journalError) : '';
