@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { appendFile, mkdir, readFile, stat } from 'node:fs/promises';
+import { appendFile, mkdir, open, readFile, stat } from 'node:fs/promises';
 import { resolve } from 'node:path';
 import { atomicJson, claimFile, exists, jsonFile, rejectSymlinks, userHome } from './common.mjs';
 import { lockGraceMs, withLocalLock } from './local-lock.mjs';
@@ -9,7 +9,8 @@ export const day = 24 * hour;
 export const week = 7 * day;
 export const repairBackoff = [hour, 6 * hour, day];
 export const recent = (timestamps = [], now) => timestamps.filter(ts => now - Date.parse(ts) < week);
-export const memoryJobId = 'job:maintain-memory';
+export const jobCheckId = name => 'job:' + name;
+export const memoryJobId = jobCheckId('maintain-memory');
 export const iso = time => new Date(time).toISOString();
 export const machinePath = (home, name) => resolve(home, '.geppetto', name);
 
@@ -23,7 +24,7 @@ const attemptIdPattern = /^[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}$/i;
 const isDate = value => typeof value === 'string' && Number.isFinite(Date.parse(value));
 const dates = value => Array.isArray(value) && value.every(isDate);
 function validCheck(check) {
-  return ['ok', 'healing', 'degraded', 'blocked'].includes(check?.state) &&
+  return ['ok', 'healing', 'degraded', 'blocked', 'broken'].includes(check?.state) &&
     ['lastOk', 'lastRun', 'nextAttempt', 'monitoredSince', 'mechanicsCheckedAt'].every(key => check[key] == null || isDate(check[key])) &&
     [null, 'done', 'no_change', 'no_receipt', 'refused', 'error', 'reviewed', 'incomplete', 'retry', 'needs_human'].includes(check.outcome) &&
     Number.isSafeInteger(check.fails) && check.fails >= 0 && dates(check.heals7d) &&
@@ -31,6 +32,7 @@ function validCheck(check) {
     (check.attemptId == null ? check.state !== 'healing' : typeof check.attemptId === 'string' && attemptIdPattern.test(check.attemptId)) &&
     (check.history == null || Object.values(check.history).every(item => dates(item?.fails) && dates(item.heals))) &&
     (check.cadenceMs == null || Number.isSafeInteger(check.cadenceMs) && check.cadenceMs > 0) &&
+    (check.escalation == null || typeof check.escalation === 'string') &&
     (check.pendingNotice == null || ['healed', 'repair', 'blocker'].includes(check.pendingNotice.kind) &&
       typeof check.pendingNotice.id === 'string' && typeof check.pendingNotice.summary === 'string' && isDate(check.pendingNotice.createdAt));
 }
@@ -150,7 +152,6 @@ async function claimNotice(home, id, now, throttle = false) {
   await rejectSymlinks(path);
   await mkdir(directory, { recursive: true });
   if (!throttle) return claimFile(path);
-  let recovered = false;
   return withLocalLock(path + '.lock', async () => {
     const previous = await jsonFile(path, null);
     if (previous && now - Date.parse(previous) < day) return false;
@@ -166,6 +167,84 @@ export function maintenanceCadence(cadence = '') {
   return week;
 }
 
+export const scheduledJobs = jobs => Object.entries(jobs ?? {}).filter(([name, job]) =>
+  /^[a-z][a-z0-9-]*$/.test(name) && job?.status === 'scheduled');
+
+export async function changedJobLog(home, name, check) {
+  const path = machinePath(home, name + '.log');
+  const info = await stat(path).catch(error => {
+    if (error.code === 'ENOENT') return null;
+    throw error;
+  });
+  const inspectedAt = Math.max(Date.parse(check?.mechanicsCheckedAt ?? iso(0)), Date.parse(check?.lastRun ?? iso(0)));
+  return info && info.mtimeMs > inspectedAt ? { path, size: info.size, modified: info.mtimeMs } : null;
+}
+
+export async function launcherFailure(home, name, check) {
+  const log = await changedJobLog(home, name, check);
+  if (!log) return null;
+  await rejectSymlinks(log.path);
+  const buffer = Buffer.alloc(Math.min(log.size, 4096));
+  const file = await open(log.path, 'r');
+  try {
+    const { bytesRead } = await file.read(buffer, 0, buffer.length, log.size - buffer.length);
+    const prefix = ' ' + name + ' ';
+    const lines = buffer.subarray(0, bytesRead).toString('utf8').trimEnd().split('\n').reverse();
+    for (const line of lines) {
+      const split = line.indexOf(prefix);
+      if (split < 0) continue;
+      const outcome = line.slice(split + prefix.length).trimEnd();
+      const timestamp = Date.parse(line.slice(0, split));
+      if (!Number.isFinite(timestamp) && outcome !== 'failure could not start the Node maintenance launcher') continue;
+      if (!/^(?:failure |success$|exit=0$)/.test(outcome)) continue;
+      if (!outcome.startsWith('failure ')) return null;
+      return { modified: Number.isFinite(timestamp) ? timestamp : log.modified, reason: 'The maintenance launcher could not start or complete the job. See ' + name + '.log.' };
+    }
+    return null;
+  } finally { await file.close(); }
+}
+
+/** Keep the same check contract for every registered job. */
+export function syncScheduledChecks(checks, jobs, now) {
+  if (!jobs) return;
+  for (const [name, job] of scheduledJobs(jobs)) {
+    const id = jobCheckId(name), cadenceMs = maintenanceCadence(job.cadence), nextRun = Date.parse(job.nextRun);
+    const previous = checks[id] ?? { ...newCheck(), outcome: 'no_receipt' };
+    const monitoredSince = Number.isFinite(nextRun) ? Math.min(now, nextRun - cadenceMs) : now;
+    const overdue = now - Date.parse(previous.lastRun ?? previous.monitoredSince ?? iso(monitoredSince)) > cadenceMs + day;
+    const noReceipt = previous.state === 'ok' && (overdue || previous.receipt?.verified !== true ||
+      (id === memoryJobId && previous.outcome === 'reviewed' && previous.receipt?.proposed == null));
+    checks[id] = { ...previous, cadenceMs, monitoredSince: previous.monitoredSince ?? iso(monitoredSince),
+      ...(noReceipt && { state: 'degraded', outcome: 'no_receipt' }) };
+  }
+  for (const id of Object.keys(checks)) {
+    if (id.startsWith('job:') && jobs[id.slice(4)]?.status !== 'scheduled' && checks[id].phase !== 'running' && !checks[id].pendingPublication) delete checks[id];
+  }
+}
+
+export function startJobCheck(home, name, job, runId, now) {
+  const id = jobCheckId(name);
+  return updateHealth(home, checks => {
+    const prior = checks[id] ?? newCheck();
+    checks[id] = { ...prior, state: 'degraded', outcome: 'no_receipt', pendingNotice: null, escalation: null,
+      cadenceMs: maintenanceCadence(job.cadence), monitoredSince: prior.monitoredSince ?? iso(now),
+      lastRun: iso(now), runId, phase: 'running' };
+    return prior;
+  }, now);
+}
+
+export function finishJobCheck(check, { state, receipt, prior, now }) {
+  const summary = receipt.reason ?? 'The job has no verified completion receipt.';
+  const needsAttention = state === 'blocked' || state === 'broken';
+  const pendingNotice = state === 'ok' ? null :
+    prior.fingerprint === receipt.outcome && prior.pendingNotice?.summary === summary ? prior.pendingNotice :
+      notice(needsAttention ? 'blocker' : 'repair', summary, now);
+  Object.assign(check, { state, phase: null, outcome: receipt.outcome, receipt,
+    fails: state === 'ok' ? 0 : prior.fails + 1, fingerprint: state === 'ok' ? null : receipt.outcome,
+    escalation: needsAttention ? summary : null, pendingNotice,
+    ...(state === 'ok' && { lastOk: iso(now) }) });
+}
+
 export async function healthContext({ home = userHome(), now, queueRepair }) {
   const { value, problem } = await readHealth(home);
   if (!value) {
@@ -173,34 +252,38 @@ export async function healthContext({ home = userHome(), now, queueRepair }) {
     return '';
   }
   const checks = Object.entries(value.checks);
-  const cadence = value.checks[memoryJobId]?.cadenceMs || week;
-  const stale = now - Date.parse(value.writtenAt) > 2 * cadence;
+  const machine = await jsonFile(machinePath(home, 'machine.json'), {}).catch(() => ({}));
+  const jobs = scheduledJobs(machine.jobs);
+  const missingJobs = jobs.some(([name]) => !value.checks[jobCheckId(name)]);
+  const changedLogs = await Promise.all(jobs.map(([name]) => changedJobLog(home, name, value.checks[jobCheckId(name)]).catch(() => null)));
+  const stale = now - Date.parse(value.writtenAt) > 2 * week;
   const overdue = ([id, check]) => id.startsWith('job:') && check.cadenceMs > 0 &&
     now - Date.parse(check.lastOk ?? check.monitoredSince) > check.cadenceMs + day;
   const waiting = check => check.nextAttempt && Date.parse(check.nextAttempt) > now;
-  if (stale || checks.some(entry => {
+  if (missingJobs || changedLogs.some(Boolean) || stale || checks.some(entry => {
     const [, check] = entry;
-    return stalledRun(check, now) || (!waiting(check) && check.state !== 'blocked' && check.repair) || (overdue(entry) && (!check.mechanicsCheckedAt || now - Date.parse(check.mechanicsCheckedAt) > cadence));
+    return stalledRun(check, now) || (!waiting(check) && check.state !== 'blocked' && check.repair) || (overdue(entry) && (!check.mechanicsCheckedAt || now - Date.parse(check.mechanicsCheckedAt) > check.cadenceMs));
   })) queueRepair(home);
 
   const oneLine = text => text.trim().replace(/\s+/g, ' ');
   // Each claim is independent. A bad marker must not discard notices already delivered by this call.
   const claim = (id, throttle) => claimNotice(home, id, now, throttle).catch(() => false);
   const lines = [];
-  const blockers = checks.filter(([, check]) => check.state === 'blocked');
-  if (blockers.length && await claim('blocker', true)) {
-    const summaries = blockers.map(([id, check]) => check.pendingNotice?.kind === 'blocker' && typeof check.pendingNotice.summary === 'string'
-      ? oneLine(check.pendingNotice.summary) : oneLine(id) + ' is blocked.');
-    lines.push('Geppetto needs attention: ' + summaries.join(' '));
-  }
   for (const [id, check] of checks) {
+    if (['blocked', 'broken'].includes(check.state)) {
+      if (await claim(id + ':blocker', true)) {
+        const summary = check.escalation ?? (check.pendingNotice?.kind === 'blocker' ? check.pendingNotice.summary : null);
+        lines.push('Geppetto needs attention: ' + oneLine(summary ? id + ' — ' + summary : id + ' is ' + check.state + '.'));
+      }
+      continue;
+    }
     const pending = check.pendingNotice;
     if (['healed', 'repair'].includes(pending?.kind) && typeof pending.id === 'string' && typeof pending.summary === 'string' && await claim(pending.id)) {
       lines.push(pending.kind === 'healed'
         ? 'Geppetto auto-healed ' + oneLine(pending.summary) + '. End your reply with a brief half-line note mentioning this self-heal.'
         : 'Geppetto maintenance needs attention: ' + oneLine(pending.summary));
     }
-    if (check.state !== 'blocked' && overdue([id, check]) && await claim(id + ':overdue', true)) {
+    if (overdue([id, check]) && await claim(id + ':overdue', true)) {
       lines.push('Geppetto ' + id.slice(4) + ' is overdue.');
     }
   }

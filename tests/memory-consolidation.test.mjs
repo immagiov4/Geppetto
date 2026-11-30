@@ -1,11 +1,11 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { readdirSync } from 'node:fs';
+import { readdirSync, renameSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { fixture, get, put, git } from './helpers.mjs';
 import { maintainMemory } from '../skills/geppetto-adopt/scripts/memory-maintenance.mjs';
 
-import { isolatedCodexHome } from '../skills/geppetto-adopt/scripts/memory-runner.mjs';
+import { isolatedCodexHome, LearningAuthError } from '../skills/geppetto-adopt/scripts/memory-runner.mjs';
 
 const bucket = 'buckets/sample/';
 const page = '# Guidance\n\nFollow the documented exception.\n\nSource: https://example.test/guidance\n';
@@ -191,9 +191,16 @@ test('refused or missing proposer items fail without advancing the cursor', asyn
   const previous = health().lastRunSha;
   put(cwd, bucket + 'guidance.md', page.replace('exception.', 'specific exception.'));
   const changed = commit();
-  for (const response of [() => ({ items: [] }), ({ items: [item] }) => ({ items: [{ id: item.id, status: 'refused' }] })]) {
-    assert.equal(await job(jsonRunner((phase, input) => { assert.equal(phase, 'proposer'); return response(input); })), 1);
-    assert.equal(health().outcome, 'incomplete');
+  for (const outcome of ['incomplete', 'refused']) {
+    assert.equal(await job(jsonRunner((phase, { items }) => {
+      assert.equal(phase, 'proposer');
+      return { items: outcome === 'refused' ? items.map(({ id }) => ({ id, status: 'refused' })) : [] };
+    })), 1);
+    assert.equal(health().outcome, outcome);
+    if (outcome === 'refused') {
+      assert.equal(health().state, 'blocked');
+      assert.match(health().escalation, /proposer refused/i);
+    }
     assert.equal(health().receipt.verified, false);
     assert.deepEqual(health().lastRunSha, previous);
     assert.equal(head(), changed);
@@ -375,4 +382,83 @@ test('rejected prerequisite leaves dependent approved changes out of the commit'
   assert.match(get(cwd, bucket + 'index.md'), /\(a\.md\)/);
   assert.match(get(cwd, bucket + 'c.md'), /whenever it applies/);
   assert.equal(health().receipt.verdicts.filter(row => row.applied === false).length, 1);
+});
+
+
+test('an independently approved rewrite is applied outside the runner and published to the configured remote', async t => {
+  const { home, cwd, job, health, head } = setup(t);
+  const remote = fixture(t);
+  checkedGit(remote, ['init', '--bare']);
+  checkedGit(cwd, ['remote', 'add', 'origin', remote]);
+  checkedGit(cwd, ['push', 'origin', 'HEAD']);
+  put(home, '.geppetto/config.json', { memory: { localPath: cwd, repo: remote } });
+  assert.equal(await job(jsonRunner((phase, input) => phase === 'proposer'
+    ? { items: input.items.map(item => item.path.endsWith('/guidance.md') ? rewrite(item) : { id: item.id, status: 'unchanged' }) }
+    : { verdicts: input.ops.map(({ id }) => ({ id, verdict: 'approve', reason: 'Wording preserves the exception.' })) })), 0);
+  const branch = checkedGit(cwd, ['symbolic-ref', 'HEAD']);
+  assert.match(get(cwd, bucket + 'guidance.md'), /whenever it applies/);
+  assert.equal(checkedGit(remote, ['rev-parse', branch]), head());
+  assert.equal(health().receipt.commit, head());
+  assert.equal(health().receipt.published, true);
+});
+
+
+test('an unpublished maintenance commit stays visible and retries without making another commit', async t => {
+  const { home, cwd, job, health, head } = setup(t);
+  const remote = resolve(fixture(t), 'remote.git'), unavailable = remote + '.offline';
+  checkedGit(cwd, ['init', '--bare', remote]);
+  checkedGit(cwd, ['remote', 'add', 'origin', remote]);
+  checkedGit(cwd, ['push', 'origin', 'HEAD']);
+  put(home, '.geppetto/config.json', { memory: { localPath: cwd, repo: remote } });
+  renameSync(remote, unavailable);
+  const suggest = jsonRunner((phase, input) => phase === 'proposer'
+    ? { items: input.items.map(item => item.path.endsWith('/guidance.md') ? rewrite(item) : { id: item.id, status: 'unchanged' }) }
+    : { verdicts: input.ops.map(({ id }) => ({ id, verdict: 'approve', reason: 'Wording preserves the exception.' })) });
+  try {
+    assert.equal(await job(suggest), 1);
+    assert.equal(health().state, 'blocked');
+    assert.match(health().escalation, /commit is local/);
+    assert.equal(health().receipt.published, false);
+  } finally { renameSync(unavailable, remote); }
+  const commit = head();
+  checkedGit(cwd, ['commit', '--amend', '-m', 'Rewritten by operator']);
+  const noModel = () => assert.fail('the publication retry called a model');
+  assert.equal(await job(noModel), 1);
+  assert.equal(health().state, 'blocked');
+  assert.equal(health().pendingPublication.commit, commit);
+  assert.match(health().escalation, /could not be located/);
+  checkedGit(cwd, ['reset', '--hard', commit]);
+  assert.equal(await job(noModel), 0);
+  assert.equal(head(), commit);
+  assert.equal(checkedGit(remote, ['rev-parse', 'HEAD']), commit);
+  assert.equal(health().receipt.published, true);
+});
+
+
+test('a configured shared repository without a Git remote blocks maintenance', async t => {
+  const { home, cwd, job, health, base, head } = setup(t);
+  put(home, '.geppetto/config.json', { memory: { localPath: cwd, repo: 'https://example.test/intended.git' } });
+  assert.equal(await job(() => assert.fail('model called before checking the remote')), 1);
+  assert.equal(head(), base);
+  assert.equal(health().state, 'blocked');
+  assert.match(health().escalation, /no Git remote/);
+});
+
+
+test('a failed upgrade run retains the rescan for an older ambiguous review', async t => {
+  const { home, job, health } = setup(t);
+  assert.equal(await job(jsonRunner((_, input) => unchanged(input.items))), 0);
+  const path = '.geppetto/health.json';
+  const snapshot = JSON.parse(get(home, path));
+  delete snapshot.checks['job:maintain-memory'].receipt.proposed;
+  put(home, path, snapshot);
+  assert.equal(await job(() => { throw new LearningAuthError('Sign in before scanning memory.'); }), 1);
+  assert.equal(health().state, 'blocked');
+  let selected = false;
+  assert.equal(await job(jsonRunner((_, { items }) => {
+    selected ||= items.some(item => item.path === bucket + 'guidance.md');
+    return unchanged(items);
+  })), 0);
+  assert.equal(selected, true);
+  assert.equal(health().needsMemoryRescan, undefined);
 });

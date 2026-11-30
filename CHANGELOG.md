@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.30.1
+
+- Run scheduled skill curation from plain directories with file-only tools and record the result of each scheduled job.
+- Publish approved memory maintenance commits to the configured remote and report a failed publication until the commit is pushed.
+- Show a separate startup alert for each blocked or broken check. Bound turn hook work before the host timeout so the process can release its lock.
+
 ## 0.30.0
 
 - Prefer the newest paid Liquid Ultra model for semantic screening and record why the screen falls back to Perplexity.

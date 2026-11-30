@@ -1,11 +1,12 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { existsSync, mkdirSync, renameSync, symlinkSync, unlinkSync, utimesSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, renameSync, symlinkSync, unlinkSync, utimesSync } from 'node:fs';
 import { setTimeout as delay } from 'node:timers/promises';
 import { delimiter, resolve } from 'node:path';
 import { fixture, get, put, invoke, git, repo, restoreEnv } from './helpers.mjs';
 import { handleEvent } from '../skills/geppetto-adopt/scripts/hook.mjs';
-import { withTurnLock } from '../skills/geppetto-adopt/scripts/turn-messages.mjs';
+import { turnStatePath, withTurnLock } from '../skills/geppetto-adopt/scripts/turn-messages.mjs';
+import { withCommandDeadline } from '../skills/geppetto-adopt/scripts/common.mjs';
 import { newCheck } from '../skills/geppetto-adopt/scripts/health.mjs';
 
 const hour = 60 * 60 * 1000;
@@ -349,3 +350,65 @@ async function waitFor(done) {
   }
   assert.fail('Detached repair did not finish.');
 }
+
+
+test('a native PreToolUse hook releases its lock when Git status reaches the deadline', async t => {
+  const home = fixture(t), cwd = fixture(t, { maxRetries: 10, retryDelay: 100 }), session_id = 'slow-git';
+  assert.equal(git(cwd, ['init']).status, 0);
+  put(cwd, 'app.txt', 'tracked');
+  assert.equal(git(cwd, ['add', '.']).status, 0);
+  assert.equal(commit(cwd), 0);
+  put(cwd, '.geppetto/config.json', {});
+  const lock = turnStatePath(cwd, session_id) + '.lock';
+  const monitor = resolve(cwd, 'slow-monitor.sh');
+  const proof = resolve(cwd, 'hook-git-proof').replaceAll('\\', '/');
+  const heldByHook = lock.replaceAll('\\', '/');
+  const finished = resolve(home, 'monitor-finished').replaceAll('\\', '/');
+  put(cwd, 'slow-monitor.sh', [
+    '#!/bin/sh', "if test -f '" + heldByHook + "'; then printf held > '" + proof + "'; fi",
+    'cd /', 'sleep 4', "printf done > '" + finished + "'", "printf 'done\\0'", '',
+  ].join('\n'));
+  chmodSync(monitor, 0o755);
+  assert.equal(git(cwd, ['config', 'core.fsmonitorHookVersion', '2']).status, 0);
+  assert.equal(git(cwd, ['config', 'core.fsmonitor', monitor.replaceAll('\\', '/')]).status, 0);
+  const event = { cwd, session_id, turn_id: 'fresh', hook_event_name: 'PreToolUse', tool_name: 'Read', tool_input: { file_path: 'app.txt' } };
+  await withCommandDeadline(2500, () => handleEvent(event, { home, harness: 'codex' }));
+  assert.equal(existsSync(lock), false);
+  assert.match(get(cwd, '.git/geppetto/hook-events.jsonl'), /Geppetto hook exceeded its execution budget/);
+  assert.equal(get(cwd, 'hook-git-proof'), 'held');
+  await waitFor(() => existsSync(finished));
+  assert.equal(existsSync(resolve(home, '.geppetto/self-heal.jsonl')), false);
+});
+
+test('health observes scheduled jobs with no receipts, including a future job name', async t => {
+  const { heal } = await import('../skills/geppetto-adopt/scripts/heal.mjs');
+  const home = fixture(t);
+  put(home, '.geppetto/machine.json', { jobs: {
+    'maintain-memory': { status: 'scheduled' },
+    'curate-skills': { status: 'scheduled' },
+    'future-job': { status: 'scheduled' },
+    'disabled-job': { status: 'disabled' },
+  } });
+  await heal({ home, now });
+  const checks = health(home).checks;
+  for (const name of ['maintain-memory', 'curate-skills', 'future-job']) {
+    assert.equal(checks['job:' + name]?.state, 'degraded', name);
+    assert.equal(checks['job:' + name]?.outcome, 'no_receipt', name);
+  }
+  assert.equal(checks['job:disabled-job'], undefined);
+});
+
+test('a new blocked or broken check reaches SessionStart while an earlier check is throttled', async t => {
+  const home = fixture(t);
+  writeHealth(home, { [jobId]: { ...healthy, state: 'blocked' } });
+  assert.match(context(await start(home)), /maintain-memory/);
+  const second = 'lock:turn';
+  writeHealth(home, { [jobId]: { ...healthy, state: 'blocked' }, [second]: { state: 'blocked' } });
+  const secondOutput = context(await start(home, { now: () => now + hour }));
+  assert.match(secondOutput, /lock:turn/);
+  assert.doesNotMatch(secondOutput, /maintain-memory/);
+  writeHealth(home, { [jobId]: { ...healthy, state: 'blocked' }, [second]: { state: 'blocked' }, 'job:curate-skills': { state: 'broken' } });
+  const thirdOutput = context(await start(home, { now: () => now + 2 * hour }));
+  assert.match(thirdOutput, /curate-skills/);
+  assert.equal(thirdOutput.split('\n').length, 1);
+});

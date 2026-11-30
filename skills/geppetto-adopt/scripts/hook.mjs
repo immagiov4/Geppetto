@@ -11,8 +11,8 @@ import { completedReviewSession, reviewMaterialSeal } from './review-evidence.mj
 import { fileURLToPath } from 'node:url';
 import { tmpdir } from 'node:os';
 import { spawn } from 'node:child_process';
-import { cli, isMain, hookMain, run, UsageError, projectRoot, remapProjectAlias, userHome, jsonFile, atomicJson, ignoreLocalFiles, gitOutput, reviewGateDefaults, parseArgs, claimFile, appendRecord, recordContext, exists, contained, rejectSymlinks } from './common.mjs';
-import { messageCheckpoint, withTurnLock, turnStatePath, readTurnState, decisionPath, currentDecision } from './turn-messages.mjs';
+import { commandSignal, remainingCommandTime, withCommandDeadline, cli, isMain, hookMain, run, UsageError, projectRoot, remapProjectAlias, userHome, jsonFile, atomicJson, ignoreLocalFiles, gitOutput, reviewGateDefaults, parseArgs, claimFile, appendRecord, recordContext, exists, contained, rejectSymlinks } from './common.mjs';
+import { hookWorkBudgetMs, messageCheckpoint, withTurnLock, turnStatePath, readTurnState, decisionPath, currentDecision } from './turn-messages.mjs';
 import { logHookEvent, logReads } from './hook-events.mjs';
 import { compileIntegrations } from './maintenance.mjs';
 import { healthContext } from './health.mjs';
@@ -46,8 +46,9 @@ async function worktreeFingerprint(root) {
 async function learningFiles(root) {
   const files = {};
   for (const name of gitOutput(root, ['ls-files', '-c', '-o', '--exclude-standard', '-z'], { trim: false }).split('\0').filter(Boolean)) {
+    remainingCommandTime();
     const path = resolve(root, name); if (!contained(root, path) || name.startsWith('.geppetto/hook-state/')) continue;
-    try { if ((await lstat(path)).isFile()) { await rejectSymlinks(path); files[name.replaceAll('\\', '/')] = digest(await readFile(path)); } }
+    try { if ((await lstat(path)).isFile()) { await rejectSymlinks(path); files[name.replaceAll('\\', '/')] = digest(await readFile(path, { signal: commandSignal() })); } }
     catch (error) {
       if (error.message?.endsWith('Reconcile symbolic link before writing')) continue;
       if (!['ENOENT', 'ENOTDIR'].includes(error.code)) throw error;
@@ -433,9 +434,10 @@ async function editingEvent(root, state, statePath, event, policy) {
 const nativeReviewHome = () => process.env.CODEX_HOME || resolve(userHome(), '.codex');
 const reviewPolicy = async root => ({ ...reviewGateDefaults, ...(await jsonFile(resolve(root, '.geppetto/config.json'), {})).hooks?.reviewGate });
 async function diffDigest(root, args, suffix) {
+  remainingCommandTime();
   const hash = createHash('sha256');
   await new Promise((done, reject) => {
-    const child = spawn('git', args, { cwd: root, windowsHide: true, shell: false, stdio: ['ignore', 'pipe', 'pipe'] }); let stderr = '';
+    const child = spawn('git', args, { cwd: root, windowsHide: true, shell: false, signal: commandSignal(), stdio: ['ignore', 'pipe', 'pipe'] }); let stderr = '';
     child.stdout.on('data', chunk => hash.update(chunk)); child.stderr.on('data', chunk => { stderr += chunk; });
     child.once('error', reject); child.once('close', code => code === 0 ? done() : reject(new Error(`Git diff failed: ${stderr.trim() || code}`)));
   });
@@ -451,6 +453,7 @@ async function reviewSnapshot(root, base, policy, watch = new Set()) {
   const snapshot = [], changedPaths = [], stagedPaths = [], spans = Object.create(null);
   let patch = '';
   for (const name of [...new Set([...files, ...changed, ...staged])].sort()) {
+    remainingCommandTime();
     if (name.startsWith('.geppetto/') || name.startsWith('.git/') || excluded.some(glob => matchesGlob(name, glob))) continue;
     if (changed.has(name)) changedPaths.push(name);
     if (staged.has(name)) stagedPaths.push(name);
@@ -462,7 +465,7 @@ async function reviewSnapshot(root, base, policy, watch = new Set()) {
     let contents;
     try {
       const entry = await lstat(path);
-      if (entry.isFile()) contents = await readFile(path);
+      if (entry.isFile()) contents = await readFile(path, { signal: commandSignal() });
       else if (entry.isSymbolicLink() && untracked.has(name) && watch !== 'dirty') {
         patch += `${name}\0link\0${digest(await readlink(path, { encoding: 'buffer' }))}\n`;
       }
@@ -472,7 +475,10 @@ async function reviewSnapshot(root, base, policy, watch = new Set()) {
     if (untracked.has(name) && watch !== 'dirty') patch += `${name}\0${digest(contents)}\n`;
     if (contents.includes(0)) continue;
     const text = contents.toString('utf8').replaceAll('\r\n', '\n');
-    for (const line of text.match(/[^\n]*\n|[^\n]+$/g) ?? []) snapshot.push(digest(`${name}\0${line}`));
+    for (const line of text.match(/[^\n]*\n|[^\n]+$/g) ?? []) {
+      if (snapshot.length % 1024 === 0) remainingCommandTime();
+      snapshot.push(digest(`${name}\0${line}`));
+    }
     if (watched) spans[name][1] = snapshot.length * fingerprintLineLength;
   }
   const diff = ['--literal-pathspecs', 'diff', '--binary', '--no-ext-diff', '--no-textconv', '--no-renames', '--relative'];
@@ -775,8 +781,13 @@ async function dispatch(event, { runCommand = run, now = Date.now, home, codexHo
   const learningChild = process.env.GEPPETTO_LEARNING_CHILD === '1';
   if (event.hook_event_name === 'SessionStart') {
     if (learningChild) return {};
-    if (event.session_id) await captureResources(event, { home, runCommand });
-    const result = await sessionStart(event, { home, now });
+    const result = await (async () => {
+      if (event.session_id) await captureResources(event, { home, runCommand });
+      return sessionStart(event, { home, now });
+    })().catch(error => {
+      console.error('Geppetto SessionStart diagnostic: ' + redact(error.message).replace(/\s+/g, ' '));
+      return {};
+    });
     const extra = await healthContext({ home, now: now(), queueRepair }).catch(() => '');
     if (!extra) return result;
     const additionalContext = [result.hookSpecificOutput?.additionalContext, extra].filter(Boolean).join('\n');
@@ -817,39 +828,47 @@ export async function handleEvent(event, options) {
   if (isAntigravityEvent(event, options?.harness)) {
     const normalized = normalizeAntigravityEvent(event);
     const context = { harness: 'antigravity', sessionId: normalized?.session_id ?? null, turnId: null, epoch: null, ...(normalized?.hook_event_name === 'Stop' && { stopAttemptId: randomUUID() }) };
-    return recordContext.run(context, () => handleAntigravityEvent(normalized, { ...options, harness: 'antigravity' }, handleWithEvidence));
+    return withCommandDeadline(hookWorkBudgetMs, () =>
+      recordContext.run(context, () => handleAntigravityEvent(normalized, { ...options, harness: 'antigravity' }, handleWithEvidence)));
   }
   const harness = options?.harness ?? (event?.turn_id || process.env.PLUGIN_ROOT ? 'codex'
     : process.env.CLAUDE_PLUGIN_ROOT || (event?.session_id && event.hook_event_name !== 'SessionStart') ? 'claude' : null);
   const context = { harness, sessionId: event?.session_id ?? null, turnId: event?.turn_id ?? null, epoch: null, ...(event?.hook_event_name === 'Stop' && { stopAttemptId: randomUUID() }) };
-  return recordContext.run(context, () => handleWithEvidence(event && { ...event, harness }, options));
+  return withCommandDeadline(hookWorkBudgetMs, () =>
+    recordContext.run(context, () => handleWithEvidence(event && { ...event, harness }, options)));
 }
 
 async function handleWithEvidence(event, options) {
   try { return await dispatch(event, options); }
   catch (error) {
+    const timedOut = error.code === 'GEPPETTO_HOOK_DEADLINE' || commandSignal()?.aborted;
     const phase = event?.hook_event_name;
     if (!['PreToolUse', 'PostToolUse', 'Stop'].includes(phase)) throw error;
     const diagnostic = error => redact(error.message).replace(/[\r\n]+/g, ' ').slice(0, 500);
     let journalError;
     try {
-      const root = await projectRoot(event.cwd ?? '.');
-      const statePath = turnStatePath(root, event.session_id ?? 'unknown');
-      // Recovery must tolerate the state corruption that brought the hook here.
-      const state = await jsonFile(statePath, null).catch(() => null);
-      const context = recordContext.getStore();
-      if (context && state && (!event.turn_id || event.turn_id === state.turn)) {
-        context.turnId ??= state.turn;
-        context.epoch ??= state.epoch;
-      }
-      await ignoreLocalFiles(root, ['/hook-state/']);
-      await mkdir(dirname(statePath), { recursive: true });
-      const marker = statePath + '.' + digest(JSON.stringify([context?.turnId, context?.epoch, phase])) + '.error';
-      if (await claimFile(marker)) try {
-        await logHookEvent(root, { hook: 'completion', phase, status: 'error', eligibleEdit: phase === 'PreToolUse' && modifyingTool(event), error: diagnostic(error) }, event);
-      } catch (cause) { await unlink(marker); throw cause; }
+      await withCommandDeadline(2500, async () => {
+        const root = await projectRoot(event.cwd ?? '.');
+        const statePath = turnStatePath(root, event.session_id ?? 'unknown');
+        // Recovery must tolerate the state corruption that brought the hook here.
+        const state = await jsonFile(statePath, null).catch(() => null);
+        const context = recordContext.getStore();
+        if (context && state && (!event.turn_id || event.turn_id === state.turn)) {
+          context.turnId ??= state.turn;
+          context.epoch ??= state.epoch;
+        }
+        await ignoreLocalFiles(root, ['/hook-state/']);
+        await mkdir(dirname(statePath), { recursive: true });
+        const marker = statePath + '.' + digest(JSON.stringify([context?.turnId, context?.epoch, phase])) + '.error';
+        if (await claimFile(marker)) try {
+          await logHookEvent(root, { hook: 'completion', phase, status: 'error', eligibleEdit: phase === 'PreToolUse' && modifyingTool(event), error: diagnostic(error) }, event);
+        } catch (cause) { await unlink(marker); throw cause; }
+      }, { renew: timedOut });
     } catch (cause) {
       journalError = cause;
+    }
+    if (timedOut && phase === 'Stop' && (event.harness === 'codex' || !event.stop_hook_active)) {
+      return { decision: 'block', reason: 'Geppetto could not finish checking this turn before the hook deadline. Retry the check with the checkout available.' };
     }
     if (phase !== 'Stop' || journalError) {
       const fallback = journalError ? ' Journal error: ' + diagnostic(journalError) : '';

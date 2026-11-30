@@ -9,7 +9,34 @@ import { validateTurnPolicy, defaultTurnChecks } from './turn-checks.mjs';
 import { projectDataPath } from './project-records.mjs';
 export class UsageError extends Error {}
 export const userHome = () => homedir();
-export const run = (command, args, options = {}) => spawnSync(command, args, { encoding: 'utf8', timeout: 15000, ...options, windowsHide: true, shell: false });
+const commandDeadline = new AsyncLocalStorage();
+
+function commandDeadlineError() {
+  return Object.assign(new Error('Geppetto hook exceeded its execution budget.'), { code: 'GEPPETTO_HOOK_DEADLINE' });
+}
+export function withCommandDeadline(ms, action, { renew = false } = {}) {
+  if (!renew && commandDeadline.getStore()) return action();
+  return commandDeadline.run({ expires: performance.now() + ms, signal: AbortSignal.timeout(ms) }, action);
+}
+
+export function remainingCommandTime() {
+  const deadline = commandDeadline.getStore();
+  if (!deadline) return Infinity;
+  const remaining = Math.ceil(deadline.expires - performance.now());
+  if (remaining <= 0) throw commandDeadlineError();
+  return remaining;
+}
+
+export const commandSignal = () => commandDeadline.getStore()?.signal;
+
+export function run(command, args, { timeout = 15000, ...options } = {}) {
+  const budget = remainingCommandTime();
+  const boundedTimeout = budget === Infinity ? timeout : Math.min(timeout || budget, budget);
+  const result = spawnSync(command, args, { encoding: 'utf8', ...options, timeout: boundedTimeout, windowsHide: true, shell: false });
+  if (budget === boundedTimeout && result.error?.code === 'ETIMEDOUT') throw commandDeadlineError();
+  return result;
+}
+
 export function gitOutput(root, args, { execute = run, prefix = [], trim = true, label = 'Git operation', detail = true, ...options } = {}) {
   const result = execute('git', [...prefix, ...args], { cwd: root, timeout: 0, maxBuffer: Infinity, ...options });
   if (result.status !== 0) throw new Error(`${label} failed${detail ? `: ${result.stderr?.trim() || result.error?.message || 'unknown error'}` : '.'}`);

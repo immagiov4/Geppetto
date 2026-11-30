@@ -2,7 +2,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { readFile, lstat } from 'node:fs/promises';
 import { isAbsolute, resolve } from 'node:path';
 import { cli, contained, exists, gitOutput, isMain, jsonFile, rejectSymlinks, run, userHome } from './common.mjs';
-import { healHistory, iso, logHeal, machinePath, maintenanceCadence, memoryJobId, newCheck, notice, readHealth, recent, recordLockRecovery, repairBackoff, stalledRun, updateHealth } from './health.mjs';
+import { finishJobCheck, healHistory, iso, launcherFailure, logHeal, jobCheckId, machinePath, newCheck, notice, readHealth, recent, recordLockRecovery, repairBackoff, scheduledJobs, stalledRun, syncScheduledChecks, updateHealth } from './health.mjs';
 import { withLocalLock } from './local-lock.mjs';
 import { maintenanceSource, refreshMaintenanceLauncher, refreshWindowsMaintenanceLauncher } from './maintenance.mjs';
 import { orphanMemoryRuns, removeOrphanMemoryRuns } from './memory-run-resources.mjs';
@@ -172,14 +172,14 @@ async function rebuildHealth(home, now, problem) {
   await finishHealthRebuild(home, now, check);
 }
 
-async function finishInterruptedRun(home, now, check) {
+async function finishInterruptedRun(home, now, name, check) {
   if (!stalledRun(check, now)) return;
-  const lock = machinePath(home, 'maintain-memory.lock');
+  const id = jobCheckId(name), lock = machinePath(home, name + '.lock');
   await withLocalLock(lock, () => updateHealth(home, checks => {
-    const current = checks[memoryJobId];
+    const current = checks[id];
     if (current?.runId !== check.runId || !stalledRun(current, now)) return;
-    const summary = 'maintain-memory stopped before its runner verified a receipt.';
-    checks[memoryJobId] = { ...current, phase: null, state: 'degraded', outcome: 'error', fails: current.fails + 1,
+    const summary = name + ' stopped before recording a verified receipt.';
+    checks[id] = { ...current, phase: null, state: 'degraded', outcome: 'no_receipt', fails: current.fails + 1,
       fingerprint: 'interrupted', escalation: null, pendingNotice: notice('repair', summary, now) };
   }, now), { now: () => now, onRecovery: healed => recordLockRecovery(home, 'lock:maintenance', 'an abandoned maintenance lock', now, healed) });
 }
@@ -196,8 +196,15 @@ export async function heal({ home = userHome(), now = Date.now() } = {}) {
     const { value, problem } = await readHealth(home);
     if (!value) await rebuildHealth(home, now, problem);
     else await finishHealthRebuild(home, now, value.checks[healthStoreId]);
-    await finishInterruptedRun(home, now, value?.checks[memoryJobId]);
-    const scheduled = Object.values(machine.jobs ?? {}).filter(job => job.status === 'scheduled');
+    const jobs = scheduledJobs(machine.jobs);
+    const failures = new Map();
+    for (const [name] of jobs) {
+      const check = value?.checks[jobCheckId(name)];
+      await finishInterruptedRun(home, now, name, check);
+      const failure = await launcherFailure(home, name, check);
+      if (failure) failures.set(jobCheckId(name), failure);
+    }
+    const scheduled = jobs.map(([, job]) => job);
     const windows = scheduled.some(job => job.scheduler === 'windows-task-scheduler');
     if (windows || scheduled.some(job => job.scheduler === 'cron')) await repair(home, now, {
       id: 'launcher:maintenance', issue: 'the maintenance launcher', inspect: () => missingLaunchers(home, windows),
@@ -218,13 +225,15 @@ export async function heal({ home = userHome(), now = Date.now() } = {}) {
       verifiedBy: 'no registered memory run remains for a dead owner',
     });
     await updateHealth(home, checks => {
-      const job = machine.jobs?.['maintain-memory'];
-      if (job?.status === 'scheduled') {
-        const cadenceMs = maintenanceCadence(job.cadence), nextRun = Date.parse(job.nextRun);
-        const check = checks[memoryJobId] ?? newCheck();
-        const monitoredSince = Number.isFinite(nextRun) ? Math.min(now, nextRun - cadenceMs) : now;
-        checks[memoryJobId] = { ...check, cadenceMs, monitoredSince: check.monitoredSince ?? iso(monitoredSince), mechanicsCheckedAt: iso(now) };
-      } else if (machine.jobs) delete checks[memoryJobId];
+      syncScheduledChecks(checks, machine.jobs, now);
+      for (const [name] of jobs) checks[jobCheckId(name)].mechanicsCheckedAt = iso(now);
+      for (const [id, { modified, reason }] of failures) {
+        const check = checks[id];
+        if (check.phase === 'running' || (check.receipt && !check.receipt.verified) ||
+            (check.lastRun && Date.parse(check.lastRun) >= modified)) continue;
+        finishJobCheck(check, { state: 'broken', receipt: { outcome: 'no_receipt', verified: false, reason }, prior: check, now });
+        check.lastRun = iso(modified);
+      }
     }, now);
   }, { now: () => now, onRecovery: healed => recordLockRecovery(home, 'lock:heal', 'an abandoned repair lock', now, healed) });
 }

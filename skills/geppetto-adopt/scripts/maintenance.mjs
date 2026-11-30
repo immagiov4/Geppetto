@@ -11,6 +11,9 @@ import { learningCommand, executeLearning } from './learn-runner.mjs';
 import { credentialAssignment, redact } from './signal.mjs';
 import { memorySettings } from './memory-config.mjs';
 import { maintainMemory } from './memory-maintenance.mjs';
+import { finishJobCheck, jobCheckId, machinePath, recordLockRecovery, startJobCheck, updateHealth } from './health.mjs';
+import { withLocalLock } from './local-lock.mjs';
+
 export const maintenanceJobs = ['curate-skills', 'maintain-memory'];
 const maintenanceWrapper = home => resolve(home, '.geppetto/maintenance.vbs');
 const windowsAction = 'wscript.exe';
@@ -144,14 +147,14 @@ const job = ${JSON.stringify(maintenanceJobs)}.includes(process.argv[3]) ? proce
 const directory = ${JSON.stringify(resolve(home, '.geppetto'))};
 const credentialAssignment = ${credentialAssignment};
 ${redact.toString()}
-let outcome = 'success';
-if (job === 'maintain-memory') outcome = process.argv.includes('--dry-run') ? 'dry run' : 'exit=0';
+const dryRun = process.argv.includes('--dry-run');
+let outcome = job === 'maintain-memory' ? 'exit=0' : 'success';
 try {
   const scripts = resolve(await maintenanceSource(${JSON.stringify(source.path)}), 'skills/geppetto-adopt/scripts'); const { main } = await import(pathToFileURL(resolve(scripts, 'maintenance.mjs')).href);
   process.exitCode = (await main(process.argv.slice(2))) ?? 0;
   if (process.exitCode) outcome = 'failure exit=' + process.exitCode;
 } catch (error) { outcome = 'failure ' + redact(String(error?.message ?? error)).replace(/[\\r\\n]+/g, ' '); console.error(outcome); process.exitCode = 1; }
-finally { await mkdir(directory, { recursive: true }); await appendFile(resolve(directory, job + '.log'), new Date().toISOString() + ' ' + job + ' ' + outcome + '\\n'); }
+finally { await mkdir(directory, { recursive: true }); await appendFile(resolve(directory, job + '.log'), new Date().toISOString() + ' ' + job + ' ' + (dryRun ? 'dry run ' : '') + outcome + '\\n'); }
 `;
 }
 /** Refresh the fixed OS entrypoint while the installer holds the machine lock. */
@@ -273,15 +276,49 @@ export async function main(args) {
     }
     return maintainMemory({ home, job, template: await readFile(source, 'utf8') });
   }
-  for (const project of Object.keys(machine.projects ?? {})) if (!await exists(project)) { await writeFile(resolve(userHome(), `.geppetto/${args[1]}.log`), `${new Date().toISOString()} ${args[1]} skipped missing project ${redact(project)}\n`, { flag: 'a' }); delete machine.projects[project]; }
+  return args[2] === '--dry-run' ? curateSkills(machine, job, source, true) : runCuration(machine, job, source);
+}
+
+async function runCuration(machine, job, source) {
+  const home = userHome(), name = 'curate-skills', lock = machinePath(home, name + '.lock');
+  await rejectSymlinks(lock);
+  const exit = await withLocalLock(lock, async () => {
+    const started = Date.now(), runId = randomUUID();
+    const prior = await startJobCheck(home, name, job, runId, started);
+    const receipt = { runId, outcome: 'error', verified: false };
+    let failed = false;
+    try {
+      receipt.reports = await curateSkills(machine, job, source);
+      receipt.outcome = 'done';
+      receipt.verified = true;
+    } catch (error) {
+      failed = true;
+      receipt.reason = redact(error.message).replace(/\s+/g, ' ');
+    } finally {
+      const now = Date.now();
+      receipt.durationMs = now - started;
+      await updateHealth(home, checks => finishJobCheck(checks[jobCheckId(name)], {
+        state: failed ? 'broken' : 'ok', receipt, prior, now,
+      }), now);
+    }
+    if (failed) throw new Error(receipt.reason);
+    return 0;
+  }, { onRecovery: healed => recordLockRecovery(home, 'lock:maintenance', 'an abandoned maintenance lock', Date.now(), healed) });
+  return exit ?? 1;
+}
+
+async function curateSkills(machine, job, source, dryRun = false) {
+  const name = 'curate-skills';
+  for (const project of Object.keys(machine.projects ?? {})) if (!await exists(project)) { await writeFile(resolve(userHome(), `.geppetto/${name}.log`), `${new Date().toISOString()} ${name} skipped missing project ${redact(project)}\n`, { flag: 'a' }); delete machine.projects[project]; }
   for (const targets of Object.values(machine.projects ?? {})) for (const [target, source] of Object.entries(targets)) targets[target] = await maintenanceSource(source);
   const procedure = new URL('../../skill-learning-patterns/SKILL.md', import.meta.url);
   const projects = machine.projects ?? {};
   const roots = [...new Set([...Object.keys(projects), ...Object.values(projects).flatMap(Object.values)])];
-  if (args[2] === '--dry-run') { console.log(JSON.stringify({ job: args[1], host: job.host ?? 'codex', source: fileURLToPath(source), roots })); return 0; }
+  if (dryRun) { console.log(JSON.stringify({ job: name, host: job.host ?? 'codex', source: fileURLToPath(source), roots })); return 0; }
   const observedAt = Date.now();
-  const { learningAudit } = await import('./audit.mjs'); const reports = await Promise.all(Object.keys(machine.projects ?? {}).map(async project => ({ project, foundations: foundationReport(await jsonFile(resolve(project, '.geppetto/config.json'), {})), evidence: await learningAudit(project), metrics: await boundedMetricsAudit(project, { since: new Date(observedAt - weeklyWindowMs).toISOString(), now: observedAt }).catch(error => ({ status: 'unavailable', reason: error.message })), companions: await compileIntegrations(project) }))); const prompt = `${await readFile(procedure, 'utf8')}\n${await readFile(source, 'utf8')}`; const log = resolve(userHome(), `.geppetto/${args[1]}.log`);
-  if (!roots.length) await writeFile(log, 'No configured maintenance destination.\n', { flag: 'a' });
+  const { learningAudit } = await import('./audit.mjs'); const reports = await Promise.all(Object.keys(machine.projects ?? {}).map(async project => ({ project, foundations: foundationReport(await jsonFile(resolve(project, '.geppetto/config.json'), {})), evidence: await learningAudit(project), metrics: await boundedMetricsAudit(project, { since: new Date(observedAt - weeklyWindowMs).toISOString(), now: observedAt }).catch(error => ({ status: 'unavailable', reason: error.message })), companions: await compileIntegrations(project) }))); const prompt = `${await readFile(procedure, 'utf8')}\n${await readFile(source, 'utf8')}`; const log = resolve(userHome(), `.geppetto/${name}.log`);
+  if (!roots.length) throw new Error('No configured curation destination.');
+  const published = [];
   const output = await open(log, 'a');
   try {
     for (const cwd of roots) {
@@ -298,6 +335,7 @@ export async function main(args) {
         if (available) {
           const path = await publishWeeklyReport(cwd, metrics, { draft });
           await output.write('Weekly metrics report: ' + path + '\n');
+          published.push(path);
         }
       } finally {
         await disposeWeeklyDraft(draft);
@@ -306,5 +344,7 @@ export async function main(args) {
   } finally { await output.close(); }
   const failed = reports.filter(row => row.metrics?.status === 'unavailable');
   if (failed.length) throw new Error('Weekly metrics audit unavailable for ' + failed.length + ' project(s); previous reports were preserved.');
-  return 0; }
+  if (!published.length) throw new Error('Curation did not publish a weekly report.');
+  return published;
+}
 if (isMain(import.meta.url)) await cli(main);
