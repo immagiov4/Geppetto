@@ -6,6 +6,7 @@ Provider calls require screen.shareSource=true in the project configuration.
 import argparse
 import concurrent.futures
 from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 import socket
 import tempfile
 import threading
@@ -22,9 +23,12 @@ import sys
 import time
 import urllib.error
 import urllib.request
+from urllib.parse import urlencode
 
 VERSION = 'requirements-screen-v1'
 CONTEXT_TIMEOUT_SECONDS = 5
+INITIAL_SCREEN_SECONDS = 120
+CHECKPOINT_INTERVAL_SECONDS = 1
 SOURCE_SUFFIXES = set('.ts .tsx .js .jsx .mjs .cjs .py .rs .go .lua .sql .css .scss .sass .less .sh .ps1 .toml .yaml .yml .json .html .vue .svelte .c .cpp .h .hpp .java .kt .swift .rb .php .cs .fs .fsx .ex .exs .erl .hrl .hs .clj .cljs .dart .scala .r .jl .zig .nim .pl .pm .m .mm .cc .cxx .hh .hxx .s .asm .f .f90 .cmake .gradle .groovy .graphql .prisma .proto .tf .hcl .v .sv .vhd .ml .mli .elm .coffee .xml .ini .cfg .conf'.split())
 TEST_PARTS = {'test', 'tests', '__tests__', '__mocks__', 'e2e', 'fixtures', '__fixtures__', 'testdata'}
 QUESTION = ('Would this file behavior have to change or be re-checked for the request to be fully true for the user? '
@@ -104,36 +108,124 @@ def reserve_free_request():
         next_free_request = time.monotonic() + FREE_REQUEST_INTERVAL
 
 
-def api(endpoint, payload, retries=2):
+class ProviderAdmission:
+    def __init__(self, workers):
+        self.workers = workers
+        self.active = 0
+        self.resume_at = 0
+        self.condition = threading.Condition()
+
+    def enter(self):
+        with self.condition:
+            while True:
+                now = time.perf_counter()
+                delay = self.resume_at - now
+                if delay <= 0 and self.active < self.workers:
+                    self.active += 1
+                    return now
+                self.condition.wait(timeout=min(delay, threading.TIMEOUT_MAX) if delay > 0 else None)
+
+    def leave(self, admitted_at, retry_after=None):
+        with self.condition:
+            self.active -= 1
+            if retry_after is not None:
+                # Concurrent rejections from the same burst reduce the cap once.
+                if admitted_at >= self.resume_at:
+                    self.workers = max(1, self.workers // 2)
+                self.resume_at = max(self.resume_at, time.perf_counter() + retry_after)
+            self.condition.notify_all()
+
+
+def retry_delay(headers, attempt):
+    value = headers.get('Retry-After') if headers else None
+    if value:
+        try:
+            seconds = float(value)
+        except ValueError:
+            try:
+                date = parsedate_to_datetime(value)
+                if date.tzinfo is None:
+                    date = date.replace(tzinfo=timezone.utc)
+                seconds = date.timestamp() - time.time()
+            except (ValueError, OverflowError, TypeError):
+                seconds = None
+        if seconds is not None and math.isfinite(seconds):
+            return max(0, seconds)
+    return 2 ** attempt
+
+
+def api(endpoint, payload, retries=2, admission=None):
     key = os.environ.get('OPENROUTER_API_KEY')
     if not key:
         raise ValueError('Set OPENROUTER_API_KEY in the environment.')
     request = urllib.request.Request('https://openrouter.ai' + endpoint,
         data=json.dumps(payload).encode(), headers={'Authorization': 'Bearer ' + key, 'Content-Type': 'application/json'})
+    wait_seconds = request_seconds = 0.0
+    retry503s = rate_limits = 0
     for attempt in range(retries + 1):
+        waiting_since = time.perf_counter()
         if payload.get('model', '').endswith(':free'):
             reserve_free_request()
+        admitted_at = admission.enter() if admission else time.perf_counter()
+        wait_seconds += admitted_at - waiting_since
+        cooldown = None
+        rate_limit = retry = False
+        failure = None
         try:
             with urllib.request.urlopen(request, timeout=180) as response:
                 result = json.load(response)
-            break
+            if 'error' in result:
+                failure = RuntimeError('OpenRouter returned an error object')
         except urllib.error.HTTPError as error:
             status = error.code
+            retry = status in {429, 503} and attempt < retries
+            if status == 429:
+                rate_limit = True
+                rate_limits += 1
+                cooldown = retry_delay(error.headers, attempt)
+            if retry and status == 503:
+                retry503s += 1
+                cooldown = retry_delay(error.headers, attempt)
             error.close()
-            if status != 503 or attempt == retries:
+            if not retry:
                 # Keep credentials, provider bodies and source out of diagnostics.
                 failure = RuntimeError(f'OpenRouter HTTP {status}')
-                failure.retry503s = attempt
-                raise failure from None
-            time.sleep(2 ** attempt)
         except Exception as error:
-            error.retry503s = attempt
-            raise
-    if 'error' in result:
-        failure = RuntimeError('OpenRouter returned an error object')
-        failure.retry503s = attempt
-        raise failure
-    return {**result, 'retry503s': attempt}
+            failure = error
+        finally:
+            request_seconds += time.perf_counter() - admitted_at
+            if admission:
+                admission.leave(admitted_at, cooldown if rate_limit else None)
+        timing = {'queue_seconds': wait_seconds, 'provider_request_seconds': request_seconds, 'rate_limits': rate_limits, 'retry503s': retry503s}
+        if failure:
+            failure.transport = timing
+            failure.retry503s = retry503s
+            raise failure from None
+        if not retry:
+            return {**result, **timing, 'model_seconds': model_duration(key, result.get('id'))}
+        if cooldown is not None and not (admission and rate_limit):
+            paused = time.perf_counter()
+            time.sleep(cooldown)
+            wait_seconds += time.perf_counter() - paused
+
+
+def model_duration(key, generation_id):
+    if not isinstance(generation_id, str) or not generation_id.startswith('gen-'):
+        return None
+    # Decisions responses provide a generation ID; the timing is fetched without resending source.
+    request = urllib.request.Request('https://openrouter.ai/api/v1/generation?' + urlencode({'id': generation_id}),
+                                     headers={'Authorization': 'Bearer ' + key})
+    try:
+        with urllib.request.urlopen(request, timeout=CONTEXT_TIMEOUT_SECONDS) as response:
+            milliseconds = json.load(response)['data']['generation_time']
+    except urllib.error.HTTPError as error:
+        error.close()
+        return None
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+    if type(milliseconds) in {float, int} and math.isfinite(milliseconds) and milliseconds >= 0:
+        return milliseconds / 1000
+    return None
 
 
 def cache_key(mode, model, request, chunk):
@@ -158,19 +250,26 @@ def report_cost(response):
     return usage.get('cost') if isinstance(usage, dict) else None
 
 
-def score_chunk(mode, model, request, chunk, cache, retries=2):
+def transport_fields(response):
+    return {**{name: response.get(name, 0) for name in
+               ('queue_seconds', 'provider_request_seconds', 'rate_limits', 'retry503s')},
+            'model_seconds': response.get('model_seconds')}
+
+
+def score_chunk(mode, model, request, chunk, cache, retries=2, admission=None):
     dest = cache / (cache_key(mode, model, request, chunk) + '.json')
     if dest.exists():
         result = json.loads(dest.read_text(encoding='utf-8'))
         check_score(result['score'])
-        return {**result, 'cached': True, 'charged_usd': 0, 'retry503s': 0}
+        return {**result, 'cached': True, 'charged_usd': 0, 'retry503s': 0,
+                'queue_seconds': 0, 'provider_request_seconds': 0, 'rate_limits': 0, 'model_seconds': None}
     start = time.perf_counter()
     response = None
     try:
         if mode == 'decisions':
             response = api('/api/alpha/decisions', {'model': model, 'state': {'request': request, 'file': chunk},
                 'questions': {'relevant': {'type': 'noul', 'instructions': QUESTION},
-                              'reason': {'type': 'choice', 'instructions': 'Select the strongest behavioral connection between this file and the request.', 'criteria': REASONS}}}, retries=retries)
+                              'reason': {'type': 'choice', 'instructions': 'Select the strongest behavioral connection between this file and the request.', 'criteria': REASONS}}}, retries=retries, admission=admission)
             answer = response['answers']['relevant']
             if answer['type'] != 'noul' or response['answers']['reason']['type'] != 'choice':
                 raise ValueError('Unexpected decision answer type')
@@ -180,7 +279,7 @@ def score_chunk(mode, model, request, chunk, cache, retries=2):
             response = api('/api/v1/chat/completions', {'model': model, 'temperature': 0,
                 'messages': [{'role': 'system', 'content': QUESTION + ' Return JSON with score (0..1) and reason (one concise sentence).'},
                              {'role': 'user', 'content': json.dumps({'request': request, 'file': chunk})}],
-                'response_format': {'type': 'json_object'}, 'max_tokens': 180}, retries=retries)
+                'response_format': {'type': 'json_object'}, 'max_tokens': 180}, retries=retries, admission=admission)
             answer = json.loads(response['choices'][0]['message']['content'])
             score, reason = check_score(answer['score']), answer['reason']
             if not isinstance(reason, str) or not reason.strip():
@@ -190,7 +289,8 @@ def score_chunk(mode, model, request, chunk, cache, retries=2):
         if cost is not None and (isinstance(cost, bool) or not isinstance(cost, (int, float)) or not math.isfinite(cost) or cost < 0):
             raise ValueError('Invalid reported usage.cost')
         result = {'path': chunk['path'], 'line': chunk['line'], 'offset': chunk['offset'], 'score': score,
-                  'reason': reason, 'model': response.get('model'), 'cost_usd': cost, 'seconds': time.perf_counter() - start, 'retry503s': response.get('retry503s', 0)}
+                  'reason': reason, 'model': response.get('model'), 'cost_usd': cost, 'seconds': time.perf_counter() - start,
+                  **transport_fields(response)}
         temp = dest.with_suffix('.tmp')
         temp.write_text(json.dumps(result), encoding='utf-8')
         temp.replace(dest)
@@ -200,7 +300,7 @@ def score_chunk(mode, model, request, chunk, cache, retries=2):
         known = isinstance(reported, (int, float)) and not isinstance(reported, bool) and math.isfinite(reported) and reported >= 0
         detail = str(error) if isinstance(error, RuntimeError) else type(error).__name__
         failure = ScoringFailure(detail, reported if known else None)
-        failure.retry503s = response.get('retry503s', 0) if isinstance(response, dict) else getattr(error, 'retry503s', 0)
+        failure.transport = transport_fields(response if isinstance(response, dict) else getattr(error, 'transport', {}))
         raise failure from None
 
 
@@ -260,7 +360,7 @@ def save_json(path, value):
         Path(temporary.name).unlink(missing_ok=True)
 
 
-DECIDER_MODEL = re.compile(r'^perplexity/pplx-decider-v(\d+(?:\.\d+)*)(?:-\d{8})?(:free)?$')
+DECIDER_MODEL = re.compile(r'^perplexity/pplx-decider-v(\d+(?:\.\d+)*)(?:-\d{8})?$')
 UTC_DAY_SECONDS = 86400
 CATALOG_ROUTE = 'https://openrouter.ai/api/v1/models?endpoints=%2Fapi%2Falpha%2Fdecisions'
 
@@ -268,6 +368,10 @@ CATALOG_ROUTE = 'https://openrouter.ai/api/v1/models?endpoints=%2Fapi%2Falpha%2F
 def decisions_catalog():
     with urllib.request.urlopen(CATALOG_ROUTE, timeout=15) as response:
         return json.load(response)['data']
+
+
+class NoPaidDecider(LookupError):
+    pass
 
 
 def latest_decider(home):
@@ -285,9 +389,9 @@ def latest_decider(home):
         match = DECIDER_MODEL.fullmatch(model) if isinstance(model, str) else None
         if match:
             version = tuple(int(part) for part in match[1].split('.'))
-            models.append((version, row.get('created') or 0, bool(match[2]), model))
+            models.append((version, row.get('created') or 0, model))
     if not models:
-        raise RuntimeError('No Perplexity Decider was listed by OpenRouter.')
+        raise NoPaidDecider('No paid Perplexity Decider was listed by OpenRouter.')
     model = max(models)[-1]
     save_json(cache, {'day': day, 'model': model})
     return model
@@ -337,7 +441,12 @@ def record_screen(repo, args, run, status, result, started):
              'revision': result.get('revision') or getattr(args, '_revision', None), 'worktree': str(repo), 'mode': args.mode, 'model': result.get('model'), 'servedModels': result.get('served_models'),
              'reason': result.get('reason'), 'stage': getattr(args, '_stage', 'config'), 'fileCount': result.get('file_count'),
              'completedChunks': result.get('completed_chunks'), 'chargedUsd': result.get('charged_usd'),
-             'elapsedMs': round((time.perf_counter() - started) * 1000)}
+             'elapsedMs': round((time.perf_counter() - started) * 1000),
+             'budgetSeconds': result.get('budget_seconds'), 'calibrationChunksPerSecond': result.get('calibration_chunks_per_second'),
+             'queueSeconds': result.get('queue_seconds'), 'providerRequestSeconds': result.get('provider_request_seconds'),
+             'modelSeconds': result.get('model_seconds'), 'modelTimedChunks': result.get('model_timed_chunks'),
+             'rateLimits': result.get('rate_limits'), 'workers': result.get('workers'),
+             'budgetReason': result.get('budget_reason')}
     with os.fdopen(os.open(args._receipt_log, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600), 'ab') as log:
         log.write((json.dumps(event, separators=(',', ':')) + '\n').encode('utf-8'))
 
@@ -356,19 +465,36 @@ def run(args):
         return context_failure(error)
     started = time.perf_counter()
     args._stage = 'config'
-    identity = uuid.uuid4().hex
     try:
         code = run_screen(args)
         path = Path(args.output)
         result = json.loads(path.read_text(encoding='utf-8'))
     except Exception as error:
-        record_screen(repo, args, identity, 'failed', {'reason': type(error).__name__}, started)
-        print(json.dumps({'screenRun': identity, 'status': 'failed', 'reason': type(error).__name__}))
-        return 1
-    status = 'skipped' if result.get('skipped') else 'completed' if code == 0 else 'partial'
+        reason = str(error) if isinstance(error, NoPaidDecider) else type(error).__name__
+        result = {'complete': False, 'reason': reason}
+        status, code = 'failed', 1
+    else:
+        status = 'skipped' if result.get('skipped') else 'completed' if code == 0 else 'partial'
+
+    if getattr(args, 'screen_worker', False):
+        # The supervisor alone writes receipts, including when termination races with exit.
+        if status == 'failed':
+            save_json(Path(args.output), result)
+        checkpoint = Path(args.checkpoint)
+        progress = json.loads(checkpoint.read_text(encoding='utf-8')) if checkpoint.exists() else {}
+        save_json(checkpoint, {**progress, 'finished': True, 'stage': args._stage, 'status': status})
+        return code
+    return finish_screen(repo, args, status, result, started, code)
+
+
+def finish_screen(repo, args, status, result, started, code):
+    identity = uuid.uuid4().hex
     record_screen(repo, args, identity, status, result, started)
-    save_json(path, {**result, 'screenRun': identity})
-    print(json.dumps({'screenRun': identity, 'status': status}))
+    if status == 'failed':
+        print(json.dumps({'screenRun': identity, 'status': status, 'reason': result['reason']}))
+    else:
+        save_json(Path(args.output), {**result, 'screenRun': identity})
+        print(json.dumps({'screenRun': identity, 'status': status}))
     return code
 
 
@@ -420,26 +546,103 @@ def run_screen(args):
             hits = [term for term in terms if term in (chunk['path'] + '\n' + chunk['source']).lower()]
             rows.append({'path': chunk['path'], 'line': chunk['line'], 'score': len(hits) / max(1, len(terms)), 'reason': ', '.join(hits), 'cost_usd': 0, 'charged_usd': 0})
     else:
-        with concurrent.futures.ThreadPoolExecutor(max_workers=args.workers) as pool:
-            futures = {pool.submit(score_chunk, args.mode, args.model, request, chunk, cache, args.retries): chunk for chunk in chunks}
-            for index, future in enumerate(concurrent.futures.as_completed(futures), 1):
-                try:
-                    rows.append(future.result())
-                except Exception as error:
-                    errors.append({'path': futures[future]['path'], 'offset': futures[future]['offset'], 'error': str(error) if isinstance(error, (ValueError, RuntimeError)) else type(error).__name__, 'charged_usd': getattr(error, 'charged_usd', None), 'retry503s': getattr(error, 'retry503s', 0)})
-                if index % 100 == 0:
-                    print(json.dumps({'completed': index, 'total': len(chunks), 'errors': len(errors)}), flush=True)
+        budget = screen_provider(args, request, chunks, cache, rows, errors, start,
+                                 {'revision': revision, 'file_count': len(files), 'chunk_count': len(chunks)})
     result = {'revision': revision, 'mode': args.mode, 'model': args.model if args.mode != 'grep' else None,
-              'file_count': len(files), 'chunk_count': len(chunks), 'completed_chunks': len(rows), 'errors': errors,
-              'served_models': sorted({row['model'] for row in rows if isinstance(row.get('model'), str)}),
+              'file_count': len(files), 'chunk_count': len(chunks), 'errors': errors,
               'complete': len(rows) == len(chunks), 'wall_seconds': time.perf_counter() - start,
-              'charged_usd': sum(row.get('charged_usd') or 0 for row in rows) + sum(error['charged_usd'] or 0 for error in errors),
-              'unknown_charge_errors': sum(row.get('charged_usd') is None for row in [*rows, *errors]) + sum(row.get('retry503s', 0) for row in [*rows, *errors]),
               'uncached_equivalent_usd': sum(row['cost_usd'] or 0 for row in rows),
-              'cached_chunks': sum(row.get('cached', False) for row in rows), 'ranking': rank(rows)}
-    output.write_text(json.dumps(result, indent=2), encoding='utf-8')
+              'cached_chunks': sum(row.get('cached', False) for row in rows), 'ranking': rank(rows),
+              **progress_totals(rows, errors)}
+    if args.mode != 'grep':
+        result.update(budget)
+    if not result['complete']:
+        result['reason'] = 'Provider or cache errors left chunks unscored. See errors.'
+    save_json(output, result)
     print(json.dumps({key: val for key, val in result.items() if key not in {'ranking', 'errors'}}), flush=True)
     return 0 if result['complete'] else 1
+
+
+def progress_totals(rows, errors):
+    all_results = [*rows, *errors]
+    model_times = [row['model_seconds'] for row in all_results if row.get('model_seconds') is not None]
+    return {
+        'completed_chunks': len(rows),
+        'served_models': sorted({row['model'] for row in rows if isinstance(row.get('model'), str)}),
+        'charged_usd': sum(row.get('charged_usd') or 0 for row in all_results),
+        'unknown_charge_errors': sum(row.get('charged_usd') is None for row in all_results)
+                                 + sum(row.get('retry503s', 0) for row in all_results),
+        'queue_seconds': sum(row.get('queue_seconds', 0) for row in all_results),
+        'provider_request_seconds': sum(row.get('provider_request_seconds', 0) for row in all_results),
+        'rate_limits': sum(row.get('rate_limits', 0) for row in all_results),
+        'model_seconds': sum(model_times) if model_times else None,
+        'model_timed_chunks': len(model_times),
+    }
+
+
+def screen_provider(args, request, chunks, cache, rows, errors, start, inventory_fields):
+    admission = ProviderAdmission(args.workers)
+    explicit_timeout = getattr(args, 'timeout_seconds', None)
+    budget = {'budget_seconds': explicit_timeout or INITIAL_SCREEN_SECONDS,
+              'calibration_chunks_per_second': None}
+    checkpoint_path = getattr(args, 'checkpoint', None)
+
+    def checkpoint():
+        if checkpoint_path:
+            save_json(Path(checkpoint_path), {
+                **inventory_fields, **budget, **progress_totals(rows, errors),
+                'model': args.model, 'workers': admission.workers,
+            })
+
+    def score_batch(pool, batch):
+        checkpoint_at = time.perf_counter() + CHECKPOINT_INTERVAL_SECONDS
+        futures = {pool.submit(score_chunk, args.mode, args.model, request, chunk,
+                               cache, args.retries, admission): chunk for chunk in batch}
+        for future in concurrent.futures.as_completed(futures):
+            chunk = futures[future]
+            try:
+                rows.append(future.result())
+            except Exception as error:
+                detail = str(error) if isinstance(error, (ValueError, RuntimeError)) else type(error).__name__
+                errors.append({'path': chunk['path'], 'offset': chunk['offset'], 'error': detail,
+                               'charged_usd': getattr(error, 'charged_usd', None),
+                               **transport_fields(getattr(error, 'transport', {}))})
+            completed = len(rows) + len(errors)
+            if completed % 100 == 0:
+                print(json.dumps({'completed': completed, 'total': len(chunks), 'errors': len(errors)}), flush=True)
+            now = time.perf_counter()
+            if now >= checkpoint_at:
+                checkpoint()
+                checkpoint_at = now + CHECKPOINT_INTERVAL_SECONDS
+
+    # Calibrate with real cache misses, starting with the largest windows.
+    # Every chunk, including cache hits and the calibration wave, is scored once.
+    cached, pending = [], []
+    for chunk in chunks:
+        if (cache / (cache_key(args.mode, args.model, request, chunk) + '.json')).exists():
+            cached.append(chunk)
+        else:
+            pending.append(chunk)
+    pending.sort(key=lambda chunk: len(chunk['source']), reverse=True)
+    sample = pending[:args.workers]
+    remainder = pending[len(sample):]
+    checkpoint()
+    with concurrent.futures.ThreadPoolExecutor(max_workers=args.workers) as pool:
+        sample_started = time.perf_counter()
+        score_batch(pool, sample)
+        sample_seconds = time.perf_counter() - sample_started
+        completed = sum(not row.get('cached') for row in rows)
+        if completed and sample_seconds > 0:
+            rate = completed / sample_seconds
+            budget['calibration_chunks_per_second'] = rate
+            # One measured wave is reserved for the final wave's latency.
+            estimate = time.perf_counter() - start + len(remainder) / rate + sample_seconds
+            budget['estimated_seconds'] = estimate
+            if explicit_timeout is None:
+                budget['budget_seconds'] = max(INITIAL_SCREEN_SECONDS, math.ceil(estimate))
+        checkpoint()
+        score_batch(pool, remainder + cached)
+    return {**budget, 'workers': admission.workers}
 
 
 def stop_worker(process):
@@ -465,20 +668,48 @@ def supervised_screen(args, argv):
         prepare_receipt(repo, args)
     except (OSError, ValueError, KeyError, RuntimeError, subprocess.SubprocessError) as error:
         return context_failure(error)
-    child_args = [sys.executable, '-B', str(Path(__file__).resolve()), *argv, '--screen-worker',
-                  '--ref', args._revision, '--receipt-log', str(args._receipt_log)]
-    if args.turn:
-        child_args += ['--turn', args.turn]
-    # A process boundary also stops workers stuck in transport threads.
-    started = time.perf_counter()
-    process = subprocess.Popen(child_args, start_new_session=os.name != 'nt',
-                               creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
-    try:
-        return process.wait(timeout=max(0, started + args.timeout_seconds - time.perf_counter()))
-    except subprocess.TimeoutExpired:
-        stop_worker(process)
-        receipt = {'screenRun': uuid.uuid4().hex, 'complete': False, 'status': 'timed-out',
-                   'reason': 'screen timed out', 'revision': args._revision}
+    with tempfile.TemporaryDirectory(prefix='geppetto-screen-') as temp:
+        checkpoint = Path(temp) / 'progress.json'
+        child_args = [sys.executable, '-B', str(Path(__file__).resolve()), *argv, '--screen-worker',
+                      '--ref', args._revision, '--receipt-log', str(args._receipt_log),
+                      '--checkpoint', str(checkpoint)]
+        if args.turn:
+            child_args += ['--turn', args.turn]
+        # A process boundary also stops workers stuck in transport threads.
+        started = time.perf_counter()
+        process = subprocess.Popen(child_args, start_new_session=os.name != 'nt',
+                                   creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
+        progress = {}
+        try:
+            while True:
+                if checkpoint.exists():
+                    progress = json.loads(checkpoint.read_text(encoding='utf-8'))
+                budget = args.timeout_seconds or progress.get('budget_seconds', INITIAL_SCREEN_SECONDS)
+                remaining = started + budget - time.perf_counter()
+                try:
+                    code = process.wait(timeout=max(0, min(remaining, CHECKPOINT_INTERVAL_SECONDS)))
+                    state = json.loads(checkpoint.read_text(encoding='utf-8')) if checkpoint.exists() else {}
+                    args._stage = state.get('stage', 'worker')
+                    if state.get('finished'):
+                        result = json.loads(Path(args.output).read_text(encoding='utf-8'))
+                        return finish_screen(repo, args, state['status'], result, started, code)
+                    return finish_screen(repo, args, 'failed', {'reason': 'Screen worker exited without a result.'}, started, 1)
+                except subprocess.TimeoutExpired:
+                    if remaining <= 0:
+                        break
+        finally:
+            if process.poll() is None:
+                stop_worker(process)
+        if checkpoint.exists():
+            progress = json.loads(checkpoint.read_text(encoding='utf-8'))
+        reason = 'The explicit wall-clock limit expired.' if args.timeout_seconds else (
+            'The throughput-sized wall-clock budget expired.' if progress.get('calibration_chunks_per_second')
+            else 'The initial wall-clock budget expired before throughput could be measured.')
+        progress.pop('finished', None)
+        progress.pop('stage', None)
+        receipt = {**progress, 'screenRun': uuid.uuid4().hex, 'complete': False, 'status': 'timed-out',
+                   'reason': 'screen timed out', 'budget_reason': reason, 'revision': args._revision, 'budget_seconds': budget,
+                   'wall_seconds': time.perf_counter() - started}
         args._stage = 'timeout'
         record_screen(repo, args, receipt['screenRun'], receipt['status'], receipt, started)
         save_json(Path(args.output), receipt)
@@ -502,11 +733,12 @@ def main(argv=None, *, supervise=True):
     parser.add_argument('--mode', choices=['decisions', 'chat', 'grep'], default='decisions')
     parser.add_argument('--model', default='')
     parser.add_argument('--workers', type=int, default=24, help='Transport parallelism; lower when the provider rejects admission.')
-    parser.add_argument('--retries', type=int, default=2, help='Additional transport attempts for HTTP 503 only; use zero for a single attempt.')
+    parser.add_argument('--retries', type=int, default=2, help='Additional transport attempts for HTTP 429 and 503; use zero for a single attempt.')
     parser.add_argument('--chunk-chars', type=int, default=24000, help='Full-coverage character windows, sized below candidate context limits.')
-    parser.add_argument('--timeout-seconds', type=float, default=120, help='Wall-clock budget for a semantic screen.')
+    parser.add_argument('--timeout-seconds', type=float, help='Hard wall-clock limit. By default, size the budget from measured throughput.')
     parser.add_argument('--screen-worker', action='store_true', help=argparse.SUPPRESS)
     parser.add_argument('--receipt-log', help=argparse.SUPPRESS)
+    parser.add_argument('--checkpoint', help=argparse.SUPPRESS)
     argv = sys.argv[1:] if argv is None else argv
     args = parser.parse_args(argv)
     if args.share_source:
@@ -520,9 +752,9 @@ def main(argv=None, *, supervise=True):
         parser.error('Supply --request-file, --output, --cache and --mode for screening.')
     if args.workers < 1 or args.chunk_chars < 1 or args.retries < 0 or (args.mode == 'chat' and not args.inventory_only and not args.model):
         parser.error('Use positive workers/chunk size, nonnegative retries and supply --model for chat mode.')
-    if not math.isfinite(args.timeout_seconds) or args.timeout_seconds <= 0:
+    if args.timeout_seconds is not None and (not math.isfinite(args.timeout_seconds) or args.timeout_seconds <= 0):
         parser.error('--timeout-seconds must be positive and finite.')
-    if args.screen_worker and not args.receipt_log:
+    if args.screen_worker and not (args.receipt_log and args.checkpoint):
         parser.error('Screen workers require a resolved receipt destination.')
     if supervise and not (args.screen_worker or args.inventory_only or args.mode == 'grep'):
         return supervised_screen(args, argv)

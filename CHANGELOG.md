@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.29.6
+
+- Use the newest paid standard Decider for repository-wide semantic screening. Respect rate limits and size the default deadline from the observed throughput.
+- Record the deadline, admission waits, provider timings and reported charges in screening receipts.
+
 ## 0.29.5
 
 - Divide the Windows Node 24 pull-request tests between two jobs. Main and version tags run the full Windows and Linux matrix, and each job reports its result even when another fails.
