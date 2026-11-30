@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.32.1
+
+- Compute weekly companion inventories without replacing the active session’s shared companion file.
+
 ## 0.32.0
 
 - Run weekly proposals in the host OS sandbox with the project's pinned Node and Bun.
