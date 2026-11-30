@@ -45,7 +45,7 @@ def before_turn(session_id='', turn_id='', parent_session_id='', **_):
     if not session_id or parent_session_id or session_id in _CHILD_SESSIONS:
         return None
     result = _run({'phase': 'begin', 'session_id': session_id, 'turn_id': turn_id})
-    if turn_id and result['turnChecks']:
+    if turn_id:
         with _LOCK:
             _TURN_SESSIONS[turn_id] = session_id
     parts = [part for part in (result['memory'], result['turnChecks'], _reminder(result['learning'])) if part]

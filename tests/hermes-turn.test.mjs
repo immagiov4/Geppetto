@@ -5,6 +5,30 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { execFileSync } from 'node:child_process';
 
+test('Hermes finishes a requirements-only turn under the entry session after rotation', () => {
+  const directory = mkdtempSync(join(tmpdir(), 'hermes-entry-'));
+  try {
+    const plugin = join(directory, 'plugin');
+    cpSync('skills/geppetto-adopt/assets/templates/hooks/hermes', plugin, { recursive: true });
+    writeFileSync(join(plugin, 'settings.json'), '{}');
+    execFileSync('python', ['-B', '-c', `
+import runpy, sys
+hooks = runpy.run_path(sys.argv[1])
+observed = []
+def bridge(event):
+    observed.append(event)
+    return {'memory': '', 'turnChecks': '', 'learning': ''}
+hooks['before_turn'].__globals__['_run'] = bridge
+assert hooks['before_turn'](session_id='entry', turn_id='turn') is None
+hooks['after_turn'](session_id='rotated', turn_id='turn')
+assert observed == [
+    {'phase': 'begin', 'session_id': 'entry', 'turn_id': 'turn'},
+    {'phase': 'finish', 'session_id': 'entry', 'turn_id': 'turn'},
+], observed
+`, join(plugin, '__init__.py')], { windowsHide: true });
+  } finally { rmSync(directory, { recursive: true, force: true }); }
+});
+
 test('Hermes requests positive-only decisions on entry and records direct turns on exit', () => {
   const directory = mkdtempSync(join(tmpdir(), 'hermes-turn-'));
   try {
