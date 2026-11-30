@@ -463,7 +463,7 @@ async function scopedDiffDigest(root, args, paths, totalPaths, suffix) {
   if (configured.status !== 0 && configured.status !== 1) throw new Error('Git attributes configuration could not be read.');
   const globalPath = configured.status === 0 ? configured.stdout.slice(0, -1)
     : resolve(process.env.XDG_CONFIG_HOME || resolve(process.env.HOME || userHome(), '.config'), 'git/attributes');
-  const existing = globalPath ? await readFile(resolve(root, globalPath)).catch(error => {
+  const existing = globalPath ? await readFile(resolve(root, globalPath), { signal: commandSignal() }).catch(error => {
     if (error.code === 'ENOENT' || error.code === 'ENOTDIR') return Buffer.alloc(0);
     throw error;
   }) : Buffer.alloc(0);
@@ -476,8 +476,17 @@ async function scopedDiffDigest(root, args, paths, totalPaths, suffix) {
   const directory = await mkdtemp(resolve(tmpdir(), 'geppetto-review-'));
   const attributes = resolve(directory, 'attributes');
   try {
-    await writeFile(attributes, Buffer.concat([existing, Buffer.from('\n' + selected.map(path => attributeRule(path, attribute)).join(''))]));
-    return await diffDigest(root, ['--no-literal-pathspecs', '-c', 'core.attributesFile=' + attributes, ...reviewPatch, ...args, '--', pathspec], suffix);
+    const rules = Buffer.from('\n' + selected.map(path => attributeRule(path, attribute)).join(''));
+    await writeFile(attributes, Buffer.concat([existing, rules]), { signal: commandSignal() });
+    const config = ['--no-literal-pathspecs', '-c', 'core.attributesFile=' + attributes];
+    const comparison = [...args, '--', pathspec];
+    // Attribute matching follows Git's checkout settings, including case folding.
+    const matched = gitOutput(root, [...config, 'diff', '--name-only', '--no-renames', '--relative', '-z', ...comparison], { trim: false })
+      .split('\0').filter(Boolean);
+    if (matched.length !== paths.length || !matched.every(path => allowed.has(path))) {
+      throw new Error('Git attributes did not select the expected review paths.');
+    }
+    return await diffDigest(root, [...config, ...reviewPatch, ...comparison], suffix);
   } finally { await rm(directory, { recursive: true, force: true }); }
 }
 /** Only hashes leave this function: line fingerprints permit later comparisons without retaining source. */
