@@ -6,6 +6,7 @@ import threading
 
 _CTX = None
 _CHILD_SESSIONS = set()
+_TURN_SESSIONS = {}
 
 _SETTINGS = json.loads(Path(__file__).with_name('settings.json').read_text(encoding='utf-8'))
 _LOCK = threading.RLock()
@@ -44,6 +45,9 @@ def before_turn(session_id='', turn_id='', parent_session_id='', **_):
     if not session_id or parent_session_id or session_id in _CHILD_SESSIONS:
         return None
     result = _run({'phase': 'begin', 'session_id': session_id, 'turn_id': turn_id})
+    if turn_id and result['turnChecks']:
+        with _LOCK:
+            _TURN_SESSIONS[turn_id] = session_id
     parts = [part for part in (result['memory'], result['turnChecks'], _reminder(result['learning'])) if part]
     return {'context': '\n\n'.join(parts)} if parts else None
 
@@ -72,8 +76,11 @@ def after_tool(result=None, session_id='', turn_id='', tool_call_id='', duration
 
 
 def after_turn(session_id='', turn_id='', **_):
-    if session_id and turn_id and session_id not in _CHILD_SESSIONS:
-        _run({'phase': 'finish', 'session_id': session_id, 'turn_id': turn_id})
+    with _LOCK:
+        # Hermes retains the turn ID when it rotates the session during inference.
+        begin_session = _TURN_SESSIONS.pop(turn_id, None)
+        if begin_session:
+            _run({'phase': 'finish', 'session_id': begin_session, 'turn_id': turn_id})
 
 
 def register(ctx):

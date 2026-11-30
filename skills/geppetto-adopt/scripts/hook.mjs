@@ -774,7 +774,7 @@ async function completionEvent(event, reviewArchive, home) {
       }
     }
   }
-  if (kind === 'UserPromptSubmit') return hermes ? { turnChecks: hermesTurnPrompt(event, turnPolicy(turnConfig)) } : {};
+  if (kind === 'UserPromptSubmit') return hermes ? { turnChecks: hermesTurnPrompt(event, turnPolicy(turnConfig), state) } : {};
   if (kind === 'Stop') { const staged = currentDecision(await jsonFile(decisionPath(root, event.session_id, state.turn), null)); const learning = await learningGate(root, state, statePath, hermes ? { ...event, stop_hook_active: true } : event, staged, home); if (learning.decision) return learning; }
   if (['PreToolUse', 'PostToolUse'].includes(kind)) return editingEvent(root, state, statePath, event, turnPolicy(turnConfig));
   if (kind !== 'Stop') return {};
@@ -836,11 +836,12 @@ function queueHealthRepair(home) {
   child.on('error', () => {});
   child.unref();
 }
-function hermesTurnPrompt(event, { checks }) {
+function hermesTurnPrompt(event, { checks }, state) {
   const semantic = checks.filter(({ id }) => id === 'feedback' || id === 'frustration');
   if (!semantic.length) return '';
   const schema = Object.fromEntries(checks.map(({ id }) => [id, { [decisionFields(id)[0]]: false }]));
-  return `Geppetto turn checks: evaluate the current user message in context. Plain steering is not feedback or frustration; if neither applies, do not record anything. If either applies, apply the relevant skill and record the decision before answering, even on a direct reply. From ${event.cwd}, run ${recordCommand(event.session_id, event.turn_id)}. Minimal schema: ${JSON.stringify(schema)}. Set userCorrection true only when this message corrects preceding work. Close frustration before answering by recording a learning outcome (lesson, covered, one-off, or blocked) with its concrete reason and applicable path/key.\n${semantic.map(({ id, question, skill }) => `${id}: ${question} If true, use $${skill} and supply ${decisionFields(id).slice(1).join(' and ')}.`).join('\n')}`;
+  const lesson = state.learningFiles ? 'Use lesson only for a verified edit to a shared owner. ' : state.memoryLearningFiles ? 'Use lesson only for a verified edit in the configured Git memory repository. ' : 'This profile has no verifiable lesson owner; do not use lesson. ';
+  return `Geppetto turn checks: evaluate the current user message in context. Plain steering is not feedback or frustration; if neither applies, do not record anything. If either applies, apply the relevant skill and record the decision before answering, even on a direct reply. From ${event.cwd}, run ${recordCommand(event.session_id, event.turn_id)}. Minimal schema: ${JSON.stringify(schema)}. Set userCorrection true only when this message corrects preceding work. For a substantive correction, even when calm, use $geppetto-learn to check for reusable prevention. For frustration, close the episode before answering. ${lesson}Other outcomes are covered (existing rule path), one-off (concrete reason), or blocked (owner path, reason and signal key). Record the outcome in this same turn with the command above and a JSON payload such as {"learning":{"outcome":"one-off","reason":"<specific reason>"}}.\n${semantic.map(({ id, question, skill }) => `${id}: ${question} If true, use $${skill} and supply ${decisionFields(id).slice(1).join(' and ')}.`).join('\n')}`;
 }
 
 async function dispatch(event, { runCommand = run, now = Date.now, home, codexHome = nativeReviewHome(), queueHealthRepair: queueRepair = queueHealthRepair } = {}) {

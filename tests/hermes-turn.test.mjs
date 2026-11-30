@@ -18,6 +18,8 @@ test('Hermes requests positive-only decisions on entry and records direct turns 
     const bridge = (phase, turn_id, session_id = 'a') => JSON.parse(execFileSync(process.execPath, [join(plugin, 'bridge.mjs')], { cwd: root, input: JSON.stringify({ phase, turn_id, session_id }) }));
     const context = bridge('begin', 'correction').turnChecks;
     assert.match(context ?? '', /Plain steering/);
+    assert.match(context, /correction.*geppetto-learn/i);
+    assert.match(context, /no verifiable lesson owner/i);
     assert.match(context, /--record-turn.*--session "a" --turn "correction"/);
     const record = input => execFileSync(process.execPath, [join(scripts, 'hook.mjs'), '--record-turn', JSON.stringify(input), '--session', 'a', '--turn', 'correction'], { cwd: root });
     record({ requirements: { changes: false }, feedback: { applies: true, on: 'Wrong count', action: 'Correct the count' }, frustration: { applies: true, cause: 'Repeated wrong count', prevention: 'Check the tally' }, userCorrection: true });
