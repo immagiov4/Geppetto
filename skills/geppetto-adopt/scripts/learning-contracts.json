@@ -59,9 +59,12 @@
             "minimumImprovement": { "type": "number", "exclusiveMinimum": 0 },
             "evidence": { "type": "string" },
             "procedure": { "type": "string" },
-            "decisionRule": { "type": "string" }
+            "decisionRule": { "type": "string" },
+            "estimateEvidence": { "type": "string" },
+            "estimatedMs": { "type": "integer", "minimum": 1 },
+            "marginMs": { "type": "integer", "minimum": 1 }
           },
-          "required": ["kind", "title", "benefit", "minimumImprovement", "evidence", "procedure", "decisionRule"],
+          "required": ["kind", "title", "benefit", "minimumImprovement", "evidence", "procedure", "decisionRule", "estimateEvidence", "estimatedMs", "marginMs"],
           "additionalProperties": false
         }
       }

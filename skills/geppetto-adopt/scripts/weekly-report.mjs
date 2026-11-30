@@ -10,7 +10,8 @@ export const weeklyWindowMs = 14 * dayMs;
 const staleAfterMs = 8 * dayMs;
 const reportName = /^\d{4}-\d{2}-\d{2}(?:T\d{2}-\d{2}-\d{2}-\d{3}Z)?\.md$/;
 const reportsFolder = 'weekly-metrics';
-const proposalTextFields = ['kind', 'title', 'benefit', 'evidence', 'procedure', 'decisionRule'];
+const proposalTextFields = ['kind', 'title', 'benefit', 'evidence', 'procedure', 'decisionRule', 'estimateEvidence'];
+const positiveMilliseconds = value => Number.isSafeInteger(value) && value > 0;
 
 export function isWeeklyReport(root, path) {
   if (basename(dirname(path)).toLowerCase() !== reportsFolder || !reportName.test(basename(path))) return false;
@@ -61,13 +62,16 @@ export async function newWeeklyDraft(root) {
 
 export async function writeWeeklyProposals(draft, proposals) {
   if (!Array.isArray(proposals) || proposals.length > 2 ||
-      proposals.some(proposal => !proposal || Object.keys(proposal).length !== proposalTextFields.length + 1 ||
+      proposals.some(proposal => !proposal || Object.keys(proposal).length !== proposalTextFields.length + 3 ||
         !['fix', 'experiment'].includes(proposal.kind) || !['time', 'space', 'errors'].includes(proposal.benefit) ||
         !Number.isFinite(proposal.minimumImprovement) || proposal.minimumImprovement <= 0 ||
+        !positiveMilliseconds(proposal.estimatedMs) || !positiveMilliseconds(proposal.marginMs) ||
+        !positiveMilliseconds(proposal.estimatedMs + proposal.marginMs) ||
         !proposalTextFields.every(key => typeof proposal[key] === 'string' && proposal[key].trim()))) {
-    throw new UsageError('Propose zero to two fixes or experiments with a practical benefit, evidence, procedure and a fixed decision rule.');
+    throw new UsageError('Propose zero to two fixes or experiments with a practical benefit, evidence, procedure, fixed decision rule and a measured duration estimate and margin.');
   }
   await atomicJson(draft, proposals.map(proposal => ({ minimumImprovement: proposal.minimumImprovement,
+    estimatedMs: proposal.estimatedMs, marginMs: proposal.marginMs,
     ...Object.fromEntries(proposalTextFields.map(key => [key, redact(proposal[key].trim())])) })));
 }
 
@@ -82,11 +86,11 @@ const title = text => String(text).replaceAll(/[\r\n]+/g, ' ').replaceAll('|', '
 const shown = (value, unit = '') => Number.isFinite(value) ? '' + value + unit : 'unknown';
 
 export function weeklyOutcomeLine(outcome) {
-  const { status, project, title: subject, benefit, before, after, reason, pr } = outcome;
+  const { status, project, title: subject, benefit, before, after, reason, pr, branch } = outcome;
   const unit = { time: 'ms', space: 'bytes', errors: 'errors' }[benefit];
   const adopted = status === 'adopted' || status === 'proposed';
   const detail = adopted ? `−${+(before - after).toPrecision(4)} ${unit}` : title(reason).slice(0, 180);
-  return `Geppetto weekly: ${status} ${title(subject)} (${title(project)}, ${detail})${pr ? ', ' + title(pr) : ''}`;
+  return `Geppetto weekly: ${status} ${title(subject)} (${title(project)}, ${detail})${pr || branch ? ', ' + title(pr ?? branch) : ''}`;
 }
 
 function renderReport(report, date, proposals, outcomes) {
@@ -146,12 +150,19 @@ function renderReport(report, date, proposals, outcomes) {
   for (const proposal of proposals) {
     output.push('### ' + title(proposal.title), '', '- Kind: ' + proposal.kind + ' (' + proposal.benefit + ')', '- Evidence: ' + title(proposal.evidence),
       '- Procedure: ' + title(proposal.procedure), '- Decision rule: ' + title(proposal.decisionRule),
-      '- Minimum improvement: ' + proposal.minimumImprovement + ' ' + ({ time: 'ms', space: 'bytes', errors: 'errors' }[proposal.benefit]), '');
+      '- Minimum improvement: ' + proposal.minimumImprovement + ' ' + ({ time: 'ms', space: 'bytes', errors: 'errors' }[proposal.benefit]),
+      '- Trial estimate: ' + shown(proposal.estimatedMs, ' ms') + ' plus ' + shown(proposal.marginMs, ' ms') +
+        (proposal.estimateEvidence ? ' (' + title(proposal.estimateEvidence) + ')' : ''), '');
   }
   if (outcomes.length) {
     output.push('', '## Executor outcomes', '');
     for (const outcome of outcomes) {
       output.push('- ' + weeklyOutcomeLine(outcome));
+      if (Number.isFinite(outcome.budgetMs)) {
+        const reserve = Number.isFinite(outcome.deliveryReserveMs) ? ` Delivery reserve: ${outcome.deliveryReserveMs} ms.` : '';
+        output.push('  Trial budget: ' + outcome.budgetMs + ' ms.' + reserve);
+      }
+      if (outcome.environment) output.push('  Trial environment: ' + title(JSON.stringify(outcome.environment)) + '.');
       if (Number.isFinite(outcome.before) && Number.isFinite(outcome.after)) {
         output.push(`  Baseline: ${outcome.before}. Candidate: ${outcome.after}. ${title(outcome.reason)}`);
       }

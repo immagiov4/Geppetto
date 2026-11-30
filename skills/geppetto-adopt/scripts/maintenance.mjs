@@ -23,6 +23,19 @@ const windowsAction = 'wscript.exe';
 const windowsJobArguments = (home, name) => '"' + maintenanceWrapper(home) + '" ' + name;
 const windowsDay = 'Monday';
 const windowsTime = '09:00';
+const windowsDefaultJobMs = 72 * 60 * 60_000;
+
+function curationRunBudget(job) {
+  const cadenceMs = weeklyWindowMs / 2;
+  if (job.scheduler !== 'windows-task-scheduler') return cadenceMs;
+  const query = run('schtasks.exe', ['/Query', '/TN', job.id, '/XML'], { timeout: 2000 });
+  const settings = /<Settings>([\s\S]*?)<\/Settings>/i.exec(query.stdout ?? '')?.[1] ?? '';
+  const [, days, hours, minutes, seconds] = /<ExecutionTimeLimit>P(?:(\d+)D)?(?:T(?:(\d+)H)?(?:(\d+)M)?(?:(\d+)S)?)?<\/ExecutionTimeLimit>/i
+    .exec(settings) ?? [];
+  const ms = ((+days || 0) * 86400 + (+hours || 0) * 3600 + (+minutes || 0) * 60 + (+seconds || 0)) * 1000;
+  if (ms > 0) return Math.min(cadenceMs, ms);
+  return seconds === '0' ? cadenceMs : windowsDefaultJobMs;
+}
 const maintenanceLauncher = home => resolve(home, '.geppetto/bin/maintenance-launcher.mjs');
 const cronInvocation = (home, name) => shQuote(process.execPath) + ' ' + shQuote(maintenanceLauncher(home)) + ' --run ' + name;
 const xmlEntities = { amp: '&', lt: '<', gt: '>', quot: '"', apos: "'" };
@@ -291,7 +304,7 @@ async function runCuration(machine, job, source) {
     const receipt = { runId, outcome: 'error', verified: false };
     let failed = false;
     try {
-      const { reports, problems, outcomes } = await curateSkills(machine, job, source);
+      const { reports, problems, outcomes } = await curateSkills(machine, job, source, false, started + curationRunBudget(job));
       receipt.reports = reports;
       receipt.outcomes = outcomes;
       receipt.verified = problems.length === 0;
@@ -328,7 +341,7 @@ async function curationReadPaths(home, cwd) {
   return [...new Set(paths)];
 }
 
-async function curateSkills(machine, job, source, dryRun = false) {
+async function curateSkills(machine, job, source, dryRun, runDeadline = Infinity) {
   const name = 'curate-skills';
   for (const project of Object.keys(machine.projects ?? {})) if (!await exists(project)) { await writeFile(resolve(userHome(), `.geppetto/${name}.log`), `${new Date().toISOString()} ${name} skipped missing project ${redact(project)}\n`, { flag: 'a' }); delete machine.projects[project]; }
   for (const targets of Object.values(machine.projects ?? {})) for (const [target, source] of Object.entries(targets)) targets[target] = await maintenanceSource(source);
@@ -351,7 +364,7 @@ async function curateSkills(machine, job, source, dryRun = false) {
       const trace = draft ? dirname(draft) : await mkdtemp(machinePath(userHome(), 'curate-tools-'));
       const weeklyErrors = resolve(trace, 'tool-receipts');
       try {
-        const recovered = Object.hasOwn(projects, cwd) ? await resumeWeeklyDelivery(cwd) : null;
+        const recovered = Object.hasOwn(projects, cwd) ? await resumeWeeklyDelivery(cwd, runDeadline) : null;
         if (recovered) {
           recovered.project = basename(cwd);
           recovered.reason = redact(recovered.reason);
@@ -364,7 +377,7 @@ async function curateSkills(machine, job, source, dryRun = false) {
         const localReports = reports.map(({ metrics, ...report }) => report.project === cwd && metrics ? { ...report, metrics } : report);
         const context = JSON.stringify({ projects: machine.projects, memory: machine.memory, reports: localReports });
         const request = prompt + '\nResolved machine context: ' + context + '\n' +
-          (draft ? 'Use ProposeExperiments for this registered project. ' : 'This destination has no project draft. Review its skills and skip ProposeExperiments. ') +
+          (draft ? `Use ProposeExperiments for this registered project. Remaining weekly run budget: ${Math.max(0, runDeadline - Date.now())} ms. ` : 'This destination has no project draft. Review its skills and skip ProposeExperiments. ') +
           'Use Read on each of these exact context files first: ' + JSON.stringify(weeklyReads) + '.\n' +
           'Make bundled Geppetto references absolute under this skills directory: ' + JSON.stringify(referenceRoot) + '. ' +
           'Use project-relative paths for project files. Use the supplied summaries for journal evidence and other projects. ' +
@@ -391,7 +404,7 @@ async function curateSkills(machine, job, source, dryRun = false) {
           for (const proposal of proposals) {
             const outcome = projectOutcomes.some(row => row.status === 'failed' && row.pr)
               ? { status: 'rejected', project: basename(cwd), title: proposal.title, reason: 'A prior pull request still needs delivery recovery.' }
-              : await executeWeeklyProposal(cwd, proposal, { home: userHome(), host: job.host ?? 'codex', log: output.fd });
+              : await executeWeeklyProposal(cwd, proposal, { home: userHome(), host: job.host ?? 'codex', log: output.fd, runDeadline });
             projectOutcomes.push(outcome);
             outcomes.push(outcome);
             await publishWeeklyReport(cwd, metrics, reportOptions);

@@ -20,7 +20,7 @@ const snapshot = {
   mergedPrs: [{ number: 8, changedFiles: 3, additions: 10, deletions: 3, durationMs: 35, ts: new Date(now - 7 * dayMs + 1800_000).toISOString() }],
   prCycle: { count: 1 }, decisionWaits: [{ ts: new Date(now - dayMs).toISOString(), durationMs: 6, decisions: 1 }], coverage: { prs: { status: 'available', observed: 1, limit: 100 } },
 };
-const proposal = { kind: 'experiment', title: 'Reuse test setup', benefit: 'time', minimumImprovement: 10, evidence: 'node --test took 900 ms this week.', procedure: 'Compare two identical test runs before changing the default.', decisionRule: 'Keep only if median duration decreases and failures remain unchanged.' };
+const proposal = { kind: 'experiment', title: 'Reuse test setup', benefit: 'time', minimumImprovement: 10, estimatedMs: 1800, marginMs: 500, estimateEvidence: 'Two 900 ms runs.', evidence: 'node --test took 900 ms this week.', procedure: 'Compare two identical test runs before changing the default.', decisionRule: 'Keep only if median duration decreases and failures remain unchanged.' };
 
 test('weekly curation publishes measured trends and at most two written proposals', async t => {
   const root = fixture(t);
@@ -32,7 +32,7 @@ test('weekly curation publishes measured trends and at most two written proposal
   await learningFileTool(root, 'ProposeExperiments', { proposals: [proposal] }, false, null, weekly);
   const report = await publishWeeklyReport(root, snapshot, { draft, now: now + 3600_000 });
   const text = get(root, report);
-  for (const part of ['2026-11-21', 'node --test', '900 ms', '500 ms', '12000', '#8', '6 ms', 'Keep only if', 'weekly-fixture', '1 in the latest seven days', '(up to 100)']) assert.ok(text.includes(part), part);
+  for (const part of ['2026-11-21', 'node --test', '900 ms', '500 ms', '12000', '#8', '6 ms', 'Keep only if', '1800 ms plus 500 ms (Two 900 ms runs.)', 'weekly-fixture', '1 in the latest seven days', '(up to 100)']) assert.ok(text.includes(part), part);
   assert.equal(await latestWeeklyReport(root), report);
   assert.equal(await publishWeeklyReport(root, snapshot, { now: now + 3600_001 }), report);
   assert.ok(get(root, report).includes('Generated: ' + new Date(now + 3600_001).toISOString()));
