@@ -52,25 +52,40 @@ test('an eligible substantial turn requires a provider screen event for the curr
     'spec = importlib.util.spec_from_file_location("screen", sys.argv.pop(1))',
     'screen = importlib.util.module_from_spec(spec)',
     'spec.loader.exec_module(screen)',
-    'screen.decisions_catalog = lambda: [{"id":"perplexity/pplx-decider-v1.3:free","created":1}]',
-    'screen.api = lambda *args, **kwargs: {"model":"perplexity/pplx-decider-v1.3:free","answers":{"relevant":{"type":"noul","noul":0.8},"reason":{"type":"choice","choice":"capability"}}}',
+    'fixture_home = screen.Path(sys.argv.pop(1))',
+    'screen.Path.home = classmethod(lambda cls: fixture_home)',
+    'screen.decisions_catalog = lambda: [{"id":"perplexity/pplx-decider-v1.2","pricing":{"prompt":"0.1"}}]',
+    'screen.api = lambda endpoint, payload, *args, **kwargs: {"model":payload["model"],"answers":{"relevant":{"type":"noul","noul":0.8},"reason":{"type":"choice","choice":"capability"}}}',
     'raise SystemExit(screen.main(supervise=False))',
   ].join('\n');
-  const screen = spawnSync('python', ['-B', '-c', command,
-    resolve(repo, 'skills/requirements-blast-radius/scripts/screen.py'),
-    '--repo', root, '--request-file', resolve(root, 'request.txt'), '--cache', resolve(root, 'cache'),
-    '--session', ctx.session_id, '--model', 'perplexity/pplx-decider-v1.3:free', '--output', responseFile],
-  { cwd: root, windowsHide: true, encoding: 'utf8' });
-  assert.equal(screen.status, 0, screen.stdout + screen.stderr);
-  const response = JSON.parse(get(root, responseFile));
-  decision.requirements.screenRun = response.screenRun;
-  assert.equal(response.served_models[0], 'perplexity/pplx-decider-v1.3:free');
-  assert.deepEqual(await recordTurn(root, ctx.session_id, ctx.turn_id, decision), decision);
+  const override = 'perplexity/pplx-decider-v1.3:free';
+  const fallback = 'perplexity/pplx-decider-v1.2';
+  for (const [model, extraArgs, fallbackReason] of [
+    [override, ['--model', override], null],
+    [fallback, [], 'No paid Liquid Ultra model was listed by OpenRouter.'],
+  ]) {
+    const screen = spawnSync('python', ['-B', '-c', command,
+      resolve(repo, 'skills/requirements-blast-radius/scripts/screen.py'),
+      resolve(root, 'isolated-home'),
+      '--repo', root, '--request-file', resolve(root, 'request.txt'), '--cache', resolve(root, 'cache'),
+      '--session', ctx.session_id, '--output', responseFile, ...extraArgs],
+    { cwd: root, windowsHide: true, encoding: 'utf8' });
+    assert.equal(screen.status, 0, screen.stdout + screen.stderr);
+    const response = JSON.parse(get(root, responseFile));
+    const events = get(root, '.git/geppetto/hook-events.jsonl').trim().split('\n').map(line => JSON.parse(line));
+    const receipt = events.find(event => event.runId === response.screenRun);
+    assert.deepEqual(response.served_models, [model]);
+    assert.equal(response.model_fallback_reason, fallbackReason);
+    assert.equal(receipt.modelFallbackReason, fallbackReason);
+    decision.requirements.screenRun = response.screenRun;
+    assert.deepEqual(await recordTurn(root, ctx.session_id, ctx.turn_id, decision), decision);
+  }
 });
 
 test('provider screening checks paid selection, admission and the calibrated deadline', () => {
   const result = spawnSync('python', ['-B', 'skills/requirements-blast-radius/scripts/test_screen.py',
     'ScreenChecks.test_latest_decider_uses_filtered_catalog_and_daily_cache',
+    'ScreenChecks.test_selected_model_is_checkpointed_before_chunk_cache_lookup',
     'ScreenChecks.test_rate_limit_honors_retry_after_and_reports_http_time_separately',
     'ScreenChecks.test_free_admission_keeps_spacing_when_a_cooldown_ends',
     'ScreenChecks.test_screen_budget_covers_the_repository_at_observed_provider_throughput',

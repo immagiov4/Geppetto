@@ -84,14 +84,42 @@ class ScreenChecks(unittest.TestCase):
             {'id':'perplexity/pplx-decider-v1.3-20261112','created':2,'pricing':{'prompt':'0'}},
             {'id':'perplexity/pplx-decider-flash-v2.0','created':3},
         ]
-        with tempfile.TemporaryDirectory() as folder, patch.object(screen, 'decisions_catalog', create=True, return_value=catalog) as listing:
-            home = Path(folder)
-            cache = home/'.geppetto/latest-decider.json'
-            screen.save_json(cache, {'day': int(time.time() / screen.UTC_DAY_SECONDS),
-                                     'model': 'perplexity/pplx-decider-v1.3:free'})
-            self.assertEqual(screen.latest_decider(home), 'perplexity/pplx-decider-v1.2')
-            self.assertEqual(screen.latest_decider(home), 'perplexity/pplx-decider-v1.2')
-            self.assertEqual(listing.call_count, 1)
+        catalog += [
+            {'id':'liquid/d2.0-ultra:free','pricing':{'prompt':'0.1'}},
+            {'id':'liquid/d2.0-ultra','pricing':{'prompt':'0'}},
+            {'id':'liquid/~d2-ultra-latest','pricing':{'prompt':'0.1'}},
+            {'id':'liquid/d2.0','pricing':{'prompt':'0.1'}},
+        ]
+        d12 = {'id':'liquid/d1.2-ultra','created':3,'pricing':{'prompt':'0.1'}}
+        d13 = {'id':'liquid/d1.3-ultra','created':2,'pricing':{'prompt':'0.1'}}
+        cases = [([d12, d13], d13['id'], None), ([d12], d12['id'], None),
+                 ([], 'perplexity/pplx-decider-v1.2', 'No paid Liquid Ultra model was listed by OpenRouter.')]
+        for ultras, expected_model, expected_reason in cases:
+            with self.subTest(model=expected_model), tempfile.TemporaryDirectory() as folder, \
+                 patch.object(screen, 'decisions_catalog', return_value=catalog + ultras) as listing:
+                home = Path(folder)
+                cache = home/'.geppetto/latest-decider.json'
+                legacy = {'day': int(time.time() / screen.UTC_DAY_SECONDS),
+                          'model': 'perplexity/pplx-decider-v1.2', 'paid': True}
+                screen.save_json(cache, legacy)
+                self.assertEqual(screen.latest_decider(home), (expected_model, expected_reason))
+                self.assertEqual(screen.latest_decider(home), (expected_model, expected_reason))
+                self.assertEqual(listing.call_count, 1)
+                self.assertEqual(json.loads(cache.read_text(encoding='utf-8')), legacy)
+
+    def test_selected_model_is_checkpointed_before_chunk_cache_lookup(self):
+        from types import SimpleNamespace
+        with tempfile.TemporaryDirectory() as folder:
+            checkpoint = Path(folder)
+            args = SimpleNamespace(mode='decisions', model='perplexity/pplx-decider-v1.2',
+                                   workers=1, checkpoint=folder)
+            inventory = {'model_fallback_reason': screen.LIQUID_ULTRA_UNAVAILABLE}
+            with patch.object(screen, 'cache_key', side_effect=TimeoutError):
+                with self.assertRaises(TimeoutError):
+                    screen.screen_provider(args, 'Save files', [{}], checkpoint, [], [], time.perf_counter(), inventory)
+            progress = screen.read_checkpoint(checkpoint)
+            self.assertEqual(progress['model'], args.model)
+            self.assertEqual(progress['model_fallback_reason'], screen.LIQUID_ULTRA_UNAVAILABLE)
 
     def test_screen_budget_covers_the_repository_at_observed_provider_throughput(self):
         with tempfile.TemporaryDirectory() as folder:

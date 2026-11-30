@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.30.0
+
+- Prefer the newest paid Liquid Ultra model for semantic screening and record why the screen falls back to Perplexity.
+
 ## 0.29.6
 
 - Use the newest paid standard Decider for repository-wide semantic screening. Respect rate limits and size the default deadline from the observed throughput.
