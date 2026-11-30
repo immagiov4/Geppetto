@@ -8,7 +8,7 @@ import { redact } from './signal.mjs';
 const dayMs = 86_400_000;
 export const weeklyWindowMs = 14 * dayMs;
 const staleAfterMs = 8 * dayMs;
-const reportName = /^\d{4}-\d{2}-\d{2}\.md$/;
+const reportName = /^\d{4}-\d{2}-\d{2}(?:T\d{2}-\d{2}-\d{2}-\d{3}Z)?\.md$/;
 const reportsFolder = 'weekly-metrics';
 const proposalTextFields = ['kind', 'title', 'benefit', 'evidence', 'procedure', 'decisionRule'];
 
@@ -26,8 +26,8 @@ export async function latestWeeklyReport(root) {
     throw error;
   });
   const name = entries.filter(entry => entry.isFile() && reportName.test(entry.name))
-    .map(entry => entry.name).sort().at(-1);
-  return name ? resolve(directory, name) : null;
+    .map(entry => entry.name.slice(0, -3)).sort().at(-1);
+  return name ? resolve(directory, name + '.md') : null;
 }
 
 export async function weeklyReportState(root, now) {
@@ -152,18 +152,20 @@ function renderReport(report, date, proposals, outcomes) {
     output.push('', '## Executor outcomes', '');
     for (const outcome of outcomes) {
       output.push('- ' + weeklyOutcomeLine(outcome));
-      if (outcome.status === 'adopted' || outcome.status === 'proposed') output.push('  ' + title(outcome.reason));
+      if (Number.isFinite(outcome.before) && Number.isFinite(outcome.after)) {
+        output.push(`  Baseline: ${outcome.before}. Candidate: ${outcome.after}. ${title(outcome.reason)}`);
+      }
       if (outcome.release) output.push('  Release: ' + title(outcome.release));
     }
   }
   return output.join('\n').trimEnd() + '\n';
 }
 
-export async function publishWeeklyReport(root, report, { draft, now = Date.now(), outcomes = [] } = {}) {
+export async function publishWeeklyReport(root, report, { draft, now = Date.now(), outcomes = [], archiveRun = false } = {}) {
   if (report.status === 'unavailable') return null;
   const directory = await reportsDirectory(root);
   const date = new Date(now).toISOString();
-  const destination = resolve(directory, date.slice(0, 10) + '.md');
+  const destination = resolve(directory, (archiveRun ? date.replace(/[:.]/g, '-') : date.slice(0, 10)) + '.md');
   await rejectSymlinks(destination);
   const temporary = resolve(directory, '.' + randomUUID() + '.tmp');
   const proposals = draft ? await jsonFile(draft, []) : [];

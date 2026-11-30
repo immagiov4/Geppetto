@@ -1,8 +1,9 @@
-import { mkdir, writeFile } from 'node:fs/promises';
+import { mkdir, unlink, writeFile } from 'node:fs/promises';
 import { resolve } from 'node:path';
 import { setTimeout as wait } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
-import { atomicJson, gitOutput, jsonFile, run } from './common.mjs';
+import { atomicJson, gitOutput, jsonFile, rejectSymlinks, run } from './common.mjs';
+import { projectDataPath } from './project-records.mjs';
 import { learningCommand } from './learn-runner.mjs';
 import { installWeeklyRelease } from './weekly-release.mjs';
 
@@ -24,7 +25,7 @@ export function proposalRemote(project) {
   const defaultBranch = /^ref: refs\/heads\/([^\s]+)\s+HEAD$/m.exec(value)?.[1];
   const base = new RegExp(`^(${sha})\\s+HEAD$`, 'm').exec(value)?.[1];
   if (!defaultBranch || !base) throw new Error('The GitHub default branch could not be resolved.');
-  return { repository, defaultBranch, base };
+  return { repository, defaultBranch, base, url: remote };
 }
 
 export function deliveryCommand(program, args, cwd, timeout = 30_000) {
@@ -109,27 +110,67 @@ export async function publishProposal(context) {
       pr = gh(['pr', 'create', '--head', branch, '--base', remote.defaultBranch, '--title', proposal.title, '--body-file', bodyFile]);
     }
     if (!geppetto) return { pr };
-    let merged = matches[0]?.mergeCommit?.oid;
-    if (!merged) {
-      await waitForChecks(gh, pr, head);
-      if (proposalRemote(cwd).base !== remote.base) throw new Error('The default branch changed while the proposal was being checked.');
-      gh(['pr', 'merge', pr, '--squash', '--match-head-commit', head]);
-      merged = JSON.parse(gh(['pr', 'view', pr, '--json', 'mergeCommit'])).mergeCommit?.oid;
-    }
-    if (!new RegExp(`^${sha}$`).test(merged ?? '')) throw new Error('GitHub did not report a squash-merge commit.');
-    git(['fetch', '--no-tags', 'origin', merged]);
-    if (git(['rev-parse', `${merged}^{tree}`]) !== tree) throw new Error('The merged tree differs from the checked candidate.');
-    const tag = 'v' + version;
-    const remoteTag = git(['ls-remote', '--tags', 'origin', 'refs/tags/' + tag]);
-    if (remoteTag && !remoteTag.startsWith(merged + '\t')) throw new Error('The release tag already identifies a different revision.');
-    if (!remoteTag) git(['push', 'origin', `${merged}:refs/tags/${tag}`]);
-    const lookup = run('gh', ['release', 'view', tag, '--repo', remote.repository, '--json', 'url'], { cwd });
-    const release = lookup.status === 0 ? JSON.parse(lookup.stdout).url :
-      gh(['release', 'create', tag, '--verify-tag', '--title', 'Geppetto ' + version, '--notes', result.reason]);
-    await installWeeklyRelease({ cwd, version, merged, execute: deliveryCommand });
-    return { pr, release };
+    const pending = deliveryPath(context.project);
+    await rejectSymlinks(pending);
+    const checkpoint = { remote, head, tree, version, pr, proposal, result };
+    await atomicJson(pending, checkpoint, { mode: 0o600 });
+    return await finishDelivery(cwd, git, checkpoint, pending);
   } catch (error) {
     if (pr) error.pr = pr;
     throw error;
+  }
+}
+
+const deliveryPath = project => projectDataPath(project, 'weekly-metrics/pending-delivery.json');
+
+async function finishDelivery(cwd, git, checkpoint, pending) {
+  const { remote, head, tree, pr, version, result } = checkpoint;
+  const gh = args => deliveryCommand('gh', [...args, '--repo', remote.repository], cwd);
+  const view = () => JSON.parse(gh(['pr', 'view', pr, '--json', 'headRefOid,mergeCommit,state']));
+  let state = view();
+  if (state.headRefOid !== head || state.state === 'CLOSED') throw new Error('The reviewed pull request changed or was closed.');
+  if (state.state !== 'MERGED') {
+    await waitForChecks(gh, pr, head);
+    git(['fetch', '--no-tags', '--no-write-fetch-head', 'origin', head]);
+    if (git(['rev-list', '--parents', '-1', head]) !== `${head} ${remote.base}` || git(['rev-parse', `${head}^{tree}`]) !== tree) {
+      throw new Error('The reviewed candidate is not one commit on the checked base.');
+    }
+    const baseRef = `refs/heads/${remote.defaultBranch}`;
+    // The compare-and-swap is server-side. The candidate is already a single squashed commit.
+    git(['push', `--force-with-lease=${baseRef}:${remote.base}`, 'origin', `${head}:${baseRef}`]);
+    state = view();
+  }
+  const merged = state.state === 'MERGED' && state.mergeCommit?.oid;
+  if (!new RegExp(`^${sha}$`).test(merged ?? '')) throw new Error('GitHub has not reported the pull request as merged.');
+  git(['fetch', '--no-tags', '--no-write-fetch-head', 'origin', merged]);
+  if (git(['rev-parse', `${merged}^{tree}`]) !== tree) throw new Error('The merged tree differs from the checked candidate.');
+  const tag = 'v' + version;
+  const remoteTag = git(['ls-remote', '--tags', 'origin', 'refs/tags/' + tag]);
+  if (remoteTag && !remoteTag.startsWith(merged + '\t')) throw new Error('The release tag already identifies a different revision.');
+  if (!remoteTag) git(['push', 'origin', `${merged}:refs/tags/${tag}`]);
+  const lookup = run('gh', ['release', 'view', tag, '--repo', remote.repository, '--json', 'url'], { cwd });
+  const release = lookup.status === 0 ? JSON.parse(lookup.stdout).url :
+    gh(['release', 'create', tag, '--verify-tag', '--title', 'Geppetto ' + version, '--notes', result.reason]);
+  await installWeeklyRelease({ cwd, version, merged, execute: deliveryCommand });
+  await unlink(pending);
+  return { pr, release };
+}
+
+export async function resumeWeeklyDelivery(project) {
+  const pending = deliveryPath(project);
+  await rejectSymlinks(pending);
+  const checkpoint = await jsonFile(pending, null);
+  if (!checkpoint) return null;
+  const { remote, proposal, result, pr } = checkpoint;
+  const outcome = { ...result, title: proposal.title, benefit: proposal.benefit, pr };
+  try {
+    const current = proposalRemote(project);
+    if (current.repository.toLowerCase() !== geppettoRepository || current.url !== remote.url || current.defaultBranch !== remote.defaultBranch) {
+      throw new Error('The pending delivery belongs to another repository or default branch.');
+    }
+    const git = args => gitOutput(project, ['-c', `core.hooksPath=${resolve(pending, '../no-hooks')}`, ...args], { timeout: 30_000 });
+    return { ...outcome, ...await finishDelivery(project, git, checkpoint, pending), status: 'adopted' };
+  } catch (error) {
+    return { ...outcome, status: 'failed', reason: error.message };
   }
 }

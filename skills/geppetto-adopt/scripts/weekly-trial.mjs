@@ -1,6 +1,6 @@
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
-import { atomicJson, jsonFile, run } from './common.mjs';
+import { atomicJson, gitOutput, jsonFile, run } from './common.mjs';
 import { redact } from './signal.mjs';
 
 const execute = promisify(execFile);
@@ -22,17 +22,27 @@ export function verifyWeeklyShell(cwd) {
   if (available.status !== 0) throw new Error(`The local Docker sandbox needs ${image}.`);
 }
 
+export function weeklyTree(cwd, index) {
+  const git = args => gitOutput(cwd, args, { env: { ...process.env, GIT_INDEX_FILE: index }, timeout: 15_000 });
+  git(['read-tree', 'HEAD']);
+  git(['add', '--all']);
+  return git(['write-tree']);
+}
+
 export async function weeklyShell(cwd, command, { deadline, container, proof }) {
   if (typeof command !== 'string' || !command.trim()) throw new Error('A shell command is required.');
   if (cwd.includes(',') || cwd.includes('\n')) throw new Error('The sandbox worktree path cannot be mounted.');
   const timeout = deadline - Date.now();
   if (timeout <= 0) throw new Error('The trial reached its time limit.');
+  const tree = weeklyTree(cwd, proof + '.index');
   const bind = (source, target) => `type=bind,source=${source},target=${target}`;
+  const user = process.platform === 'win32' ? [] : ['--user', `${process.getuid()}:${process.getgid()}`];
   const args = ['run', '--rm', '--name', container, '--pull', 'never', '--network', 'none', '--read-only',
     '--cap-drop', 'ALL', '--security-opt', 'no-new-privileges', '--pids-limit', '128',
-    '--tmpfs', '/tmp:rw,nosuid,nodev', '--env', 'HOME=/tmp', '--env', 'CI=1',
+    ...user,
+    '--tmpfs', '/tmp:rw,nosuid,nodev', '--env', 'HOME=/tmp', '--env', 'CI=1', '--env', 'GIT_OPTIONAL_LOCKS=0',
     '--mount', bind(cwd, '/workspace'), '--mount', bind(cwd + '/.git', '/workspace/.git') + ',readonly',
-    '--workdir', '/workspace', image, '/bin/sh', '-c', command];
+    '--workdir', '/workspace', image, 'timeout', '--signal=KILL', `${timeout / 1000}s`, '/bin/sh', '-c', command];
   let exit = 0, stdout, stderr;
   try { ({ stdout, stderr } = await execute('docker', args, { cwd, windowsHide: true, timeout, maxBuffer: outputLimit })); }
   catch (error) {
@@ -40,7 +50,8 @@ export async function weeklyShell(cwd, command, { deadline, container, proof }) 
     if (!Number.isInteger(exit) || exit === 125) throw new Error('The sandbox command failed to start, timed out or exceeded its output limit.');
   } finally { stopWeeklyShell(container); }
   const previous = await jsonFile(proof, []);
-  await atomicJson(proof, [...previous, { exit, command: redact(command) }], { mode: 0o600 });
+  const checkedTree = tree === weeklyTree(cwd, proof + '.index') ? tree : null;
+  await atomicJson(proof, [...previous, { exit, tree: checkedTree, command: redact(command) }], { mode: 0o600 });
   return redact(`Exit ${exit}\n${stdout ?? ''}${stderr ?? ''}`);
 }
 

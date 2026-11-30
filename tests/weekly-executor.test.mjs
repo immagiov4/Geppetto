@@ -4,11 +4,11 @@ import { resolve } from 'node:path';
 import { test } from 'node:test';
 import { fixture, get, git, put } from './helpers.mjs';
 import { executeWeeklyProposal } from '../skills/geppetto-adopt/scripts/weekly-executor.mjs';
-import { saveWeeklyDecision } from '../skills/geppetto-adopt/scripts/weekly-trial.mjs';
+import { saveWeeklyDecision, weeklyTree } from '../skills/geppetto-adopt/scripts/weekly-trial.mjs';
 
 const proposal = { title: 'Reuse test setup', kind: 'experiment', benefit: 'time', minimumImprovement: 10 };
 
-for (const after of [79, 95]) test(`weekly executor ${after === 79 ? 'opens a project PR' : 'rejects a subthreshold gain'} from a clean isolated base`, async t => {
+for (const [after, checked, expected] of [[79, true, 'proposed'], [95, true, 'rejected'], [79, false, 'failed']]) test(`weekly executor records ${expected} from a clean isolated base (${checked ? 'candidate' : 'baseline'} checked)`, async t => {
   const home = fixture(t), project = fixture(t), remote = fixture(t);
   const checkedGit = (root, args) => {
     const result = git(root, args);
@@ -30,12 +30,13 @@ for (const after of [79, 95]) test(`weekly executor ${after === 79 ? 'opens a pr
   let attempts = 0, deliveries = 0;
   const outcome = await executeWeeklyProposal(project, proposal, {
     home, host: 'codex', verifyShell: () => {},
-    resolveRemote: () => ({ repository: 'fixture/project', defaultBranch: 'main', base }),
+    resolveRemote: () => ({ repository: 'fixture/project', defaultBranch: 'main', base, url: remote }),
     learn: async ({ cwd, trial }) => {
       assert.equal(get(cwd, 'script.txt'), 'baseline');
       put(cwd, 'script.txt', 'candidate');
       if (++attempts === 1) throw new Error('recoverable fixture failure');
-      put(cwd, trial.proof, [{ exit: 0 }]);
+      const tree = checked ? weeklyTree(cwd, trial.proof + '.index') : checkedGit(cwd, ['rev-parse', 'HEAD^{tree}']);
+      put(cwd, trial.proof, [{ exit: 0, tree }]);
       await saveWeeklyDecision(trial.decision, { adopt: true, reason: 'Paired runs kept the checks green.', before: 100, after });
     },
     publish: ({ cwd, git: readGit, geppetto }) => {
@@ -47,8 +48,8 @@ for (const after of [79, 95]) test(`weekly executor ${after === 79 ? 'opens a pr
     },
   });
   assert.equal(attempts, 2);
-  assert.equal(deliveries, after === 79 ? 1 : 0);
-  assert.equal(outcome.status, after === 79 ? 'proposed' : 'rejected', outcome.reason);
+  assert.equal(deliveries, expected === 'proposed' ? 1 : 0);
+  assert.equal(outcome.status, expected, outcome.reason);
   assert.equal(get(project, 'script.txt'), 'unsaved edit in the main checkout');
   assert.deepEqual(await readdir(resolve(home, '.geppetto/worktrees')), []);
 });

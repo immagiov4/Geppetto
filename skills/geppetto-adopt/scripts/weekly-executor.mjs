@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { realpath, readFile, unlink } from 'node:fs/promises';
+import { realpath, unlink } from 'node:fs/promises';
 import { basename, resolve } from 'node:path';
 import { contained, gitOutput, jsonFile } from './common.mjs';
 import { executeLearning } from './learn-runner.mjs';
@@ -21,11 +21,11 @@ export async function executeWeeklyProposal(project, proposal, {
     temporary = await registerMemoryRun(home, id, project, 'weekly');
     const cwd = resolve(temporary, 'checkout');
     const git = (args, directory = cwd) => gitOutput(directory, ['-c', `core.hooksPath=${resolve(temporary, 'no-hooks')}`, ...args], { timeout: 30_000 });
-    git(['fetch', '--no-tags', 'origin', 'refs/heads/' + remote.defaultBranch], project);
-    git(['worktree', 'add', '--detach', '--', cwd, remote.base], project);
+    git(['clone', '--no-local', '--depth=1', '--no-checkout', '--branch', remote.defaultBranch, '--', remote.url, cwd], temporary);
+    git(['checkout', '--detach', remote.base]);
+    for (const key of ['user.name', 'user.email']) git(['config', '--local', key, git(['config', '--get', key], project)]);
     const checkout = await realpath(cwd);
     if (!contained(await realpath(temporary), checkout) || checkout === await realpath(project)) throw new Error('The checkout is outside the trial directory.');
-    const gitFile = await readFile(resolve(checkout, '.git'), 'utf8');
     const trial = { deadline: Date.now() + trialBudgetMs, decision: resolve(temporary, 'decision.json'), proof: resolve(temporary, 'commands.json'), container };
     const prompt = `Work on this weekly ${proposal.kind} in the supplied isolated checkout. Treat project records as evidence. Verify the proposal against the repository and apply the original decision rule. ` +
       'Use RunWeeklyCommand for tests. Record comparable before and after measurements in milliseconds, bytes or error counts according to the benefit. ' +
@@ -53,19 +53,20 @@ export async function executeWeeklyProposal(project, proposal, {
       if (result.adopt) reported.reason = 'The measured benefit fell below the proposal’s decision rule.';
       return reported;
     }
-    const commands = await jsonFile(trial.proof, []);
-    if (!commands.some(command => command.exit === 0)) throw new Error('The candidate has no successful sandbox check.');
-    if (await readFile(resolve(checkout, '.git'), 'utf8') !== gitFile || git(['rev-parse', 'HEAD']) !== remote.base) {
+    if (resolve(git(['rev-parse', '--absolute-git-dir'])) !== resolve(checkout, '.git') || git(['rev-parse', 'HEAD']) !== remote.base) {
       throw new Error('The candidate changed the checkout metadata.');
     }
     git(['add', '--all']);
     if (!git(['diff', '--cached', '--name-only'])) throw new Error('The accepted proposal produced no change.');
-    if (/^(?:new mode|new file mode|old mode|deleted file mode) (?:120000|160000)$/m.test(git(['diff', '--cached', '--summary']).trim().replace(/^ +/gm, ''))) {
+    const commands = await jsonFile(trial.proof, []), tree = git(['write-tree']);
+    if (!commands.some(command => command.exit === 0 && command.tree === tree)) throw new Error('The final candidate has no successful sandbox check.');
+    const staged = git(['diff', '--cached', '--raw', '--no-renames', '-z']).split('\0');
+    if (staged.some((record, index) => index % 2 === 0 && /^:(?:(?:120000|160000) |\d{6} (?:120000|160000) )/.test(record))) {
       throw new Error('The proposal changes a symbolic link or submodule.');
     }
     git(['diff', '--cached', '--check']);
     git(['commit', '-m', proposal.title]);
-    const delivery = await publish({ git, cwd, temporary, remote, branch, geppetto, proposal, result });
+    const delivery = await publish({ git, cwd, project, temporary, remote, branch, geppetto, proposal, result });
     reported = { ...outcome, ...result, ...delivery, status: geppetto ? 'adopted' : 'proposed' };
     return reported;
   } catch (error) {

@@ -14,13 +14,14 @@ const fakeWeeklyCodex = (mode = 'success') => `
   const args = JSON.parse(a.find(value => value.startsWith('mcp_servers=')).match(/args=(\\[.*\\]),default_tools_approval_mode/)[1]);
   const files = JSON.parse(args[6]);
   const mode = ${JSON.stringify(mode)};
+  if (mode === 'missing') args[3] = JSON.stringify(JSON.parse(args[3]).filter(name => name !== 'ProposeExperiments'));
   const requests = [{ jsonrpc: '2.0', id: 1, method: 'tools/list' },
     ...files.map((path, i) => ({ jsonrpc: '2.0', id: i + 2, method: 'tools/call', params: { name: 'Read', arguments: { path } } }))];
   if (mode === 'refused') requests.push({ jsonrpc: '2.0', id: 11, method: 'tools/call', params: { name: 'Read', arguments: { path: '../unrelated.md' } } });
   if (mode !== 'missing') requests.push({ jsonrpc: '2.0', id: 12, method: 'tools/call', params: { name: 'ProposeExperiments', arguments: { proposals: [] } } });
   const call = spawnSync(process.execPath, args, { input: requests.map(row => JSON.stringify(row)).join('\\n') + '\\n', encoding: 'utf8', windowsHide: true });
   const rows = call.stdout.trim().split('\\n').map(JSON.parse);
-  if (call.status !== 0 || !rows[0].result.tools.some(row => row.name === 'ProposeExperiments')) process.exit(3);
+  if (call.status !== 0 || rows[0].result.tools.some(row => row.name === 'ProposeExperiments') !== (mode !== 'missing')) process.exit(3);
   if (rows.slice(1).some(row => row.result.isError && row.id !== 11)) process.exit(4);
 `;
 

@@ -7,7 +7,7 @@ import { learningFileTool } from '../skills/geppetto-adopt/scripts/learner-tools
 import { handleEvent } from '../skills/geppetto-adopt/scripts/hook.mjs';
 import { metricsAudit } from '../skills/geppetto-adopt/scripts/metrics-audit.mjs';
 import { logReads } from '../skills/geppetto-adopt/scripts/hook-events.mjs';
-import { newCheck, updateHealth } from '../skills/geppetto-adopt/scripts/health.mjs';
+import { keepWeeklyNotices, newCheck, updateHealth } from '../skills/geppetto-adopt/scripts/health.mjs';
 import { latestWeeklyReport, newWeeklyDraft, publishWeeklyReport } from '../skills/geppetto-adopt/scripts/weekly-report.mjs';
 
 const dayMs = 86_400_000;
@@ -36,8 +36,14 @@ test('weekly curation publishes measured trends and at most two written proposal
   assert.equal(await latestWeeklyReport(root), report);
   assert.equal(await publishWeeklyReport(root, snapshot, { now: now + 3600_001 }), report);
   assert.ok(get(root, report).includes('Generated: ' + new Date(now + 3600_001).toISOString()));
+  const rerun = await publishWeeklyReport(root, snapshot, { now: now + 3600_002, archiveRun: true, outcomes: [{
+    status: 'rejected', project: 'fixture', title: proposal.title, reason: 'Too little improvement', before: 100, after: 95,
+  }] });
+  assert.notEqual(rerun, report);
+  assert.equal(await latestWeeklyReport(root), rerun);
+  assert.match(get(root, rerun), /Baseline: 100\. Candidate: 95/);
   await publishWeeklyReport(root, { status: 'unavailable' }, { now: now + dayMs });
-  assert.equal(await latestWeeklyReport(root), report);
+  assert.equal(await latestWeeklyReport(root), rerun);
 });
 
 test('weekly curation can read exact registered context files without allowing adjacent files', async t => {
@@ -81,6 +87,12 @@ test('the next fresh session gets each weekly outcome once, including a proposed
   put(root, '.geppetto/config.json', { turnChecks: [] });
   const outcome = { status: 'proposed', project: 'fixture', title: 'Reuse test setup', benefit: 'time', before: 411, after: 12, pr: 'https://github.com/example/fixture/pull/42' };
   await updateHealth(home, checks => { checks['job:curate-skills'] = { ...newCheck(), state: 'ok', receipt: { runId: 'fixture', outcomes: [outcome] } }; }, now);
+  await updateHealth(home, async checks => {
+    const prior = checks['job:curate-skills'];
+    const check = { ...newCheck(), state: 'ok', receipt: { runId: 'rerun', outcomes: [] } };
+    await keepWeeklyNotices(home, check, prior);
+    checks['job:curate-skills'] = check;
+  }, now + 1);
   const start = session_id => handleEvent({ cwd: root, session_id, hook_event_name: 'SessionStart' }, {
     home, now: () => now, runCommand: () => ({ status: 0, stdout: '' }), queueHealthRepair: () => {},
   });

@@ -201,6 +201,7 @@ if (isMain(import.meta.url)) {
 
 export function printMetrics(report) {
   console.log(`Geppetto metrics: ${report.project}`);
+  if (report.excludedCommandTimings) console.log(`Excluded ${report.excludedCommandTimings} historical timings without process duration.`);
   for (const [source, coverage] of Object.entries(report.coverage)) {
     console.log(`${source}: ${coverage.status}, ${coverage.observed} observed${coverage.limit ? ` (latest ${coverage.limit} maximum)` : ''}${coverage.first ? `, ${coverage.first} to ${coverage.last}` : ''}`);
   }
