@@ -85,6 +85,7 @@ test('an eligible substantial turn requires a provider screen event for the curr
 test('provider screening checks paid selection, admission and the calibrated deadline', () => {
   const result = spawnSync('python', ['-B', 'skills/requirements-blast-radius/scripts/test_screen.py',
     'ScreenChecks.test_latest_decider_uses_filtered_catalog_and_daily_cache',
+    'ScreenChecks.test_selected_model_is_checkpointed_before_chunk_cache_lookup',
     'ScreenChecks.test_rate_limit_honors_retry_after_and_reports_http_time_separately',
     'ScreenChecks.test_free_admission_keeps_spacing_when_a_cooldown_ends',
     'ScreenChecks.test_screen_budget_covers_the_repository_at_observed_provider_throughput',

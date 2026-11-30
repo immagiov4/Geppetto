@@ -373,7 +373,7 @@ def has_paid_pricing(pricing):
 
 
 def latest_decider(home):
-    cache = home / '.geppetto' / 'latest-decider.json'
+    cache = home / '.geppetto' / 'latest-decision-model.json'
     day = int(time.time() / UTC_DAY_SECONDS)
     try:
         saved = json.loads(cache.read_text(encoding='utf-8'))
@@ -620,6 +620,7 @@ def screen_provider(args, request, chunks, cache, rows, errors, start, inventory
                 'model': args.model, 'workers': admission.workers,
             })
 
+    checkpoint()
     # Measure provider throughput on cache misses while keeping every worker available.
     cached, pending = [], []
     for chunk in chunks:
@@ -628,7 +629,6 @@ def screen_provider(args, request, chunks, cache, rows, errors, start, inventory
         else:
             pending.append(chunk)
     pending.sort(key=lambda chunk: len(chunk['source']), reverse=True)
-    checkpoint()
     scoring_started = time.perf_counter()
     checkpoint_at = scoring_started + CHECKPOINT_INTERVAL_SECONDS
     successful_requests = 0

@@ -28,7 +28,7 @@ The JSON result contains the revision, file and chunk counts, ranking, originati
 
 ## Observability
 
-On a Perplexity fallback, the result records `model_fallback_reason` and the hook journal records `modelFallbackReason`. The model fields identify the requested model and the build reported by OpenRouter.
+On a Perplexity fallback, the hook journal records `modelFallbackReason`. The result file records `model_fallback_reason` when the screen completes, returns a partial ranking, or times out after selection. If the screen fails without writing a result file, use the run ID printed by the command to find the journal entry. The model fields identify the requested model and the build reported by OpenRouter.
 
 Match the result JSON and the local hook journal by `screenRun`. Check `calibration_chunks_per_second`, `observed_chunks_per_second`, `estimated_seconds`, `budget_seconds` and `wall_seconds` against the completed chunk count. For provider runs, `queue_seconds` sums admission waits and retry pauses after work starts on a chunk. `provider_request_seconds` sums scoring HTTP round trips, including network time and any queue hidden inside OpenRouter. The Decisions response does not expose its internal wait or inference-only time. The result leaves `model_seconds` unset when there is no model timing and reports the reason. Parallel request totals can exceed wall time. Cached chunks add no request time or new charges. A timed-out receipt reflects the last checkpoint. In-flight work can still be billed, and some failed or successful responses may omit charges.
 
