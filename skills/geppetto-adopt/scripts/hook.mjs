@@ -56,10 +56,10 @@ async function learningFiles(root) {
   }
   return files;
 }
-async function learningBaselines(root, home) {
+async function learningBaselines(root, home, gitProject = true) {
   const memoryRoot = (await memorySettings(root, home))?.localPath;
   return {
-    learningFiles: await learningFiles(root),
+    learningFiles: gitProject ? await learningFiles(root) : null,
     memoryRoot,
     memoryLearningFiles: memoryRoot && run('git', ['rev-parse', '--is-inside-work-tree'], { cwd: memoryRoot }).status === 0
       ? await learningFiles(memoryRoot) : null,
@@ -697,13 +697,16 @@ async function completionEvent(event, reviewArchive, home) {
   const kind = event.hook_event_name;
   if (process.env.GEPPETTO_LEARNING_CHILD === '1' || !event.session_id || !['UserPromptSubmit', 'PreToolUse', 'PostToolUse', 'Stop'].includes(kind)) return {};
   const root = await projectRoot(event.cwd ?? '.'); if (!await exists(resolve(root, '.geppetto/config.json'))) return {}; const policy = await reviewPolicy(root);
-  if (run('git', ['rev-parse', '--verify', 'HEAD'], { cwd: root }).status !== 0) return {};
+  const gitProject = run('git', ['rev-parse', '--verify', 'HEAD'], { cwd: root }).status === 0;
+  const hermes = event.harness === 'hermes';
+  if (!gitProject && !hermes) return {};
   if (!Number.isSafeInteger(policy.threshold) || policy.threshold <= 0 || ![policy.docGlobs, policy.testGlobs].every(globs => Array.isArray(globs) && globs.every(glob => typeof glob === 'string'))) throw new UsageError('Invalid hooks.reviewGate threshold or globs.');
   return withTurnLock(`${turnStatePath(root, event.session_id)}.lock`, async () => {
   const statePath = turnStatePath(root, event.session_id);
   const startup = await jsonFile(`${statePath}.startup-review.json`, {});
   const watched = new Set(Object.keys(startup));
   let state = currentState(await jsonFile(statePath, null)), fresh = false, resumedTurn = false, checkpoint, checkpointError;
+  if (hermes && kind === 'Stop' && state?.turn !== event.turn_id) return {};
   if (state && event.turn_id && state.turn !== event.turn_id) {
     await atomicJson(turnStatePath(root, event.session_id, state.turn), state);
     const resumed = currentState(await jsonFile(turnStatePath(root, event.session_id, event.turn_id), null));
@@ -716,10 +719,11 @@ async function completionEvent(event, reviewArchive, home) {
   if (!state || (event.turn_id ? state.turn !== event.turn_id : kind === 'UserPromptSubmit' && !event.steering &&
       (!checkpoint || (checkpoint.userMessage && !completesPendingMessage(state, checkpoint))))) {
     await ignoreLocalFiles(root, ['/turns.jsonl', '/reviews.jsonl', '/hook-state/', '/hook-events.jsonl']);
-    const base = gitOutput(root, ['rev-parse', 'HEAD']);
+    if (hermes && kind !== 'UserPromptSubmit') return {};
+    const base = gitProject ? gitOutput(root, ['rev-parse', 'HEAD']) : '';
     const prior = event.turn_id ? currentDecision(await jsonFile(decisionPath(root, event.session_id, event.turn_id), null)) : null;
     fresh = !prior;
-    state = { harness: event.harness, turnStartedAt: Date.now(), reviewArchive, transcript_path: event.transcript_path ? resolve(event.cwd ?? root, event.transcript_path) : state?.transcript_path, turn: event.turn_id ?? randomUUID(), previousTurnId: state?.turn ?? null, epoch: prior?.epoch ?? 'initial', userEpoch: prior?.userEpoch, userDecisionIndex: prior?.userDecisionIndex ?? 0, initialMessagePending: !prior, promptCursor: state?.promptCursor, base, worktree: await worktreeFingerprint(root), ...await learningBaselines(root, home), ...(await reviewSnapshot(root, base, policy, watched)) };
+    state = { harness: event.harness, turnStartedAt: Date.now(), reviewArchive, transcript_path: event.transcript_path ? resolve(event.cwd ?? root, event.transcript_path) : state?.transcript_path, turn: event.turn_id ?? randomUUID(), previousTurnId: state?.turn ?? null, epoch: prior?.epoch ?? 'initial', userEpoch: prior?.userEpoch, userDecisionIndex: prior?.userDecisionIndex ?? 0, initialMessagePending: !prior, promptCursor: state?.promptCursor, base, ...(gitProject ? { worktree: await worktreeFingerprint(root), ...await learningBaselines(root, home), ...await reviewSnapshot(root, base, policy, watched) } : { worktree: '', snapshot: '', ...await learningBaselines(root, home, false) }) };
     await atomicJson(statePath, state);
   }
   const context = recordContext.getStore();
@@ -770,11 +774,15 @@ async function completionEvent(event, reviewArchive, home) {
       }
     }
   }
-  if (kind === 'UserPromptSubmit') return {};
-  if (kind === 'Stop') { const staged = currentDecision(await jsonFile(decisionPath(root, event.session_id, state.turn), null)); const learning = await learningGate(root, state, statePath, event, staged, home); if (learning.decision) return learning; }
+  if (kind === 'UserPromptSubmit') return hermes ? { turnChecks: hermesTurnPrompt(event, turnPolicy(turnConfig)) } : {};
+  if (kind === 'Stop') { const staged = currentDecision(await jsonFile(decisionPath(root, event.session_id, state.turn), null)); const learning = await learningGate(root, state, statePath, hermes ? { ...event, stop_hook_active: true } : event, staged, home); if (learning.decision) return learning; }
   if (['PreToolUse', 'PostToolUse'].includes(kind)) return editingEvent(root, state, statePath, event, turnPolicy(turnConfig));
-  if (policy.enabled === false) return {};
   if (kind !== 'Stop') return {};
+  if (hermes) {
+    await persistTurn(root, state, event, { status: 'not-enforced' });
+    return {};
+  }
+  if (policy.enabled === false) return {};
   const reviews = await localRecords(root, 'reviews', { currentWorktree: true });
   const records = [];
   for (const record of reviews) if (record.provenance === 'active-turn' && record.evidence?.kind === 'review-runner' && await exists(resolve(root, '.geppetto/hook-state', `review-${record.base}-${record.hash}.json`))) records.push(record);
@@ -810,23 +818,35 @@ async function completionEvent(event, reviewArchive, home) {
   if (block && !strict) block = first;
   if (status === 'block' && !block) status = 'second-stop';
   await logHookEvent(root, { hook: 'reviewGate', status, disposition: block ? (first ? 'denied' : 'retry-denied') : status === 'second-stop' ? 'unresolved' : status, retry, lines, sinceReview, hash: current.hash }, event);
-  if (staged && !block) {
+  if (!block) await persistTurn(root, state, event, { status, lines, sinceReview, hash: current.hash }, staged);
+  let review_blocked = false; try { review_blocked = !['reviewed', 'below-threshold', 'external-change'].includes(status) && (await readFile(blockPath, 'utf8')) === 'block'; } catch (error) { if (error.code !== 'ENOENT') throw error; }
+  return { ...(block ? { decision: 'block', reason: [...reasons, ...(strict ? [`For an explicit override, run ${overrideCommand(event, state, 'stop')} with the real reason.`] : [])].join('\n') } : {}), review_blocked }; }); }
+async function persistTurn(root, state, event, review, staged) {
+  staged ??= currentDecision(await jsonFile(decisionPath(root, event.session_id, state.turn), null));
+  if (staged) {
     const marker = `${decisionPath(root, event.session_id, state.turn)}.recorded`; if (await claimFile(marker)) try {
       const transcriptPath = state.transcript_path ?? null, transcriptOffset = transcriptPath ? (await lstat(transcriptPath)).size : null; const decisions = staged.decisions, first = decisions[0]; const edited = await lstat(`${decisionPath(root, event.session_id, state.turn)}.edited`).then(() => true, error => { if (error.code === 'ENOENT') return false; throw error; });
-      await appendRecord(root, 'turns', { ...staged.value, requestedAt: first.requestedAt, decidedAt: first.decidedAt, decisions, userDecisionIndex: staged.userDecisionIndex ?? 0, edited, addedSeconds: decisions.reduce((sum, d) => sum + Math.max(0, Date.parse(d.decidedAt) - Date.parse(d.requestedAt)) / 1000, 0), review: { status, lines, sinceReview, hash: current.hash }, sessionId: event.session_id, turnId: state.turn, previousTurnId: state.previousTurnId, ts: new Date().toISOString(), transcriptPath, transcriptOffset });
+      await appendRecord(root, 'turns', { ...staged.value, requestedAt: first.requestedAt, decidedAt: first.decidedAt, decisions, userDecisionIndex: staged.userDecisionIndex ?? 0, edited, addedSeconds: decisions.reduce((sum, d) => sum + Math.max(0, Date.parse(d.decidedAt) - Date.parse(d.requestedAt)) / 1000, 0), review, sessionId: event.session_id, turnId: state.turn, previousTurnId: state.previousTurnId, ts: new Date().toISOString(), transcriptPath, transcriptOffset });
       await logHookEvent(root, { hook: 'turnGate', status: 'recorded' }, event);
     } catch (error) { await unlink(marker); throw error; }
   }
-  let review_blocked = false; try { review_blocked = !['reviewed', 'below-threshold', 'external-change'].includes(status) && (await readFile(blockPath, 'utf8')) === 'block'; } catch (error) { if (error.code !== 'ENOENT') throw error; }
-  return { ...(block ? { decision: 'block', reason: [...reasons, ...(strict ? [`For an explicit override, run ${overrideCommand(event, state, 'stop')} with the real reason.`] : [])].join('\n') } : {}), review_blocked }; }); }
+}
 function queueHealthRepair(home) {
   const child = spawn(process.execPath, [fileURLToPath(new URL('./heal.mjs', import.meta.url))], { cwd: tmpdir(), detached: true, stdio: 'ignore', windowsHide: true, env: { ...process.env, HOME: home, USERPROFILE: home } });
   child.on('error', () => {});
   child.unref();
 }
+function hermesTurnPrompt(event, { checks }) {
+  const semantic = checks.filter(({ id }) => id === 'feedback' || id === 'frustration');
+  if (!semantic.length) return '';
+  const schema = Object.fromEntries(checks.map(({ id }) => [id, { [decisionFields(id)[0]]: false }]));
+  return `Geppetto turn checks: evaluate the current user message in context. Plain steering is not feedback or frustration; if neither applies, do not record anything. If either applies, apply the relevant skill and record the decision before answering, even on a direct reply. From ${event.cwd}, run ${recordCommand(event.session_id, event.turn_id)}. Minimal schema: ${JSON.stringify(schema)}. Set userCorrection true only when this message corrects preceding work. Close frustration before answering by recording a learning outcome (lesson, covered, one-off, or blocked) with its concrete reason and applicable path/key.\n${semantic.map(({ id, question, skill }) => `${id}: ${question} If true, use $${skill} and supply ${decisionFields(id).slice(1).join(' and ')}.`).join('\n')}`;
+}
+
 async function dispatch(event, { runCommand = run, now = Date.now, home, codexHome = nativeReviewHome(), queueHealthRepair: queueRepair = queueHealthRepair } = {}) {
   if (!event || typeof event !== 'object') throw new UsageError('Hook input must be an event object');
   const learningChild = process.env.GEPPETTO_LEARNING_CHILD === '1';
+  if (event.harness === 'hermes') return completionEvent(event, resolve(codexHome), home);
   if (event.hook_event_name === 'SessionStart') {
     if (learningChild) return {};
     const result = await (async () => {

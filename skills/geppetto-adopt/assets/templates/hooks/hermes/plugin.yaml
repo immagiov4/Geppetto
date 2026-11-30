@@ -4,8 +4,9 @@ description: "Geppetto memory indexes and deterministic learning reminders. Disa
 author: Hermes Agent
 manifest_version: 2
 api_version: 1
-platforms: [windows]
+platforms: [linux, windows]
 provides_hooks:
   - subagent_start
   - pre_llm_call
+  - post_llm_call
   - transform_tool_result

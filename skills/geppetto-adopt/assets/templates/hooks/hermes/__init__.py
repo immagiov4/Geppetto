@@ -41,10 +41,10 @@ def _reminder(reason):
 
 
 def before_turn(session_id='', turn_id='', parent_session_id='', **_):
-    if not session_id or session_id in _CHILD_SESSIONS:
+    if not session_id or parent_session_id or session_id in _CHILD_SESSIONS:
         return None
     result = _run({'phase': 'begin', 'session_id': session_id, 'turn_id': turn_id})
-    parts = [part for part in (result['memory'], _reminder(result['learning'])) if part]
+    parts = [part for part in (result['memory'], result['turnChecks'], _reminder(result['learning'])) if part]
     return {'context': '\n\n'.join(parts)} if parts else None
 
 
@@ -71,8 +71,14 @@ def after_tool(result=None, session_id='', turn_id='', tool_call_id='', duration
     return result + '\n\n' + reminder
 
 
+def after_turn(session_id='', turn_id='', **_):
+    if session_id and turn_id and session_id not in _CHILD_SESSIONS:
+        _run({'phase': 'finish', 'session_id': session_id, 'turn_id': turn_id})
+
+
 def register(ctx):
     global _CTX
     _CTX = ctx
     ctx.register_hook('pre_llm_call', before_turn)
+    ctx.register_hook('post_llm_call', after_turn)
     ctx.register_hook('transform_tool_result', after_tool)

@@ -17,6 +17,7 @@ Source procedures live in `skills/`; root manifests expose the plugin. `install.
 | Memory consolidation from revision scan to local fast-forward | `memory-maintenance.mjs`, `memory-scan.mjs`, `memory-ops.mjs`, `memory-runner.mjs` |
 | Machine health, repair evidence and session notices | `health.mjs`, `heal.mjs`, `local-lock.mjs` |
 | PR feedback, pre-edit decisions and completion review | `hook.mjs`, `turn-checks.mjs` |
+| Hermes semantic turn entry and completion | `assets/templates/hooks/hermes/`, `hook.mjs` |
 | Antigravity hook contract adapter and context delivery | `antigravity.mjs` |
 | Learning activity and in-turn reminders | `learn-nudge.mjs` |
 | Weekly subscription CLI execution | `learn-runner.mjs` |
@@ -35,5 +36,7 @@ Source procedures live in `skills/`; root manifests expose the plugin. `install.
 Tests exercise public script and hook flows with temporary repositories and injected providers. `scripts/check-skills.mjs` checks the distributable inventory and document links. [Memory retrieval](memory-retrieval.md) describes recursive indexing; [learning](../skills/geppetto-learn/references/ingestion.md) owns the in-turn lifecycle.
 
 ## Observability
+
+The Hermes adapter asks the active model to record applicable feedback or frustration using the canonical turn command. Native completion writes the result to `turns.jsonl`; correlate it with `learningGate` and `turnGate` entries in `hook-events.jsonl` by session and turn ID. For a non-Git Hermes profile these journals are under `.geppetto/`; Git projects use the shared Git Geppetto directory. Hermes completion observes unresolved outcomes but cannot block the response. Ordinary steering does not need a record.
 
 The mapped scripts expose gate diagnostics, audit readiness and hook-event records at their owning boundaries. The [adoption checks](adoption.md#observability) describe their runtime evidence; this map records source ownership, which remains a source-review responsibility.
