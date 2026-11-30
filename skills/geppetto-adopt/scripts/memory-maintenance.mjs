@@ -1,7 +1,7 @@
 import { spawn } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import { appendFile, realpath, writeFile } from 'node:fs/promises';
-import { resolve } from 'node:path';
+import { relative, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
 import { contained, rejectSymlinks, run } from './common.mjs';
 import { memorySettings } from './memory-config.mjs';
@@ -133,22 +133,34 @@ async function runInCheckout({ home, cwd, settings, runId, prior, template, star
   const origin = remote ? git(cwd, ['config', '--get', 'remote.' + remote + '.url']) : '';
   const repo = createHash('sha256').update(cwd + '\0' + origin).digest('hex');
   const head = currentHead(cwd), branch = currentBranch(cwd);
+  if (!remote && settings?.repo && relative(cwd, resolve(cwd, settings.repo)) !== '') {
+    throw new MemoryRemoteError('The configured shared memory repository has no Git remote. Restore it before maintenance can publish.');
+  }
   const pending = prior.pendingPublication;
   if (pending) {
     if (pending.repo !== repo || pending.branch !== branch) return {
       outcome: 'refused', reason: 'A pending memory commit belongs to a different checkout or branch. Restore that checkout to publish it.',
     };
-    if (run('git', ['merge-base', '--is-ancestor', pending.commit, head], { cwd }).status === 0) {
-      Object.assign(details, { commit: pending.commit, published: false });
-      if (!remote || !publishMemory(cwd, settings, pending)) return {
+    const ancestry = run('git', ['merge-base', '--is-ancestor', pending.commit, head], { cwd }).status;
+    if (ancestry === 0) {
+      Object.assign(details, { revision: pending.commit, commit: pending.commit, published: false });
+      if (!publishMemory(cwd, settings, pending)) return {
         outcome: 'refused', reason: 'The memory commit is local. Check write access and branch alignment on the configured remote.',
       };
       details.published = true;
       await log({ phase: 'publication', commit: pending.commit, published: true });
+      const { consolidation } = pending;
+      return {
+        outcome: Object.keys(consolidation?.conflicts ?? {}).length ? 'needs_human' : 'done',
+        repo, lastRunSha: pending.lastRunSha, consolidation, publishedPending: true, verified: true,
+      };
     }
+    if (ancestry !== 1 || pending.applied || head !== pending.base) return {
+      outcome: 'refused', reason: 'The pending memory commit could not be located on its original branch. Reconcile its publication before continuing.',
+    };
     await updatePublication(null);
   }
-  const oldReviewedReceipt = prior.receipt?.outcome === 'reviewed' && prior.receipt.proposed == null;
+  const oldReviewedReceipt = prior.needsMemoryRescan || (prior.receipt?.outcome === 'reviewed' && prior.receipt.proposed == null);
   const { windows, lastRunSha } = revisionWindows(cwd, head, oldReviewedReceipt ? {} : prior.cursors?.[repo] ?? {}, buckets);
   const previous = oldReviewedReceipt ? {} : prior.consolidation?.[repo] ?? {};
   const scan = scanMemory({ cwd, head, windows, dirty: dirtyPaths(cwd), selected: buckets, prior: previous, started, cadence });
@@ -219,21 +231,13 @@ async function runInCheckout({ home, cwd, settings, runId, prior, template, star
     }
     if (!verifyEdits(scan, edits)) return { outcome: 'incomplete', reason: 'The approved subset did not pass link or index verification.' };
     if (!sameBase(cwd, head, branch)) return { outcome: 'retry', reason: 'The memory checkout changed during maintenance.' };
-    const beforeFastForward = remote ? commit => updatePublication({ repo, branch, commit }) : undefined;
+    const beforeFastForward = remote ? commit => updatePublication({ repo, branch, commit, base: head }) : undefined;
     const integrated = edits.size ? await integrate({ cwd, head, branch, temporary, edits, log, execute, beforeFastForward }) : head;
     if (!integrated) {
       if (remote) await updatePublication(null);
       return { outcome: 'retry', reason: 'The memory checkout changed or Git could not fast-forward safely.' };
     }
     if (edits.size) details.commit = integrated;
-    if (edits.size && remote) {
-      details.published = publishMemory(cwd, settings, { branch, commit: integrated });
-      await log({ phase: 'publication', commit: integrated, published: details.published });
-      if (!details.published) return {
-        outcome: 'refused', reason: 'The memory commit is local. Check write access and branch alignment on the configured remote.',
-      };
-      await updatePublication(null);
-    }
     for (const scope of Object.keys(windows)) if (lastRunSha[scope] === head) lastRunSha[scope] = integrated;
     const finalTree = integrated === head ? scan.tree : trackedTree(cwd, integrated);
     for (const path of edits.keys()) {
@@ -247,9 +251,17 @@ async function runInCheckout({ home, cwd, settings, runId, prior, template, star
     for (const path of Object.keys(findings)) if (!Object.hasOwn(seen, path) || edits.has(path)) delete findings[path];
     const consolidation = { pending: [...scan.pending].sort(), seen, findings, conflicts, rotation };
     Object.assign(details, { revision: integrated, commit: details.commit ?? null, deferred: scan.pending.size, conflicts: Object.keys(conflicts).length });
+    if (edits.size && remote) {
+      await updatePublication({ repo, branch, commit: integrated, base: head, applied: true, lastRunSha, consolidation });
+      details.published = publishMemory(cwd, settings, { branch, commit: integrated });
+      await log({ phase: 'publication', commit: integrated, published: details.published });
+      if (!details.published) return {
+        outcome: 'refused', reason: 'The memory commit is local. Check write access and branch alignment on the configured remote.',
+      };
+    }
     return {
       outcome: details.conflicts ? 'needs_human' : details.commit ? 'done' : usage.calls ? 'reviewed' : 'no_change',
-      repo, lastRunSha, consolidation, verified: true,
+      repo, lastRunSha, consolidation, publishedPending: Boolean(edits.size && remote), verified: true,
     };
   } finally {
     if (temporary) await removeMemoryRun(temporary, cwd);
@@ -266,6 +278,9 @@ export async function maintainMemory({ home, cwd, job, template, runner, now = D
     const updatePublication = pending => updateHealth(home, checks => {
       checks[memoryJobId].pendingPublication = pending;
     }, now());
+    if (prior.receipt?.outcome === 'reviewed' && prior.receipt.proposed == null && !prior.needsMemoryRescan) {
+      await updateHealth(home, checks => { checks[memoryJobId].needsMemoryRescan = true; }, now());
+    }
     const usage = { calls: 0, tokens: 0 }, details = {};
     const journal = machinePath(home, 'maintain-memory.log');
     const log = async row => {
@@ -291,8 +306,12 @@ export async function maintainMemory({ home, cwd, job, template, runner, now = D
         const check = checks[memoryJobId];
         const state = outcome === 'needs_human' || outcome === 'refused' ? 'blocked' : verified ? 'ok' : 'degraded';
         finishJobCheck(check, { state, receipt, prior, now: finished });
-        if (verified) Object.assign(check, { lastRunSha, cursors: { ...prior.cursors, [repo]: lastRunSha },
-          consolidation: { ...prior.consolidation, [repo]: consolidation } });
+        if (result.publishedPending) delete check.pendingPublication;
+        if (verified && lastRunSha) {
+          Object.assign(check, { lastRunSha, cursors: { ...prior.cursors, [repo]: lastRunSha },
+            consolidation: { ...prior.consolidation, [repo]: consolidation } });
+          delete check.needsMemoryRescan;
+        }
       }, finished);
     }
     return verified && outcome !== 'needs_human' ? 0 : 1;

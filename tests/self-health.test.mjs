@@ -1,12 +1,12 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { existsSync, mkdirSync, renameSync, symlinkSync, unlinkSync, utimesSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, renameSync, symlinkSync, unlinkSync, utimesSync } from 'node:fs';
 import { setTimeout as delay } from 'node:timers/promises';
 import { delimiter, resolve } from 'node:path';
 import { fixture, get, put, invoke, git, repo, restoreEnv } from './helpers.mjs';
 import { handleEvent } from '../skills/geppetto-adopt/scripts/hook.mjs';
-import { withTurnLock } from '../skills/geppetto-adopt/scripts/turn-messages.mjs';
-import { run } from '../skills/geppetto-adopt/scripts/common.mjs';
+import { turnStatePath, withTurnLock } from '../skills/geppetto-adopt/scripts/turn-messages.mjs';
+import { withCommandDeadline } from '../skills/geppetto-adopt/scripts/common.mjs';
 import { newCheck } from '../skills/geppetto-adopt/scripts/health.mjs';
 
 const hour = 60 * 60 * 1000;
@@ -352,15 +352,31 @@ async function waitFor(done) {
 }
 
 
-test('an active turn hook times out a hung Git operation and releases its session lock', async t => {
-  const home = fixture(t);
-  const lock = resolve(home, 'turn.lock');
-  const result = await withTurnLock(lock, () => {
-    return run(process.execPath, ['-e', 'setTimeout(() => {}, 800)'], { timeout: 0 });
-  }, { home, timeoutMs: 200 });
-  assert.equal(result.error?.code, 'ETIMEDOUT');
-  assert.equal(await withTurnLock(lock, () => 'entered', { home }), 'entered');
+test('a native PreToolUse hook releases its lock when Git status reaches the deadline', async t => {
+  const home = fixture(t), cwd = fixture(t, { maxRetries: 10, retryDelay: 100 }), session_id = 'slow-git';
+  assert.equal(git(cwd, ['init']).status, 0);
+  put(cwd, 'app.txt', 'tracked');
+  assert.equal(git(cwd, ['add', '.']).status, 0);
+  assert.equal(commit(cwd), 0);
+  put(cwd, '.geppetto/config.json', {});
+  const lock = turnStatePath(cwd, session_id) + '.lock';
+  const monitor = resolve(cwd, 'slow-monitor.sh');
+  const proof = resolve(cwd, 'hook-git-proof').replaceAll('\\', '/');
+  const heldByHook = lock.replaceAll('\\', '/');
+  const finished = resolve(home, 'monitor-finished').replaceAll('\\', '/');
+  put(cwd, 'slow-monitor.sh', [
+    '#!/bin/sh', "if test -f '" + heldByHook + "'; then printf held > '" + proof + "'; fi",
+    'cd /', 'sleep 4', "printf done > '" + finished + "'", "printf 'done\\0'", '',
+  ].join('\n'));
+  chmodSync(monitor, 0o755);
+  assert.equal(git(cwd, ['config', 'core.fsmonitorHookVersion', '2']).status, 0);
+  assert.equal(git(cwd, ['config', 'core.fsmonitor', monitor.replaceAll('\\', '/')]).status, 0);
+  const event = { cwd, session_id, turn_id: 'fresh', hook_event_name: 'PreToolUse', tool_name: 'Read', tool_input: { file_path: 'app.txt' } };
+  await withCommandDeadline(2500, () => handleEvent(event, { home, harness: 'codex' }));
   assert.equal(existsSync(lock), false);
+  assert.match(get(cwd, '.git/geppetto/hook-events.jsonl'), /Geppetto hook exceeded its execution budget/);
+  assert.equal(get(cwd, 'hook-git-proof'), 'held');
+  await waitFor(() => existsSync(finished));
   assert.equal(existsSync(resolve(home, '.geppetto/self-heal.jsonl')), false);
 });
 

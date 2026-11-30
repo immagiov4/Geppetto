@@ -841,28 +841,34 @@ export async function handleEvent(event, options) {
 async function handleWithEvidence(event, options) {
   try { return await dispatch(event, options); }
   catch (error) {
+    const timedOut = error.code === 'GEPPETTO_HOOK_DEADLINE' || commandSignal()?.aborted;
     const phase = event?.hook_event_name;
     if (!['PreToolUse', 'PostToolUse', 'Stop'].includes(phase)) throw error;
     const diagnostic = error => redact(error.message).replace(/[\r\n]+/g, ' ').slice(0, 500);
     let journalError;
     try {
-      const root = await projectRoot(event.cwd ?? '.');
-      const statePath = turnStatePath(root, event.session_id ?? 'unknown');
-      // Recovery must tolerate the state corruption that brought the hook here.
-      const state = await jsonFile(statePath, null).catch(() => null);
-      const context = recordContext.getStore();
-      if (context && state && (!event.turn_id || event.turn_id === state.turn)) {
-        context.turnId ??= state.turn;
-        context.epoch ??= state.epoch;
-      }
-      await ignoreLocalFiles(root, ['/hook-state/']);
-      await mkdir(dirname(statePath), { recursive: true });
-      const marker = statePath + '.' + digest(JSON.stringify([context?.turnId, context?.epoch, phase])) + '.error';
-      if (await claimFile(marker)) try {
-        await logHookEvent(root, { hook: 'completion', phase, status: 'error', eligibleEdit: phase === 'PreToolUse' && modifyingTool(event), error: diagnostic(error) }, event);
-      } catch (cause) { await unlink(marker); throw cause; }
+      await withCommandDeadline(2500, async () => {
+        const root = await projectRoot(event.cwd ?? '.');
+        const statePath = turnStatePath(root, event.session_id ?? 'unknown');
+        // Recovery must tolerate the state corruption that brought the hook here.
+        const state = await jsonFile(statePath, null).catch(() => null);
+        const context = recordContext.getStore();
+        if (context && state && (!event.turn_id || event.turn_id === state.turn)) {
+          context.turnId ??= state.turn;
+          context.epoch ??= state.epoch;
+        }
+        await ignoreLocalFiles(root, ['/hook-state/']);
+        await mkdir(dirname(statePath), { recursive: true });
+        const marker = statePath + '.' + digest(JSON.stringify([context?.turnId, context?.epoch, phase])) + '.error';
+        if (await claimFile(marker)) try {
+          await logHookEvent(root, { hook: 'completion', phase, status: 'error', eligibleEdit: phase === 'PreToolUse' && modifyingTool(event), error: diagnostic(error) }, event);
+        } catch (cause) { await unlink(marker); throw cause; }
+      }, { renew: timedOut });
     } catch (cause) {
       journalError = cause;
+    }
+    if (timedOut && phase === 'Stop' && (event.harness === 'codex' || !event.stop_hook_active)) {
+      return { decision: 'block', reason: 'Geppetto could not finish checking this turn before the hook deadline. Retry the check with the checkout available.' };
     }
     if (phase !== 'Stop' || journalError) {
       const fallback = journalError ? ' Journal error: ' + diagnostic(journalError) : '';

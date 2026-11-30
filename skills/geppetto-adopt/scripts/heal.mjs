@@ -226,9 +226,11 @@ export async function heal({ home = userHome(), now = Date.now() } = {}) {
     });
     await updateHealth(home, checks => {
       syncScheduledChecks(checks, machine.jobs, now);
+      for (const [name] of jobs) checks[jobCheckId(name)].mechanicsCheckedAt = iso(now);
       for (const [id, { modified, reason }] of failures) {
         const check = checks[id];
-        if (check.phase === 'running' || (check.lastRun && Date.parse(check.lastRun) >= modified)) continue;
+        if (check.phase === 'running' || (check.receipt && !check.receipt.verified) ||
+            (check.lastRun && Date.parse(check.lastRun) >= modified)) continue;
         finishJobCheck(check, { state: 'broken', receipt: { outcome: 'no_receipt', verified: false, reason }, prior: check, now });
         check.lastRun = iso(modified);
       }

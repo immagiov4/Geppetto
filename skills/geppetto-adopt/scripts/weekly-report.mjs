@@ -1,4 +1,4 @@
-import { mkdir, mkdtemp, readFile, readdir, writeFile, link, unlink, rmdir } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, readdir, writeFile, rename, unlink, rmdir } from 'node:fs/promises';
 import { randomUUID } from 'node:crypto';
 import { basename, dirname, resolve } from 'node:path';
 import { atomicJson, jsonFile, rejectSymlinks, UsageError } from './common.mjs';
@@ -144,11 +144,12 @@ export async function publishWeeklyReport(root, report, { draft, now = Date.now(
   const directory = await reportsDirectory(root);
   const date = new Date(now).toISOString();
   const destination = resolve(directory, date.slice(0, 10) + '.md');
+  await rejectSymlinks(destination);
   const temporary = resolve(directory, '.' + randomUUID() + '.tmp');
   const proposals = draft ? await jsonFile(draft, []) : [];
   try {
     await writeFile(temporary, redact(renderReport(report, date, proposals)), { flag: 'wx', mode: 0o600 });
-    await link(temporary, destination).catch(error => { if (error.code !== 'EEXIST') throw error; });
+    await rename(temporary, destination);
     return destination;
   } finally {
     await unlink(temporary).catch(error => { if (error.code !== 'ENOENT') throw error; });

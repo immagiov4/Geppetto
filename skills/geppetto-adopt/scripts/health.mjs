@@ -188,12 +188,19 @@ export async function launcherFailure(home, name, check) {
   const file = await open(log.path, 'r');
   try {
     const { bytesRead } = await file.read(buffer, 0, buffer.length, log.size - buffer.length);
-    const last = buffer.subarray(0, bytesRead).toString('utf8').trimEnd().split('\n').at(-1);
-    const prefix = name + ' failure ';
-    if (!last?.includes(prefix)) return null;
-    const message = last.slice(last.indexOf(prefix) + prefix.length);
-    if (!/^(?:before run:|could not start the Node maintenance launcher)/.test(message)) return null;
-    return { modified: log.modified, reason: 'The maintenance launcher could not start the job. See ' + name + '.log.' };
+    const prefix = ' ' + name + ' ';
+    const lines = buffer.subarray(0, bytesRead).toString('utf8').trimEnd().split('\n').reverse();
+    for (const line of lines) {
+      const split = line.indexOf(prefix);
+      if (split < 0) continue;
+      const outcome = line.slice(split + prefix.length).trimEnd();
+      const timestamp = Date.parse(line.slice(0, split));
+      if (!Number.isFinite(timestamp) && outcome !== 'failure could not start the Node maintenance launcher') continue;
+      if (!/^(?:failure |success$|exit=0$)/.test(outcome)) continue;
+      if (!outcome.startsWith('failure ')) return null;
+      return { modified: Number.isFinite(timestamp) ? timestamp : log.modified, reason: 'The maintenance launcher could not start or complete the job. See ' + name + '.log.' };
+    }
+    return null;
   } finally { await file.close(); }
 }
 
@@ -207,7 +214,7 @@ export function syncScheduledChecks(checks, jobs, now) {
     const overdue = now - Date.parse(previous.lastRun ?? previous.monitoredSince ?? iso(monitoredSince)) > cadenceMs + day;
     const noReceipt = previous.state === 'ok' && (overdue || previous.receipt?.verified !== true ||
       (id === memoryJobId && previous.outcome === 'reviewed' && previous.receipt?.proposed == null));
-    checks[id] = { ...previous, cadenceMs, monitoredSince: previous.monitoredSince ?? iso(monitoredSince), mechanicsCheckedAt: iso(now),
+    checks[id] = { ...previous, cadenceMs, monitoredSince: previous.monitoredSince ?? iso(monitoredSince),
       ...(noReceipt && { state: 'degraded', outcome: 'no_receipt' }) };
   }
   for (const id of Object.keys(checks)) {

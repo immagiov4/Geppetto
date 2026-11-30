@@ -147,16 +147,14 @@ const job = ${JSON.stringify(maintenanceJobs)}.includes(process.argv[3]) ? proce
 const directory = ${JSON.stringify(resolve(home, '.geppetto'))};
 const credentialAssignment = ${credentialAssignment};
 ${redact.toString()}
-let outcome = 'success';
-if (job === 'maintain-memory') outcome = process.argv.includes('--dry-run') ? 'dry run' : 'exit=0';
-let started = false;
+const dryRun = process.argv.includes('--dry-run');
+let outcome = job === 'maintain-memory' ? 'exit=0' : 'success';
 try {
   const scripts = resolve(await maintenanceSource(${JSON.stringify(source.path)}), 'skills/geppetto-adopt/scripts'); const { main } = await import(pathToFileURL(resolve(scripts, 'maintenance.mjs')).href);
-  started = true;
   process.exitCode = (await main(process.argv.slice(2))) ?? 0;
   if (process.exitCode) outcome = 'failure exit=' + process.exitCode;
-} catch (error) { outcome = (started || process.argv.includes('--dry-run') ? 'failure ' : 'failure before run: ') + redact(String(error?.message ?? error)).replace(/[\\r\\n]+/g, ' '); console.error(outcome); process.exitCode = 1; }
-finally { await mkdir(directory, { recursive: true }); await appendFile(resolve(directory, job + '.log'), new Date().toISOString() + ' ' + job + ' ' + outcome + '\\n'); }
+} catch (error) { outcome = 'failure ' + redact(String(error?.message ?? error)).replace(/[\\r\\n]+/g, ' '); console.error(outcome); process.exitCode = 1; }
+finally { await mkdir(directory, { recursive: true }); await appendFile(resolve(directory, job + '.log'), new Date().toISOString() + ' ' + job + ' ' + (dryRun ? 'dry run ' : '') + outcome + '\\n'); }
 `;
 }
 /** Refresh the fixed OS entrypoint while the installer holds the machine lock. */

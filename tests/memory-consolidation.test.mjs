@@ -5,7 +5,7 @@ import { resolve } from 'node:path';
 import { fixture, get, put, git } from './helpers.mjs';
 import { maintainMemory } from '../skills/geppetto-adopt/scripts/memory-maintenance.mjs';
 
-import { isolatedCodexHome } from '../skills/geppetto-adopt/scripts/memory-runner.mjs';
+import { isolatedCodexHome, LearningAuthError } from '../skills/geppetto-adopt/scripts/memory-runner.mjs';
 
 const bucket = 'buckets/sample/';
 const page = '# Guidance\n\nFollow the documented exception.\n\nSource: https://example.test/guidance\n';
@@ -421,8 +421,44 @@ test('an unpublished maintenance commit stays visible and retries without making
     assert.equal(health().receipt.published, false);
   } finally { renameSync(unavailable, remote); }
   const commit = head();
-  assert.equal(await job(jsonRunner((_, input) => unchanged(input.items))), 0);
+  checkedGit(cwd, ['commit', '--amend', '-m', 'Rewritten by operator']);
+  const noModel = () => assert.fail('the publication retry called a model');
+  assert.equal(await job(noModel), 1);
+  assert.equal(health().state, 'blocked');
+  assert.equal(health().pendingPublication.commit, commit);
+  assert.match(health().escalation, /could not be located/);
+  checkedGit(cwd, ['reset', '--hard', commit]);
+  assert.equal(await job(noModel), 0);
   assert.equal(head(), commit);
   assert.equal(checkedGit(remote, ['rev-parse', 'HEAD']), commit);
   assert.equal(health().receipt.published, true);
+});
+
+
+test('a configured shared repository without a Git remote blocks maintenance', async t => {
+  const { home, cwd, job, health, base, head } = setup(t);
+  put(home, '.geppetto/config.json', { memory: { localPath: cwd, repo: 'https://example.test/intended.git' } });
+  assert.equal(await job(() => assert.fail('model called before checking the remote')), 1);
+  assert.equal(head(), base);
+  assert.equal(health().state, 'blocked');
+  assert.match(health().escalation, /no Git remote/);
+});
+
+
+test('a failed upgrade run retains the rescan for an older ambiguous review', async t => {
+  const { home, job, health } = setup(t);
+  assert.equal(await job(jsonRunner((_, input) => unchanged(input.items))), 0);
+  const path = '.geppetto/health.json';
+  const snapshot = JSON.parse(get(home, path));
+  delete snapshot.checks['job:maintain-memory'].receipt.proposed;
+  put(home, path, snapshot);
+  assert.equal(await job(() => { throw new LearningAuthError('Sign in before scanning memory.'); }), 1);
+  assert.equal(health().state, 'blocked');
+  let selected = false;
+  assert.equal(await job(jsonRunner((_, { items }) => {
+    selected ||= items.some(item => item.path === bucket + 'guidance.md');
+    return unchanged(items);
+  })), 0);
+  assert.equal(selected, true);
+  assert.equal(health().needsMemoryRescan, undefined);
 });

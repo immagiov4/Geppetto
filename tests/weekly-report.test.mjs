@@ -32,6 +32,8 @@ test('weekly curation publishes measured trends and at most two written proposal
   const text = get(root, report);
   for (const part of ['2026-11-21', 'node --test', '900 ms', '500 ms', '12000', '#8', '6 ms', 'Keep only if', 'weekly-fixture', '1 in the latest seven days', '(up to 100)']) assert.ok(text.includes(part), part);
   assert.equal(await latestWeeklyReport(root), report);
+  assert.equal(await publishWeeklyReport(root, snapshot, { now: now + 3600_001 }), report);
+  assert.ok(get(root, report).includes('Generated: ' + new Date(now + 3600_001).toISOString()));
   await publishWeeklyReport(root, { status: 'unavailable' }, { now: now + dayMs });
   assert.equal(await latestWeeklyReport(root), report);
 });

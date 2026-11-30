@@ -51,11 +51,12 @@ test('Windows launcher logs when Node cannot start', { skip: process.platform !=
 test('scheduled curation runs Codex from a plain directory with file-only tools and publishes a receipt', t => {
   const home = fixture(t), project = fixture(t);
   put(home, '.geppetto/machine.json', { jobs: { 'curate-skills': { status: 'scheduled' } }, projects: { [project]: {} } });
-  put(home, 'node_modules/@openai/codex/bin/codex.js', "const a=process.argv.slice(2); if(a[0]!=='exec')process.exit(1); if(!a.includes('--skip-git-repo-check')){console.error('Not inside a trusted directory');process.exit(1);} if(a[a.indexOf('--sandbox')+1]!=='read-only'||!a.includes('features.shell_tool=false'))process.exit(2); process.stdin.resume();");
+  put(home, 'node_modules/@openai/codex/bin/codex.js', "const a=process.argv.slice(2); if(a[0]!=='exec')process.exit(1); if(!a.includes('--skip-git-repo-check')){console.error('Not inside a trusted directory');process.exit(1);} if(a[a.indexOf('--sandbox')+1]!=='read-only'||!a.includes('features.shell_tool=false'))process.exit(2); require('node:fs').writeFileSync('codex-call.txt', 'curated'); process.stdin.resume();");
   const result = invoke('maintenance.mjs', ['--run', 'curate-skills'], {
     home, cwd: home, env: { PATH: home + delimiter + process.env.PATH },
   });
   assert.equal(result.status, 0, get(home, '.geppetto/curate-skills.log'));
+  assert.equal(get(project, 'codex-call.txt'), 'curated');
   assert.match(get(home, '.geppetto/curate-skills.log'), /Weekly metrics report:/);
   const check = JSON.parse(get(home, '.geppetto/health.json')).checks['job:curate-skills'];
   assert.equal(check.state, 'ok');
@@ -76,17 +77,22 @@ test('failed scheduled curation publishes non-success health and retains its rea
 });
 
 
-test('a launcher that cannot load its package invalidates an earlier healthy receipt', async t => {
+for (const stage of ['package', 'prompt']) test('a launcher failure loading the ' + stage + ' invalidates an earlier healthy receipt', async t => {
   const { heal } = await import('../skills/geppetto-adopt/scripts/heal.mjs');
   const { newCheck } = await import('../skills/geppetto-adopt/scripts/health.mjs');
   const home = fixture(t), name = 'curate-skills', id = 'job:' + name;
   const previous = new Date(Date.now() - 3_600_000).toISOString();
-  put(home, '.geppetto/machine.json', { jobs: { [name]: { status: 'scheduled' } } });
+  put(home, '.geppetto/machine.json', { projects: {}, hooks: {}, jobs: { [name]: { status: 'scheduled' } } });
   put(home, '.geppetto/health.json', { v: 1, writtenAt: previous, checks: { [id]: {
     ...newCheck(), state: 'ok', outcome: 'done', lastRun: previous, lastOk: previous, receipt: { verified: true },
   } } });
-  await refreshMaintenanceLauncher(home, { path: resolve(home, 'missing', '0.29.6') });
+  const source = stage === 'package' ? resolve(home, 'missing', '0.29.6') : fixture(t);
+  if (stage === 'prompt') put(source, 'skills/geppetto-adopt/scripts/maintenance.mjs',
+    "export async function main() { throw new Error('Memory prompt missing'); }");
+  await refreshMaintenanceLauncher(home, { path: source });
   assert.equal(invoke(resolve(home, '.geppetto/bin/maintenance-launcher.mjs'), ['--run', name], { home }).status, 1);
+  assert.equal(invoke(resolve(home, '.geppetto/bin/maintenance-launcher.mjs'), ['--run', name, '--dry-run'], { home }).status, 1);
+  await reconcileMachine(home, 'codex', { path: repo }, { home, memoryChoice: 'none', pluginHooks: true, scheduler: async () => null });
   await heal({ home });
   const result = JSON.parse(get(home, '.geppetto/health.json')).checks[id];
   assert.equal(result.state, 'broken');
