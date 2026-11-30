@@ -333,6 +333,7 @@ async function curateSkills(machine, job, source, dryRun = false) {
   for (const project of Object.keys(machine.projects ?? {})) if (!await exists(project)) { await writeFile(resolve(userHome(), `.geppetto/${name}.log`), `${new Date().toISOString()} ${name} skipped missing project ${redact(project)}\n`, { flag: 'a' }); delete machine.projects[project]; }
   for (const targets of Object.values(machine.projects ?? {})) for (const [target, source] of Object.entries(targets)) targets[target] = await maintenanceSource(source);
   const procedure = new URL('../../skill-learning-patterns/SKILL.md', import.meta.url);
+  const referenceRoot = fileURLToPath(new URL('../../', import.meta.url));
   const projects = machine.projects ?? {};
   const roots = [...new Set([...Object.keys(projects), ...Object.values(projects).flatMap(Object.values)])];
   if (dryRun) { console.log(JSON.stringify({ job: name, host: job.host ?? 'codex', source: fileURLToPath(source), roots })); return 0; }
@@ -364,11 +365,18 @@ async function curateSkills(machine, job, source, dryRun = false) {
         const context = JSON.stringify({ projects: machine.projects, memory: machine.memory, reports: localReports });
         const request = prompt + '\nResolved machine context: ' + context + '\n' +
           (draft ? 'Use ProposeExperiments for this registered project. ' : 'This destination has no project draft. Review its skills and skip ProposeExperiments. ') +
-          'Use Read on each of these exact context files first: ' + JSON.stringify(weeklyReads) + '.\n';
+          'Use Read on each of these exact context files first: ' + JSON.stringify(weeklyReads) + '.\n' +
+          'Make bundled Geppetto references absolute under this skills directory: ' + JSON.stringify(referenceRoot) + '. ' +
+          'Use project-relative paths for project files. Use the supplied summaries for journal evidence and other projects. ' +
+          'For shared memory, use the listed indices. Keep other linked files outside the read scope.\n';
         await executeLearning({ cwd, prompt: request, host: job.host ?? 'codex', output: output.fd,
           maintenance: true, weeklyDraft: draft, weeklyReads, weeklyErrors });
         const toolReceipts = await exists(weeklyErrors) ? (await readFile(weeklyErrors, 'utf8')).trim().split('\n').map(JSON.parse) : [];
-        if (toolReceipts.some(receipt => receipt.refused)) throw new Error('A curation read or proposal call was refused.');
+        if (toolReceipts.some(receipt => receipt.refused)) {
+          const reason = 'A curation read or proposal call was refused.';
+          problems.push(`${basename(cwd)}: ${reason}`);
+          await output.write('Curation degraded: ' + reason + '\n');
+        }
         const reads = new Set(toolReceipts.map(receipt => receipt.read));
         if (!weeklyReads.every(path => reads.has(path))) throw new Error('Read did not verify every curation context file.');
         if (draft) {

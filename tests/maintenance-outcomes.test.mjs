@@ -105,6 +105,7 @@ for (const mode of ['missing', 'refused']) test(`scheduled curation degrades whe
   const check = JSON.parse(get(home, '.geppetto/health.json')).checks['job:curate-skills'];
   assert.equal(check.state, 'degraded');
   assert.match(check.receipt.reason, mode === 'missing' ? /ProposeExperiments/ : /refused/);
+  assert.equal(check.receipt.reports.length, mode === 'refused' ? 1 : 0);
 });
 
 

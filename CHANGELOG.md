@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.31.1
+
+- Give the weekly curator the absolute reference directory and preserve valid proposals when an additional refused call degrades a run.
+
 ## 0.31.0
 
 - Measure shell commands from process results and exclude older timings that could include hours of collection delay.
