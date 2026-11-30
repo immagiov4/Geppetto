@@ -95,7 +95,7 @@ function antigravityPluginSkillRoots(home) {
   }
 }
 /** Refresh file-only companion context; CLI inventory never starts a model session. */
-export async function compileIntegrations(project, { home = userHome(), catalog, roots = [], execute = run } = {}) {
+export async function compileIntegrations(project, { home = userHome(), catalog, roots = [], execute = run, publish = true } = {}) {
   catalog ??= fileURLToPath(new URL(await exists(new URL('../../../integrations', import.meta.url)) ? '../../../integrations' : '../integrations', import.meta.url));
   const skillRoots = [resolve(project, '.claude/skills'), resolve(project, '.agents/skills'), resolve(home, '.claude/skills'), resolve(home, '.agents/skills'), resolve(home, '.gemini/config/skills'), ...antigravityPluginSkillRoots(home), resolve(process.env.CODEX_HOME || resolve(home, '.codex'), 'skills'), ...roots]; const caches = [resolve(home, '.claude/plugins/cache'), resolve(home, '.codex/plugins/cache'), ...(home === userHome() && process.env.CODEX_HOME ? [resolve(process.env.CODEX_HOME, 'plugins/cache')] : [])]; const installed = new Set(), gaps = [], sections = new Map(), suggestions = [], selected = [];
   for (const root of skillRoots) if (await exists(root)) for (const path of filesUnder(root, { skipLinks: true, excludeDirs: ['.git', 'node_modules'] })) if (basename(path) === 'SKILL.md') installed.add(basename(dirname(path)).toLowerCase());
@@ -120,9 +120,11 @@ export async function compileIntegrations(project, { home = userHome(), catalog,
       const entries = sections.get(match[1]) ?? []; entries.push(`### ${name}\n\n${match[2].trim()}\n\n[Full companion guide](${path.replaceAll('\\', '/')})`); sections.set(match[1], entries);
     }
   }
+  const inventory = { installed: selected.sort(), suggestions: suggestions.sort(), gaps };
+  if (!publish) return inventory;
   const destination = resolve(home, '.geppetto/integrations.md'); await rejectSymlinks(destination); await mkdir(dirname(destination), { recursive: true }); const text = `# Installed companions\n\nProject: ${project.replaceAll('\\', '/')}\n\n` + [...sections].sort(([a], [b]) => a.localeCompare(b, 'en')).map(([skill, entries]) => `## ${skill}\n\n${entries.join('\n\n')}`).join('\n\n') + '\n';
   if (!await exists(destination) || await readFile(destination, 'utf8') !== text) { const temporary = `${destination}.${randomUUID()}.tmp`; await writeFile(temporary, text, { mode: 0o600, flag: 'wx' }); await rename(temporary, destination); }
-  return { installed: selected.sort(), suggestions: suggestions.sort(), gaps }; }
+  return inventory; }
 /** Resolve disposable version directories while preserving source checkouts. */
 export async function maintenanceSource(source) {
   if (!/^\d+\.\d+\.\d+$/.test(basename(source))) return source;
@@ -351,7 +353,7 @@ async function curateSkills(machine, job, source, dryRun, runDeadline = Infinity
   const roots = [...new Set([...Object.keys(projects), ...Object.values(projects).flatMap(Object.values)])];
   if (dryRun) { console.log(JSON.stringify({ job: name, host: job.host ?? 'codex', source: fileURLToPath(source), roots })); return 0; }
   const observedAt = Date.now();
-  const { learningAudit } = await import('./audit.mjs'); const reports = await Promise.all(Object.keys(machine.projects ?? {}).map(async project => ({ project, foundations: foundationReport(await jsonFile(resolve(project, '.geppetto/config.json'), {})), evidence: await learningAudit(project), metrics: await boundedMetricsAudit(project, { since: new Date(observedAt - weeklyWindowMs).toISOString(), now: observedAt }).catch(error => ({ status: 'unavailable', reason: error.message })), companions: await compileIntegrations(project) }))); const prompt = `${await readFile(procedure, 'utf8')}\n${await readFile(source, 'utf8')}`; const log = resolve(userHome(), `.geppetto/${name}.log`);
+  const { learningAudit } = await import('./audit.mjs'); const reports = await Promise.all(Object.keys(machine.projects ?? {}).map(async project => ({ project, foundations: foundationReport(await jsonFile(resolve(project, '.geppetto/config.json'), {})), evidence: await learningAudit(project), metrics: await boundedMetricsAudit(project, { since: new Date(observedAt - weeklyWindowMs).toISOString(), now: observedAt }).catch(error => ({ status: 'unavailable', reason: error.message })), companions: await compileIntegrations(project, { publish: false }) }))); const prompt = `${await readFile(procedure, 'utf8')}\n${await readFile(source, 'utf8')}`; const log = resolve(userHome(), `.geppetto/${name}.log`);
   if (!roots.length) throw new Error('No configured curation destination.');
   const published = [], problems = [], outcomes = [];
   const output = await open(log, 'a');

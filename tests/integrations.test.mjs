@@ -102,3 +102,15 @@ test('generated catalogs copy Markdown guides without importing unrelated source
   }
   assert.equal(get(source, 'integrations/session-evidence/part-001.txt'), 'SYNTHETIC_SESSION_PAYLOAD');
 });
+
+test('parallel curation inventories companions without replacing the active session view', async t => {
+  const localHome = fixture(t), catalog = fixture(t), first = fixture(t), second = fixture(t);
+  const existing = '# Active session companion view\n';
+  put(localHome, '.geppetto/integrations.md', existing);
+  put(first, '.agents/skills/weekly-fixture-companion/SKILL.md', '# Installed only in the first project');
+  put(catalog, 'weekly-fixture-companion.md', '# Architect\n\n## With geppetto-spec\nPlan the structure.\n');
+  const options = { home: localHome, catalog, execute: () => ({ status: 0, stdout: '[]' }), publish: false };
+  const inventories = await Promise.all([compileIntegrations(first, options), compileIntegrations(second, options)]);
+  assert.deepEqual(inventories.map(inventory => inventory.installed), [['weekly-fixture-companion'], []]);
+  assert.equal(get(localHome, '.geppetto/integrations.md'), existing);
+});
