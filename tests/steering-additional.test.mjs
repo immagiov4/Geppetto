@@ -165,7 +165,10 @@ test('explicit records and signals use the parent state while a child owns the a
   const path=resolve(fixture(t),'review.jsonl');await writeFile(path,message('Review only.'));const child={...event,turn_id:'child-active',transcript_path:path};
   await handleEvent({...child,hook_event_name:'UserPromptSubmit'});await recordTurn(cwd,event.session_id,child.turn_id,decision);
   const signal={key:'paused-human',session:event.session_id,turn:event.turn_id,category:'workflow',text:'The parent user correction.'};
-  await assert.rejects(recordSignal(cwd,signal),/Record the new user message/);
+  await assert.rejects(recordSignal(cwd, { ...signal, source: 'user' }), /source must agree.*hook\.mjs --record-turn/);
+  const pending = await recordSignal(cwd, { ...signal, key: 'parent-observation', text: 'The parent decision is still pending.' });
+  assert.equal(pending.source, 'agent');
+  assert.equal(pending.transcript_path, transcript);
   await recordTurn(cwd,event.session_id,event.turn_id,{...decision,feedback:{applies:true,on:'Changed approved behavior.',action:'Restore it.'}});
   const recorded=await recordSignal(cwd,signal);assert.equal(recorded.source,'user');assert.equal(recorded.transcript_path,transcript);
   assert.equal((await recordSignal(cwd,{...signal,key:'child-observation',turn:child.turn_id})).source,'agent');

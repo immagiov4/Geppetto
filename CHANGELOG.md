@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.32.3
+
+- Accept a requirements screen across messages in the same turn and identify the reason when a receipt is refused.
+- Report screening progress on stderr while provider requests are in flight.
+- Name the accepted learning fields in reminders and validation errors. Allow agent observations while a turn decision is pending.
+
 ## 0.32.2
 
 - Weekly curation counts refused optional reads in its receipt and keeps going. Only a missing required input degrades the run, and the receipt names it.

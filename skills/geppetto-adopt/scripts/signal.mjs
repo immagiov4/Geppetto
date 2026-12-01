@@ -49,14 +49,13 @@ export async function recordSignal(root, input) {
     const active = (await readTurnState(root, input.session, input.turn)) ?? {}, current = active.turn && (!input.turn || active.turn === input.turn);
     const decision = current ? await jsonFile(resolve(root, '.geppetto/hook-state', `decision-${sessionHash}-${hash(active.turn)}.json`), {}) : {};
     if (current && active.userEpoch && active.userEpoch === active.epoch && decision.epoch !== active.epoch) {
-      if (input.source === 'agent') return { active, turn: null };
-      throw new UsageError('Record the new user message with hook.mjs --record-turn before classifying its signal, or use --source agent for an independently observed issue.');
+      return { active, turn: null };
     }
     const row = decision.decisions?.length ? decision : (await localRecords(root, 'turns')).findLast(row => row.sessionId === input.session && (!input.turn || row.turnId === input.turn));
     return { active, turn: userTurnDecision(row?.decisions?.length ? { decisions: row.decisions.slice(row.userDecisionIndex ?? 0) } : row) };
   });
   const flagged = turn?.feedback?.applies === true || turn?.frustration?.applies === true, source = input.source ?? (flagged ? 'user' : 'agent');
-  if (!['user', 'agent'].includes(source) || source === 'user' && !flagged) throw new UsageError('source must agree with the flagged feedback/frustration in the turn record.');
+  if (!['user', 'agent'].includes(source) || source === 'user' && !flagged) throw new UsageError('source must agree with the flagged feedback/frustration in the turn record. For a pending user message, record the decision with hook.mjs --record-turn first. Use --source agent for an independent observation.');
   const previous = (await signalArchive(root)).find(row => row.key === input.key);
   if (previous?.category && previous.category !== input.category) throw new UsageError(`Key ${previous.key} uses category ${previous.category}; maintenance owns category changes.`);
   if (previous?.status.startsWith('merged-into:')) throw new UsageError(`Use ${previous.status.slice('merged-into:'.length)} instead.`);

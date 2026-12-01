@@ -166,3 +166,10 @@ test('lessons can use linked and global memory buckets and reject unrelated proj
     if (allowed) assert.deepEqual(await send('Stop'), {});
   }
 });
+
+test('an unknown learning field reports the accepted fields', async t => {
+  const { record } = await setup(t);
+  const result = record({ learning: { outcome: 'lesson', owner: 'AGENTS.md' } });
+  assert.notEqual(result.status, 0);
+  assert.match(result.stderr, /Unknown learning\.owner.*outcome, path, reason, key/);
+});
