@@ -54,7 +54,10 @@ test('pending user steering gates edits, while an independently observed hook is
   const decision={requirements:{changes:false},feedback:{applies:false},frustration:{applies:false}};await recordTurn(cwd,event.session_id,event.turn_id,decision);
   await appendFile(transcript,message('Actually, add a new explicit requirement.'));
   const observation={...event,hook_event_name:'PostToolUse',tool_name:'wait_agent',tool_use_id:'review-arrives-with-user'};assert.deepEqual(await handleEvent(observation),{});
-  await assert.rejects(recordSignal(cwd,{key:'pending-message',session:event.session_id,category:'workflow',text:'A pending user message.'}),/Record the new user message/);
+  const observationInput = { key: 'pending-message', session: event.session_id, category: 'workflow', text: 'Recording the turn requires a screen.' };
+  const pendingSignal = await recordSignal(cwd, observationInput);
+  assert.equal(pendingSignal.source, 'agent');
+  await assert.rejects(recordSignal(cwd, { ...observationInput, source: 'user' }), /source must agree/);
   const hookIssue = await recordSignal(cwd,{key:'hook-feedback-reblock',session:event.session_id,category:'workflow',source:'agent',text:'The tool hook blocked an unrelated read.'});
   assert.equal(hookIssue.source,'agent');
   const write={...event,hook_event_name:'PreToolUse',tool_name:'Write',tool_input:{path:resolve(cwd,'app.mjs'),content:'x'}};

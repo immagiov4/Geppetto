@@ -1,11 +1,13 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
+import { appendFile } from 'node:fs/promises';
 import { resolve } from 'node:path';
 import { test } from 'node:test';
 import { appendRecord } from '../skills/geppetto-adopt/scripts/common.mjs';
 import { handleEvent, recordTurn } from '../skills/geppetto-adopt/scripts/hook.mjs';
+import { readTurnState } from '../skills/geppetto-adopt/scripts/turn-messages.mjs';
 import { screenSourceStatus } from '../skills/geppetto-adopt/scripts/screen-config.mjs';
-import { config, fixture, get, git, put, repo, restoreEnv } from './helpers.mjs';
+import { config, fixture, get, git, invoke, put, repo, restoreEnv } from './helpers.mjs';
 
 test('the project override wins and an unconfigured public origin is checked anonymously', async t => {
   const root = fixture(t), home = fixture(t);
@@ -32,19 +34,36 @@ test('an eligible substantial turn requires a provider screen event for the curr
   put(root, '.geppetto/config.json', { ...config(), screen: { shareSource: true } });
   put(root, 'source.mjs', 'export const data = true;');
   git(root, ['add','.']); git(root, ['commit','-qm','fixture']);
-  const ctx = { cwd: root, session_id: 'screen', turn_id: 'active', hook_event_name: 'UserPromptSubmit' };
+  const transcript = resolve(fixture(t), 'claude.jsonl');
+  const prompt = (content, metadata = {}) => JSON.stringify({ type: 'user', message: { role: 'user', content }, ...metadata }) + '\n';
+  put(root, transcript, prompt('Update application reports.'));
+  const ctx = { cwd: root, harness: 'claude', session_id: 'screen',
+    transcript_path: transcript, hook_event_name: 'UserPromptSubmit' };
   await handleEvent(ctx);
+  const { turn } = await readTurnState(root, ctx.session_id);
+  const bash = { ...ctx, hook_event_name: 'PreToolUse', tool_name: 'Bash',
+    tool_input: { command: 'touch report.mjs' } };
+  assert.equal((await handleEvent(bash)).hookSpecificOutput?.permissionDecision, 'deny');
   const decision = { requirements: { changes: true, what: 'Update application reports.', foundation: false },
     feedback: { applies: false }, frustration: { applies: false } };
-  await assert.rejects(recordTurn(root, ctx.session_id, ctx.turn_id, decision), /requirements\.screenRun/);
+  await assert.rejects(recordTurn(root, ctx.session_id, turn, decision), /requirements\.screenRun/);
   decision.requirements.screenRun = 'a'.repeat(32);
   const entry = { hook: 'requirementsScreen', runId: decision.requirements.screenRun, sessionId: ctx.session_id,
-    turnId: ctx.turn_id, status: 'skipped', ts: new Date().toISOString(), mode: 'decisions', worktree: root,
+    turnId: turn, status: 'skipped', ts: new Date().toISOString(), mode: 'decisions', worktree: root,
     revision: git(root, ['rev-parse', 'HEAD']).stdout.trim() };
-  await appendRecord(root, 'hook-events', entry);
-  await assert.rejects(recordTurn(root, ctx.session_id, ctx.turn_id, decision), /requirements\.screenRun/);
-  await appendRecord(root, 'hook-events', { ...entry, status: 'completed', mode: 'chat' });
-  await assert.rejects(recordTurn(root, ctx.session_id, ctx.turn_id, decision), /requirements\.screenRun/);
+  for (const [index, [override, reason]] of [
+    [{ status: 'skipped' }, /status/],
+    [{ mode: 'chat' }, /mode/],
+    [{ sessionId: 'old-session' }, /session mismatch/],
+    [{ turnId: 'old-turn' }, /turn mismatch/],
+    [{ revision: 'old-head' }, /revision/],
+    [{ ts: new Date(0).toISOString() }, /older than the turn/],
+  ].entries()) {
+    const runId = (index + 1).toString(16).repeat(32);
+    decision.requirements.screenRun = runId;
+    await appendFile(resolve(root, '.git/geppetto/hook-events.jsonl'), JSON.stringify({ ...entry, status: 'completed', ...override, runId }) + '\n');
+    await assert.rejects(recordTurn(root, ctx.session_id, turn, decision), reason);
+  }
   const responseFile = resolve(root, 'result.json');
   put(root, 'request.txt', 'Update application reports.');
   const command = [
@@ -64,6 +83,9 @@ test('an eligible substantial turn requires a provider screen event for the curr
     [override, ['--model', override], null],
     [fallback, [], 'No paid Liquid Ultra model was listed by OpenRouter.'],
   ]) {
+    if (model === override) {
+      await appendFile(transcript, prompt('Keep the report filtering options.'));
+    }
     const screen = spawnSync('python', ['-B', '-c', command,
       resolve(repo, 'skills/requirements-blast-radius/scripts/screen.py'),
       resolve(root, 'isolated-home'),
@@ -78,7 +100,16 @@ test('an eligible substantial turn requires a provider screen event for the curr
     assert.equal(response.model_fallback_reason, fallbackReason);
     assert.equal(receipt.modelFallbackReason, fallbackReason);
     decision.requirements.screenRun = response.screenRun;
-    assert.deepEqual(await recordTurn(root, ctx.session_id, ctx.turn_id, decision), decision);
+    if (model === override) {
+      await handleEvent(bash);
+      await appendFile(transcript, prompt('<task-notification>Background task finished.</task-notification>',
+        { promptSource: 'system', turnOrigin: 'task_notification' }));
+      await handleEvent(ctx);
+      assert.equal((await readTurnState(root, ctx.session_id)).turn, turn);
+    }
+    const recorded = invoke('hook.mjs', ['--record-turn', JSON.stringify(decision),
+      '--session', ctx.session_id, '--turn', turn], { cwd: root, env: { OPENROUTER_API_KEY: 'fixture' } });
+    assert.equal(recorded.status, 0, recorded.stderr);
   }
 });
 

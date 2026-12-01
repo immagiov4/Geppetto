@@ -1,4 +1,4 @@
-import { matchingScreenRun, screenChoiceReminder, screenSourceStatus } from './screen-config.mjs';
+import { screenRunMismatch, screenChoiceReminder, screenSourceStatus } from './screen-config.mjs';
 import { weeklyReportNotice } from './weekly-report.mjs';
 import { updateNotice } from './update-check.mjs';
 import { captureResources } from './resource-metrics.mjs';
@@ -17,7 +17,7 @@ import { logHookEvent, logReads } from './hook-events.mjs';
 import { compileIntegrations } from './maintenance.mjs';
 import { healthContext } from './health.mjs';
 import { redact, localRecords, signalArchive, resolveSignals, redactValue, learningPolicy } from './signal.mjs';
-import { learningEvent } from './learn-nudge.mjs';
+import { learningEvent, learningFields } from './learn-nudge.mjs';
 import { memorySettings } from './memory-config.mjs';
 import { memoryCatalog } from './memory-index.mjs';
 import { nativeMemoryEvent, handleMemoryEvent } from './memory-hook.mjs';
@@ -95,8 +95,8 @@ const episodeLearning = (state, staged) => (staged?.userEpoch === state.userEpoc
 
 async function validateLearning(root, existingOutcome, learning) {
   if (!learning || typeof learning !== 'object' || Array.isArray(learning)) throw new UsageError('learning must be an object.');
-  const unknown = Object.keys(learning).find(key => !['outcome', 'path', 'reason', 'key'].includes(key));
-  if (unknown !== undefined) throw new UsageError(`Unknown learning.${unknown} field.`);
+  const unknown = Object.keys(learning).find(key => !learningFields.includes(key));
+  if (unknown !== undefined) throw new UsageError(`Unknown learning.${unknown} field. Accepted fields: ${learningFields.join(', ')}.`);
   if (!['lesson', 'covered', 'one-off', 'blocked'].includes(learning.outcome)) throw new UsageError('learning.outcome must be lesson, covered, one-off, or blocked.');
   if (typeof learning.reason !== 'string' || /[\r\n]/.test(learning.reason) || placeholderReason(learning.reason)) throw new UsageError('learning.reason needs a meaningful one-line reason.');
   if ((learning.outcome === 'blocked' || learning.key !== undefined) &&
@@ -253,8 +253,10 @@ export async function recordTurn(root, session, turn, input) { return withTurnLo
   const requirements = value.requirements;
   if (requirements?.changes && process.env.OPENROUTER_API_KEY) {
     const screening = await screenSourceStatus(root);
-    if (screening.shareSource && !await matchingScreenRun(root, requirements.screenRun, session, turn, state.requirementsSince ?? 0)) {
-      throw new UsageError('Run the semantic screen through requirements-blast-radius with the current --session, then record requirements.screenRun from its result.');
+    const mismatch = screening.shareSource &&
+      await screenRunMismatch(root, requirements.screenRun, session, turn, state.turnStartedAt ?? 0);
+    if (mismatch) {
+      throw new UsageError(`requirements.screenRun: ${mismatch}. Use the matching receipt, or run the semantic screen through requirements-blast-radius with the current --session and --turn.`);
     }
   }
   const foundation = requirements?.foundation;
@@ -717,7 +719,7 @@ async function completionEvent(event, reviewArchive, home) {
     const base = gitOutput(root, ['rev-parse', 'HEAD']);
     const prior = event.turn_id ? currentDecision(await jsonFile(decisionPath(root, event.session_id, event.turn_id), null)) : null;
     fresh = !prior;
-    state = { harness: event.harness, requirementsSince: Date.now(), reviewArchive, transcript_path: event.transcript_path ? resolve(event.cwd ?? root, event.transcript_path) : state?.transcript_path, turn: event.turn_id ?? randomUUID(), previousTurnId: state?.turn ?? null, epoch: prior?.epoch ?? 'initial', userEpoch: prior?.userEpoch, userDecisionIndex: prior?.userDecisionIndex ?? 0, initialMessagePending: !prior, promptCursor: state?.promptCursor, base, worktree: await worktreeFingerprint(root), ...await learningBaselines(root, home), ...(await reviewSnapshot(root, base, policy, watched)) };
+    state = { harness: event.harness, turnStartedAt: Date.now(), reviewArchive, transcript_path: event.transcript_path ? resolve(event.cwd ?? root, event.transcript_path) : state?.transcript_path, turn: event.turn_id ?? randomUUID(), previousTurnId: state?.turn ?? null, epoch: prior?.epoch ?? 'initial', userEpoch: prior?.userEpoch, userDecisionIndex: prior?.userDecisionIndex ?? 0, initialMessagePending: !prior, promptCursor: state?.promptCursor, base, worktree: await worktreeFingerprint(root), ...await learningBaselines(root, home), ...(await reviewSnapshot(root, base, policy, watched)) };
     await atomicJson(statePath, state);
   }
   const context = recordContext.getStore();
@@ -744,7 +746,7 @@ async function completionEvent(event, reviewArchive, home) {
         const path = decisionPath(root, event.session_id, state.turn);
         const prior = currentDecision(await jsonFile(path, null));
         const completedPendingRow = completesPendingMessage(state, checkpoint);
-        state.userEpoch = `user-${checkpoint.userMessage}`; state.requirementsSince = Date.now(); state.epoch = state.userEpoch; if (context) context.epoch = state.epoch;
+        state.userEpoch = `user-${checkpoint.userMessage}`; state.epoch = state.userEpoch; if (context) context.epoch = state.epoch;
         if (!completedPendingRow || state.learningPendingMessage !== checkpoint.userPosition) delete state.learningOutcome;
         delete state.learningPendingMessage; delete state.learningRecorded;
         Object.assign(state, await learningBaselines(root, home));

@@ -20,6 +20,9 @@ test('every long turn receives internal learning context after a tool and Stop s
   await send('PreToolUse', 'first', 600); const nudge = await send('PostToolUse', 'first', 700);
   assert.deepEqual(Object.keys(nudge), ['hookSpecificOutput']);
   assert.equal(nudge.hookSpecificOutput.hookEventName, 'PostToolUse');
+  for (const field of ['outcome', 'path', 'reason', 'key']) {
+    assert.ok(nudge.hookSpecificOutput.additionalContext.includes('learning.' + field));
+  }
   assert.match(nudge.hookSpecificOutput.additionalContext, /Open keys:.*signal\.mjs/);
   assert.match(nudge.hookSpecificOutput.additionalContext, /Use \$geppetto-learn/);
   assert.match(nudge.hookSpecificOutput.additionalContext, /record once per session/);

@@ -28,6 +28,7 @@ VERSION = 'requirements-screen-v1'
 CONTEXT_TIMEOUT_SECONDS = 5
 INITIAL_SCREEN_SECONDS = 120
 CHECKPOINT_INTERVAL_SECONDS = 1
+PROGRESS_INTERVAL_SECONDS = 10
 SOURCE_SUFFIXES = set('.ts .tsx .js .jsx .mjs .cjs .py .rs .go .lua .sql .css .scss .sass .less .sh .ps1 .toml .yaml .yml .json .html .vue .svelte .c .cpp .h .hpp .java .kt .swift .rb .php .cs .fs .fsx .ex .exs .erl .hrl .hs .clj .cljs .dart .scala .r .jl .zig .nim .pl .pm .m .mm .cc .cxx .hh .hxx .s .asm .f .f90 .cmake .gradle .groovy .graphql .prisma .proto .tf .hcl .v .sv .vhd .ml .mli .elm .coffee .xml .ini .cfg .conf'.split())
 TEST_PARTS = {'test', 'tests', '__tests__', '__mocks__', 'e2e', 'fixtures', '__fixtures__', 'testdata'}
 QUESTION = ('Would this file behavior have to change or be re-checked for the request to be fully true for the user? '
@@ -646,8 +647,6 @@ def screen_provider(args, request, chunks, cache, rows, errors, start, inventory
                 errors.append({'path': chunk['path'], 'offset': chunk['offset'], 'error': detail,
                                'charged_usd': getattr(error, 'charged_usd', None),
                                **transport_fields(getattr(error, 'transport', {}))})
-            if completed % 100 == 0:
-                print(json.dumps({'completed': completed, 'total': len(chunks), 'errors': len(errors)}), flush=True)
             now = time.perf_counter()
             first_estimate = budget['calibration_chunks_per_second'] is None
             if (first_estimate and successful_requests) or now >= checkpoint_at or completed == len(chunks):
@@ -702,12 +701,18 @@ def supervised_screen(args, argv):
         publish_checkpoint(checkpoint, {'started_at': started})
         process = subprocess.Popen(child_args, start_new_session=os.name != 'nt',
                                    creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
-        progress = {}
+        progress_at = started
         try:
             while True:
                 progress = read_checkpoint(checkpoint)
                 budget = args.timeout_seconds or progress.get('budget_seconds', INITIAL_SCREEN_SECONDS)
-                remaining = started + budget - time.perf_counter()
+                now = time.perf_counter()
+                if now >= progress_at:
+                    done = progress.get('completed_chunks', 0)
+                    total = progress.get('chunk_count', '?')
+                    print(f'Screening: {done}/{total} chunks scored', file=sys.stderr, flush=True)
+                    progress_at = now + PROGRESS_INTERVAL_SECONDS
+                remaining = started + budget - now
                 try:
                     code = process.wait(timeout=max(0, min(remaining, CHECKPOINT_INTERVAL_SECONDS)))
                     state = read_checkpoint(checkpoint)

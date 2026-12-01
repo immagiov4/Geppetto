@@ -3,6 +3,8 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+from contextlib import redirect_stderr
+from io import StringIO
 import subprocess
 import sys
 import tempfile
@@ -193,6 +195,7 @@ class ScreenChecks(unittest.TestCase):
                         if elapsed == 1:
                             screen.publish_checkpoint(checkpoint, {
                                 'budget_seconds': 186, 'calibration_chunks_per_second': .05,
+                                'completed_chunks': 1, 'chunk_count': 7,
                             })
                         if elapsed >= 180:
                             screen.save_json(result, {'complete': True, 'budget_seconds': 186})
@@ -207,7 +210,10 @@ class ScreenChecks(unittest.TestCase):
                 with patch.object(screen, 'prepare_receipt'), patch.object(screen, 'stop_worker') as stop, \
                      patch.object(screen.subprocess, 'Popen', side_effect=child), \
                      patch.object(screen.time, 'perf_counter', side_effect=lambda: elapsed):
-                    self.assertEqual(screen.supervised_screen(args, []), 0)
+                    progress = StringIO()
+                    with redirect_stderr(progress):
+                        self.assertEqual(screen.supervised_screen(args, []), 0)
+                    self.assertGreaterEqual(progress.getvalue().count('1/7'), 2)
                 output = json.loads(result.read_text(encoding='utf-8'))
                 self.assertEqual(stop.called, explicit_limit is not None)
                 self.assertEqual(output['complete'], explicit_limit is None)
