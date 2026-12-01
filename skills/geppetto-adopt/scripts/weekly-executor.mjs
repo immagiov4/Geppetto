@@ -3,6 +3,7 @@ import { realpath, unlink } from 'node:fs/promises';
 import { basename, resolve } from 'node:path';
 import { contained, gitOutput, jsonFile, rejectSymlinks } from './common.mjs';
 import { executeLearning } from './learn-runner.mjs';
+import { defaultWeeklyTrialMs } from './weekly-report.mjs';
 import { registerMemoryRun, removeMemoryRun } from './memory-run-resources.mjs';
 import { redact } from './signal.mjs';
 import { runWeeklyHost, stopWeeklyShell, verifyWeeklyShell } from './weekly-trial.mjs';
@@ -11,10 +12,13 @@ import { geppettoRepository, proposalRemote, publishProposal, weeklyDeliveryRese
 export async function executeWeeklyProposal(project, proposal, {
   home, host, log, runDeadline = Infinity, now = Date.now, learn = executeLearning, publish = publishProposal, verifyShell = verifyWeeklyShell, resolveRemote = proposalRemote,
 }) {
-  const { estimatedMs, marginMs, estimateEvidence, ...candidate } = proposal;
-  const budgetMs = estimatedMs + marginMs;
-  const outcome = { project: basename(project), title: proposal.title, benefit: proposal.benefit, estimatedMs, estimateEvidence, budgetMs };
-  if (![estimatedMs, marginMs, budgetMs].every(value => Number.isSafeInteger(value) && value > 0) || budgetMs > runDeadline - now()) {
+  const { estimatedMs, marginMs, estimateEvidence, budgetSource, ...candidate } = proposal;
+  const usesDefault = budgetSource === 'default';
+  const budgetMs = usesDefault ? defaultWeeklyTrialMs : estimatedMs + marginMs;
+  const budget = usesDefault ? { budgetMs, budgetSource: 'default' } : { estimatedMs, estimateEvidence, budgetMs, budgetSource: 'measured' };
+  const outcome = { project: basename(project), title: proposal.title, benefit: proposal.benefit, ...budget };
+  const durations = usesDefault ? [budgetMs] : [estimatedMs, marginMs, budgetMs];
+  if (!durations.every(value => Number.isSafeInteger(value) && value > 0) || budgetMs > runDeadline - now()) {
     return { ...outcome, status: 'rejected', reason: 'The estimated trial and margin do not fit in the remaining weekly run. Split the proposal or submit a measured estimate.' };
   }
   const id = randomUUID(), container = 'geppetto-weekly-' + id;
@@ -91,7 +95,7 @@ export async function executeWeeklyProposal(project, proposal, {
     }
     git(['diff', '--cached', '--check']);
     git(['commit', '-m', proposal.title]);
-    const delivery = await publish({ git, cwd, project, temporary, remote, branch, geppetto, proposal, result, runDeadline });
+    const delivery = await publish({ git, cwd, project, temporary, remote, branch, geppetto, proposal, result, budget, runDeadline });
     reported = { ...outcome, ...result, ...delivery, status: geppetto || remote.local ? 'adopted' : 'proposed' };
     return reported;
   } catch (error) {

@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.32.2
+
+- Weekly curation counts refused optional reads in its receipt and keeps going. Only a missing required input degrades the run, and the receipt names it.
+- The curator prompt points to the supplied summaries and integration inventory, and excludes Git metadata and external skill copies.
+- Proposals supported by evidence run without historical durations, under a documented 15-minute cap.
+- Migration: update the plugins. Hook scripts are unchanged; reapprove Codex hooks only when `install.mjs --check-update` reports them untrusted.
+
 ## 0.32.1
 
 - Compute weekly companion inventories without replacing the active session’s shared companion file.

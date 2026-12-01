@@ -10,7 +10,9 @@ export const weeklyWindowMs = 14 * dayMs;
 const staleAfterMs = 8 * dayMs;
 const reportName = /^\d{4}-\d{2}-\d{2}(?:T\d{2}-\d{2}-\d{2}-\d{3}Z)?\.md$/;
 const reportsFolder = 'weekly-metrics';
-const proposalTextFields = ['kind', 'title', 'benefit', 'evidence', 'procedure', 'decisionRule', 'estimateEvidence'];
+const proposalTextFields = ['kind', 'title', 'benefit', 'evidence', 'procedure', 'decisionRule'];
+export const defaultWeeklyTrialMs = 15 * 60_000;
+const estimateFields = ['estimatedMs', 'marginMs', 'estimateEvidence'];
 const positiveMilliseconds = value => Number.isSafeInteger(value) && value > 0;
 
 export function isWeeklyReport(root, path) {
@@ -60,18 +62,27 @@ export async function newWeeklyDraft(root) {
   return resolve(await mkdtemp(resolve(await reportsDirectory(root), 'draft-')), 'experiments.json');
 }
 
+function proposalBudget(proposal) {
+  if (!estimateFields.some(key => Object.hasOwn(proposal, key))) return { budgetSource: 'default' };
+  const { estimatedMs, marginMs, estimateEvidence } = proposal;
+  if (!positiveMilliseconds(estimatedMs) || !positiveMilliseconds(marginMs) ||
+      !positiveMilliseconds(estimatedMs + marginMs) || typeof estimateEvidence !== 'string' || !estimateEvidence.trim()) {
+    throw new UsageError('Supply a measured duration estimate, margin and evidence together.');
+  }
+  return { estimatedMs, marginMs, estimateEvidence: redact(estimateEvidence.trim()) };
+}
+
 export async function writeWeeklyProposals(draft, proposals) {
   if (!Array.isArray(proposals) || proposals.length > 2 ||
-      proposals.some(proposal => !proposal || Object.keys(proposal).length !== proposalTextFields.length + 3 ||
+      proposals.some(proposal => !proposal || Object.keys(proposal).some(key =>
+        !proposalTextFields.includes(key) && !estimateFields.includes(key) && key !== 'minimumImprovement') ||
         !['fix', 'experiment'].includes(proposal.kind) || !['time', 'space', 'errors'].includes(proposal.benefit) ||
         !Number.isFinite(proposal.minimumImprovement) || proposal.minimumImprovement <= 0 ||
-        !positiveMilliseconds(proposal.estimatedMs) || !positiveMilliseconds(proposal.marginMs) ||
-        !positiveMilliseconds(proposal.estimatedMs + proposal.marginMs) ||
         !proposalTextFields.every(key => typeof proposal[key] === 'string' && proposal[key].trim()))) {
-    throw new UsageError('Propose zero to two fixes or experiments with a practical benefit, evidence, procedure, fixed decision rule and a measured duration estimate and margin.');
+    throw new UsageError('Propose zero to two fixes or experiments with a practical benefit, evidence, procedure and fixed decision rule.');
   }
   await atomicJson(draft, proposals.map(proposal => ({ minimumImprovement: proposal.minimumImprovement,
-    estimatedMs: proposal.estimatedMs, marginMs: proposal.marginMs,
+    ...proposalBudget(proposal),
     ...Object.fromEntries(proposalTextFields.map(key => [key, redact(proposal[key].trim())])) })));
 }
 
@@ -151,7 +162,8 @@ function renderReport(report, date, proposals, outcomes) {
     output.push('### ' + title(proposal.title), '', '- Kind: ' + proposal.kind + ' (' + proposal.benefit + ')', '- Evidence: ' + title(proposal.evidence),
       '- Procedure: ' + title(proposal.procedure), '- Decision rule: ' + title(proposal.decisionRule),
       '- Minimum improvement: ' + proposal.minimumImprovement + ' ' + ({ time: 'ms', space: 'bytes', errors: 'errors' }[proposal.benefit]),
-      '- Trial estimate: ' + shown(proposal.estimatedMs, ' ms') + ' plus ' + shown(proposal.marginMs, ' ms') +
+      proposal.budgetSource === 'default' ? '- Default trial cap: ' + defaultWeeklyTrialMs + ' ms (no comparable recorded duration)' :
+        '- Trial estimate: ' + shown(proposal.estimatedMs, ' ms') + ' plus ' + shown(proposal.marginMs, ' ms') +
         (proposal.estimateEvidence ? ' (' + title(proposal.estimateEvidence) + ')' : ''), '');
   }
   if (outcomes.length) {
