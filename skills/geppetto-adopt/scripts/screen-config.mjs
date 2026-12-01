@@ -41,10 +41,12 @@ export async function screenRunMismatch(root, runId, session, turn, started) {
   if (row.sessionId !== session) return 'session mismatch';
   if (row.turnId !== turn) return 'turn mismatch';
   if (typeof row.worktree !== 'string' || !samePath(root, row.worktree)) return 'worktree mismatch';
-  if (!(Date.parse(row.ts) >= started)) return 'invalid timestamp or receipt older than the turn';
+  const timestamp = Date.parse(row.ts);
+  if (!(timestamp >= started)) return Number.isNaN(timestamp) ? 'invalid receipt timestamp' : 'receipt older than the turn';
   if (row.mode !== 'decisions') return 'mode must be decisions';
   const git = run('git', ['rev-parse', 'HEAD'], { cwd: root, timeout: 1500 });
-  if (git.status !== 0 || row.revision !== git.stdout.trim()) return 'revision must match the current HEAD';
+  if (git.status !== 0) return 'current HEAD cannot be resolved';
+  if (row.revision !== git.stdout.trim()) return 'revision must match the current HEAD';
   if (['completed', 'partial'].includes(row.status) ||
       (row.status === 'timed-out' && row.reason === 'screen timed out') ||
       (row.status === 'failed' && ['catalog', 'decisions'].includes(row.stage))) return null;

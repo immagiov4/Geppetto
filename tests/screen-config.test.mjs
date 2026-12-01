@@ -58,6 +58,7 @@ test('an eligible substantial turn requires a provider screen event for the curr
     [{ turnId: 'old-turn' }, /turn mismatch/],
     [{ revision: 'old-head' }, /revision/],
     [{ ts: new Date(0).toISOString() }, /older than the turn/],
+    [{ ts: 'invalid' }, /invalid receipt timestamp/],
   ].entries()) {
     const runId = (index + 1).toString(16).repeat(32);
     decision.requirements.screenRun = runId;
