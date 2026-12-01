@@ -5,6 +5,7 @@ import { fileURLToPath } from 'node:url';
 import { atomicJson, gitOutput, jsonFile, rejectSymlinks } from './common.mjs';
 import { projectDataPath } from './project-records.mjs';
 import { learningCommand } from './learn-runner.mjs';
+import { weeklyTrialBudget } from './weekly-report.mjs';
 import { runWeeklyHost } from './weekly-trial.mjs';
 import { installTimeout, installWeeklyRelease } from './weekly-release.mjs';
 
@@ -195,7 +196,7 @@ export async function resumeWeeklyDelivery(project, runDeadline = Infinity) {
   const checkpoint = await jsonFile(pending, null);
   if (!checkpoint) return null;
   const { remote, proposal, result, pr, budget } = checkpoint;
-  const outcome = { ...budget, ...result, title: proposal.title, benefit: proposal.benefit, pr };
+  const outcome = { ...(budget ?? weeklyTrialBudget(proposal)), ...result, title: proposal.title, benefit: proposal.benefit, pr };
   try {
     const current = proposalRemote(project);
     if (current.repository?.toLowerCase() !== geppettoRepository || current.url !== remote.url || current.defaultBranch !== remote.defaultBranch) {

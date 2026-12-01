@@ -16,10 +16,13 @@ const fakeWeeklyCodex = (mode = 'success') => `
   const mode = ${JSON.stringify(mode)};
   if (mode === 'scope' && (!prompt.includes('Compare content and its consumers') ||
       !prompt.includes('Use the supplied companion inventory') || !prompt.includes('including memory index entries, as citations'))) process.exit(5);
-  if (mode === 'refused-required') args[3] = JSON.stringify(JSON.parse(args[3]).filter(name => name !== 'Read'));
+  const refusesProposal = mode === 'refused-required-and-proposal';
+  const refusesRequired = mode === 'refused-required' || refusesProposal;
+  if (refusesRequired) args[3] = JSON.stringify(JSON.parse(args[3]).filter(name => name !== 'Read'));
   if (mode === 'missing') args[3] = JSON.stringify(JSON.parse(args[3]).filter(name => name !== 'ProposeExperiments'));
   const requests = [{ jsonrpc: '2.0', id: 1, method: 'tools/list' },
     ...files.map((path, i) => ({ jsonrpc: '2.0', id: i + 2, method: 'tools/call', params: { name: 'Read', arguments: { path } } }))];
+  const requiredReadIds = new Set(requests.slice(1).map(request => request.id));
   if (mode === 'retried-required') {
     const refusedArgs = [...args];
     refusedArgs[3] = '[]';
@@ -27,12 +30,20 @@ const fakeWeeklyCodex = (mode = 'success') => `
     if (denied.status !== 0 || !JSON.parse(denied.stdout).result.isError) process.exit(6);
   }
   if (mode === 'skipped') requests.pop();
-  if (mode === 'optional') requests.push({ jsonrpc: '2.0', id: 11, method: 'tools/call', params: { name: 'Read', arguments: { path: 'https://example.invalid/item?X-Amz-Signature=synthetic-fixture-secret' } } });
-  if (mode !== 'missing') requests.push({ jsonrpc: '2.0', id: 12, method: 'tools/call', params: { name: 'ProposeExperiments', arguments: { proposals: [] } } });
+  const optionalReadId = files.length + 2;
+  if (['optional', 'corrupt-receipts', 'cleanup-failure'].includes(mode)) requests.push({ jsonrpc: '2.0', id: optionalReadId, method: 'tools/call', params: { name: 'Read', arguments: { path: 'https://example.invalid/item?X-Amz-Signature=synthetic-fixture-secret' } } });
+  if (mode !== 'missing') requests.push({ jsonrpc: '2.0', id: optionalReadId + 1, method: 'tools/call', params: { name: 'ProposeExperiments', arguments: { proposals: refusesProposal ? null : [] } } });
   const call = spawnSync(process.execPath, args, { input: requests.map(row => JSON.stringify(row)).join('\\n') + '\\n', encoding: 'utf8', windowsHide: true });
   const rows = call.stdout.trim().split('\\n').map(JSON.parse);
   if (call.status !== 0 || rows[0].result.tools.some(row => row.name === 'ProposeExperiments') !== (mode !== 'missing')) process.exit(3);
-  if (rows.slice(1).some(row => row.result.isError && row.id !== 11 && mode !== 'refused-required')) process.exit(4);
+  if (rows.slice(1).some(row => row.result.isError && row.id !== optionalReadId && !(refusesRequired && requiredReadIds.has(row.id)))) process.exit(4);
+  if (mode === 'corrupt-receipts') {
+    require('node:fs').appendFileSync(args[7], '{');
+    process.exitCode = 7;
+  }
+  if (mode === 'cleanup-failure') {
+    require('node:fs').writeFileSync(require('node:path').resolve(args[7], '../unexpected-file'), '');
+  }
 `;
 
 test('launcher records early failures and successful outcomes and skips absent projects', async t => {
@@ -102,6 +113,24 @@ test('failed scheduled curation publishes non-success health and retains its rea
   const check = JSON.parse(get(home, '.geppetto/health.json')).checks['job:curate-skills'];
   assert.equal(check.state, 'degraded');
   assert.match(check.receipt.reason, /Learning CLI failed \(exit 7\)/);
+});
+
+for (const [mode, state, reason, refusals] of [
+  ['corrupt-receipts', 'degraded', /Learning CLI failed \(exit 7\)/, 1],
+  ['cleanup-failure', 'broken', /ENOTEMPTY/, 1],
+  ['refused-required-and-proposal', 'degraded', /Learning CLI failed \(exit 4\)/, 0],
+]) test('scheduled curation records the failure for ' + mode, t => {
+  const home = fixture(t), project = fixture(t);
+  put(home, '.geppetto/machine.json', { jobs: { 'curate-skills': { status: 'scheduled' } }, projects: { [project]: {} } });
+  put(home, 'node_modules/@openai/codex/bin/codex.js', fakeWeeklyCodex(mode));
+  const result = invoke('maintenance.mjs', ['--run', 'curate-skills'], {
+    home, cwd: home, env: { PATH: home + delimiter + process.env.PATH },
+  });
+  assert.equal(result.status, 1, result.stderr);
+  const check = JSON.parse(get(home, '.geppetto/health.json')).checks['job:curate-skills'];
+  assert.equal(check.state, state);
+  assert.match(check.receipt.reason, reason);
+  assert.equal(check.receipt.optionalReadRefusals, refusals);
 });
 
 for (const mode of ['missing', 'optional', 'scope', 'skipped', 'refused-required', 'retried-required', 'missing-index']) test(`scheduled curation distinguishes ${mode}`, t => {

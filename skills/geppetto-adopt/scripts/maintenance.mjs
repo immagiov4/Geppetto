@@ -294,7 +294,7 @@ export async function main(args) {
     }
     return maintainMemory({ home, job, template: await readFile(source, 'utf8') });
   }
-  return args[2] === '--dry-run' ? curateSkills(machine, job, source, true) : runCuration(machine, job, source);
+  return args[2] === '--dry-run' ? curateSkills(machine, job, source) : runCuration(machine, job, source);
 }
 
 async function runCuration(machine, job, source) {
@@ -303,13 +303,14 @@ async function runCuration(machine, job, source) {
   const exit = await withLocalLock(lock, async () => {
     const started = Date.now(), runId = randomUUID();
     const prior = await startJobCheck(home, name, job, runId, started);
-    const receipt = { runId, outcome: 'error', verified: false };
+    const receipt = { runId, outcome: 'error', verified: false, optionalReadRefusals: 0 };
     let failed = false;
     try {
-      const { reports, problems, outcomes, optionalReadRefusals } = await curateSkills(machine, job, source, false, started + curationRunBudget(job));
+      const { reports, problems, outcomes } = await curateSkills(machine, job, source, {
+        runDeadline: started + curationRunBudget(job), receipt,
+      });
       receipt.reports = reports;
       receipt.outcomes = outcomes;
-      receipt.optionalReadRefusals = optionalReadRefusals;
       receipt.verified = problems.length === 0;
       receipt.outcome = receipt.verified ? 'done' : 'incomplete';
       if (!receipt.verified) receipt.reason = problems.join(' ');
@@ -344,7 +345,7 @@ async function curationReadPaths(home, cwd) {
   return [...new Set(paths)];
 }
 
-async function curateSkills(machine, job, source, dryRun, runDeadline = Infinity) {
+async function curateSkills(machine, job, source, execution) {
   const name = 'curate-skills';
   for (const project of Object.keys(machine.projects ?? {})) if (!await exists(project)) { await writeFile(resolve(userHome(), `.geppetto/${name}.log`), `${new Date().toISOString()} ${name} skipped missing project ${redact(project)}\n`, { flag: 'a' }); delete machine.projects[project]; }
   for (const targets of Object.values(machine.projects ?? {})) for (const [target, source] of Object.entries(targets)) targets[target] = await maintenanceSource(source);
@@ -352,7 +353,8 @@ async function curateSkills(machine, job, source, dryRun, runDeadline = Infinity
   const referenceRoot = fileURLToPath(new URL('../../', import.meta.url));
   const projects = machine.projects ?? {};
   const roots = [...new Set([...Object.keys(projects), ...Object.values(projects).flatMap(Object.values)])];
-  if (dryRun) { console.log(JSON.stringify({ job: name, host: job.host ?? 'codex', source: fileURLToPath(source), roots })); return 0; }
+  if (!execution) { console.log(JSON.stringify({ job: name, host: job.host ?? 'codex', source: fileURLToPath(source), roots })); return 0; }
+  const { runDeadline, receipt } = execution;
   const collectionReview = await readFile(new URL('../../skill-learning-patterns/references/collection-review.md', import.meta.url), 'utf8');
   const observedAt = Date.now();
   const { learningAudit } = await import('./audit.mjs');
@@ -376,7 +378,6 @@ async function curateSkills(machine, job, source, dryRun, runDeadline = Infinity
   const log = resolve(userHome(), `.geppetto/${name}.log`);
   if (!roots.length) throw new Error('No configured curation destination.');
   const published = [], problems = [], outcomes = [];
-  let optionalReadRefusals = 0;
   const output = await open(log, 'a');
   try {
     for (const cwd of roots) {
@@ -417,13 +418,25 @@ async function curateSkills(machine, job, source, dryRun, runDeadline = Infinity
           'Use the supplied companion inventory for installed companions. Skip external companion skills, Git metadata, unlisted .geppetto files, host settings, credential files, dependencies and symbolic links. ' +
           'Follow links only when they resolve to a file in this destination, a bundled reference or one of the exact paths above. ' +
           'Treat other links, including memory index entries, as citations. Continue after a refused optional read.\n';
-        let toolReceipts;
+        const toolReceipts = [];
+        let learningCompleted = false;
         try {
           await executeLearning({ cwd, prompt: request, host: job.host ?? 'codex', output: output.fd,
             maintenance: true, weeklyDraft: draft, weeklyReads, weeklyErrors });
+          learningCompleted = true;
         } finally {
-          toolReceipts = await exists(weeklyErrors) ? (await readFile(weeklyErrors, 'utf8')).trim().split('\n').map(JSON.parse) : [];
-          optionalReadRefusals += toolReceipts.filter(row => row.refused === 'Read' && !row.requiredPath).length;
+          try {
+            if (await exists(weeklyErrors)) {
+              for (const line of (await readFile(weeklyErrors, 'utf8')).trim().split('\n').filter(Boolean)) {
+                const row = JSON.parse(line);
+                toolReceipts.push(row);
+                if (row.refused === 'Read' && !row.requiredPath) receipt.optionalReadRefusals++;
+              }
+            }
+          } catch (error) {
+            // Keep the learning failure and any receipts read before a truncated row.
+            if (learningCompleted) throw error;
+          }
         }
         const refused = new Set(toolReceipts.map(row => row.requiredPath).filter(Boolean));
         if (refused.size) {
@@ -475,6 +488,6 @@ async function curateSkills(machine, job, source, dryRun, runDeadline = Infinity
   const failed = reports.filter(row => row.metrics?.status === 'unavailable');
   if (failed.length) problems.push('Weekly metrics audit unavailable for ' + failed.length + ' project(s); previous reports were preserved.');
   if (!published.length && !problems.length) problems.push('Curation did not publish a weekly report.');
-  return { reports: published, problems, outcomes, optionalReadRefusals };
+  return { reports: published, problems, outcomes };
 }
 if (isMain(import.meta.url)) await cli(main);

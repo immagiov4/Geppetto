@@ -62,11 +62,17 @@ export async function newWeeklyDraft(root) {
   return resolve(await mkdtemp(resolve(await reportsDirectory(root), 'draft-')), 'experiments.json');
 }
 
+export function weeklyTrialBudget({ budgetSource, estimatedMs, marginMs, estimateEvidence }) {
+  return budgetSource === 'default'
+    ? { budgetMs: defaultWeeklyTrialMs, budgetSource }
+    : { estimatedMs, estimateEvidence, budgetMs: estimatedMs + marginMs, budgetSource: 'measured' };
+}
+
 function proposalBudget(proposal) {
   if (!estimateFields.some(key => Object.hasOwn(proposal, key))) return { budgetSource: 'default' };
   const { estimatedMs, marginMs, estimateEvidence } = proposal;
   if (!positiveMilliseconds(estimatedMs) || !positiveMilliseconds(marginMs) ||
-      !positiveMilliseconds(estimatedMs + marginMs) || typeof estimateEvidence !== 'string' || !estimateEvidence.trim()) {
+      !positiveMilliseconds(weeklyTrialBudget(proposal).budgetMs) || typeof estimateEvidence !== 'string' || !estimateEvidence.trim()) {
     throw new UsageError('Supply a measured duration estimate, margin and evidence together.');
   }
   return { estimatedMs, marginMs, estimateEvidence: redact(estimateEvidence.trim()) };

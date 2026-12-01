@@ -105,6 +105,33 @@ test('the trial uses its measured estimate plus margin and drops work that canno
   assert.equal(outcome.status, 'rejected', outcome.reason);
   assert.equal(entered, false);
   assert.equal(outcome.budgetMs, budgetMs);
+  assert.match(outcome.reason, /estimated trial and margin/);
+});
+
+for (const remainingMs of [14 * 60_000, 15 * 60_000]) test('an untimed trial names its default cap when rejected with ' + remainingMs + ' ms left', async () => {
+  const { estimatedMs, marginMs, ...untimed } = proposal;
+  const outcome = await executeWeeklyProposal('fixture', { ...untimed, budgetSource: 'default' }, {
+    now: () => 0, runDeadline: remainingMs,
+    resolveRemote: () => ({ local: true }),
+    verifyShell: () => assert.fail('the trial started without enough time'),
+  });
+  assert.equal(outcome.status, 'rejected');
+  assert.match(outcome.reason, /default 15-minute trial cap/);
+});
+
+test('a legacy pending delivery recovers the measured budget from its proposal', async t => {
+  const project = fixture(t);
+  const estimateEvidence = 'Comparable test runs in the weekly report.';
+  put(project, '.geppetto/weekly-metrics/pending-delivery.json', {
+    pr: 'https://github.com/fixture/project/pull/42', proposal: { ...proposal, estimateEvidence },
+    remote: { repository: 'fixture/project' }, result: { adopt: true, before: 100, after: 79 },
+  });
+  const outcome = await resumeWeeklyDelivery(project);
+  assert.equal(outcome.status, 'failed');
+  assert.equal(outcome.budgetSource, 'measured');
+  assert.equal(outcome.budgetMs, 22_000);
+  assert.equal(outcome.estimatedMs, 2_000);
+  assert.equal(outcome.estimateEvidence, estimateEvidence);
 });
 
 test('a delivery recovery receipt retains the default cap even when delivery is still blocked', async t => {
