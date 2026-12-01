@@ -46,6 +46,20 @@ test('weekly curation publishes measured trends and at most two written proposal
   assert.equal(await latestWeeklyReport(root), rerun);
 });
 
+test('a supported proposal without comparable timings uses the recorded default cap', async t => {
+  const root = fixture(t);
+  git(root, ['init', '-q']);
+  const draft = await newWeeklyDraft(root);
+  const weekly = { weeklyDraft: draft, maintenance: true };
+  const { estimatedMs, marginMs, estimateEvidence, ...withoutTiming } = proposal;
+  await learningFileTool(root, 'ProposeExperiments', { proposals: [withoutTiming] }, false, null, weekly);
+  const [saved] = JSON.parse(get(root, draft));
+  assert.equal(saved.budgetSource, 'default');
+  const report = await publishWeeklyReport(root, snapshot, { draft, now });
+  assert.match(get(root, report), /Default trial cap: 900000 ms/);
+  await assert.rejects(learningFileTool(root, 'ProposeExperiments', { proposals: [{ ...withoutTiming, estimatedMs }] }, false, null, weekly), /estimate/);
+});
+
 test('weekly curation can read exact registered context files without allowing adjacent files', async t => {
   const root = fixture(t), local = fixture(t);
   const registry = resolve(local, '.geppetto/machine.json');

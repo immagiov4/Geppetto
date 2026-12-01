@@ -5,6 +5,7 @@ import { fileURLToPath } from 'node:url';
 import { atomicJson, gitOutput, jsonFile, rejectSymlinks } from './common.mjs';
 import { projectDataPath } from './project-records.mjs';
 import { learningCommand } from './learn-runner.mjs';
+import { weeklyTrialBudget } from './weekly-report.mjs';
 import { runWeeklyHost } from './weekly-trial.mjs';
 import { installTimeout, installWeeklyRelease } from './weekly-release.mjs';
 
@@ -97,7 +98,7 @@ async function waitForChecks(gh, pr, head, runDeadline) {
 }
 
 export async function publishProposal(context) {
-  const { git, cwd, temporary, remote, branch, geppetto, proposal, result, runDeadline = Infinity } = context;
+  const { git, cwd, temporary, remote, branch, geppetto, proposal, result, budget, runDeadline = Infinity } = context;
   if (remote.local) {
     const ref = 'refs/heads/' + branch;
     const refs = git(['for-each-ref', '--format=%(refname)', ref], remote.url).split('\n');
@@ -145,7 +146,7 @@ export async function publishProposal(context) {
     if (!geppetto) return { pr };
     const pending = deliveryPath(context.project);
     await rejectSymlinks(pending);
-    const checkpoint = { remote, head, tree, version, pr, proposal, result };
+    const checkpoint = { remote, head, tree, version, pr, proposal, result, budget };
     await atomicJson(pending, checkpoint, { mode: 0o600 });
     return await finishDelivery(cwd, git, checkpoint, pending, runDeadline);
   } catch (error) {
@@ -194,8 +195,8 @@ export async function resumeWeeklyDelivery(project, runDeadline = Infinity) {
   await rejectSymlinks(pending);
   const checkpoint = await jsonFile(pending, null);
   if (!checkpoint) return null;
-  const { remote, proposal, result, pr } = checkpoint;
-  const outcome = { ...result, title: proposal.title, benefit: proposal.benefit, pr };
+  const { remote, proposal, result, pr, budget } = checkpoint;
+  const outcome = { ...(budget ?? weeklyTrialBudget(proposal)), ...result, title: proposal.title, benefit: proposal.benefit, pr };
   try {
     const current = proposalRemote(project);
     if (current.repository?.toLowerCase() !== geppettoRepository || current.url !== remote.url || current.defaultBranch !== remote.defaultBranch) {

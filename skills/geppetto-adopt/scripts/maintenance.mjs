@@ -294,7 +294,7 @@ export async function main(args) {
     }
     return maintainMemory({ home, job, template: await readFile(source, 'utf8') });
   }
-  return args[2] === '--dry-run' ? curateSkills(machine, job, source, true) : runCuration(machine, job, source);
+  return args[2] === '--dry-run' ? curateSkills(machine, job, source) : runCuration(machine, job, source);
 }
 
 async function runCuration(machine, job, source) {
@@ -303,10 +303,12 @@ async function runCuration(machine, job, source) {
   const exit = await withLocalLock(lock, async () => {
     const started = Date.now(), runId = randomUUID();
     const prior = await startJobCheck(home, name, job, runId, started);
-    const receipt = { runId, outcome: 'error', verified: false };
+    const receipt = { runId, outcome: 'error', verified: false, optionalReadRefusals: 0 };
     let failed = false;
     try {
-      const { reports, problems, outcomes } = await curateSkills(machine, job, source, false, started + curationRunBudget(job));
+      const { reports, problems, outcomes } = await curateSkills(machine, job, source, {
+        runDeadline: started + curationRunBudget(job), receipt,
+      });
       receipt.reports = reports;
       receipt.outcomes = outcomes;
       receipt.verified = problems.length === 0;
@@ -343,7 +345,7 @@ async function curationReadPaths(home, cwd) {
   return [...new Set(paths)];
 }
 
-async function curateSkills(machine, job, source, dryRun, runDeadline = Infinity) {
+async function curateSkills(machine, job, source, execution) {
   const name = 'curate-skills';
   for (const project of Object.keys(machine.projects ?? {})) if (!await exists(project)) { await writeFile(resolve(userHome(), `.geppetto/${name}.log`), `${new Date().toISOString()} ${name} skipped missing project ${redact(project)}\n`, { flag: 'a' }); delete machine.projects[project]; }
   for (const targets of Object.values(machine.projects ?? {})) for (const [target, source] of Object.entries(targets)) targets[target] = await maintenanceSource(source);
@@ -351,16 +353,43 @@ async function curateSkills(machine, job, source, dryRun, runDeadline = Infinity
   const referenceRoot = fileURLToPath(new URL('../../', import.meta.url));
   const projects = machine.projects ?? {};
   const roots = [...new Set([...Object.keys(projects), ...Object.values(projects).flatMap(Object.values)])];
-  if (dryRun) { console.log(JSON.stringify({ job: name, host: job.host ?? 'codex', source: fileURLToPath(source), roots })); return 0; }
+  if (!execution) { console.log(JSON.stringify({ job: name, host: job.host ?? 'codex', source: fileURLToPath(source), roots })); return 0; }
+  const { runDeadline, receipt } = execution;
+  const collectionReview = await readFile(new URL('../../skill-learning-patterns/references/collection-review.md', import.meta.url), 'utf8');
   const observedAt = Date.now();
-  const { learningAudit } = await import('./audit.mjs'); const reports = await Promise.all(Object.keys(machine.projects ?? {}).map(async project => ({ project, foundations: foundationReport(await jsonFile(resolve(project, '.geppetto/config.json'), {})), evidence: await learningAudit(project), metrics: await boundedMetricsAudit(project, { since: new Date(observedAt - weeklyWindowMs).toISOString(), now: observedAt }).catch(error => ({ status: 'unavailable', reason: error.message })), companions: await compileIntegrations(project, { publish: false }) }))); const prompt = `${await readFile(procedure, 'utf8')}\n${await readFile(source, 'utf8')}`; const log = resolve(userHome(), `.geppetto/${name}.log`);
+  const { learningAudit } = await import('./audit.mjs');
+  const reports = await Promise.all(Object.keys(projects).map(async project => {
+    const config = resolve(project, '.geppetto/config.json');
+    let input = config;
+    try {
+      const foundations = foundationReport(await jsonFile(config, {}));
+      input = 'journal evidence';
+      const evidence = await learningAudit(project);
+      input = 'project summary';
+      const metrics = await boundedMetricsAudit(project, { since: new Date(observedAt - weeklyWindowMs).toISOString(), now: observedAt })
+        .catch(error => ({ status: 'unavailable', reason: error.message }));
+      const companions = await compileIntegrations(project, { publish: false });
+      return { project, foundations, evidence, metrics, companions };
+    } catch (error) {
+      return { project, unavailable: input, reason: redact(error.message).replace(/\s+/g, ' ') };
+    }
+  }));
+  const prompt = `${await readFile(procedure, 'utf8')}\n${await readFile(source, 'utf8')}`;
+  const log = resolve(userHome(), `.geppetto/${name}.log`);
   if (!roots.length) throw new Error('No configured curation destination.');
   const published = [], problems = [], outcomes = [];
   const output = await open(log, 'a');
   try {
     for (const cwd of roots) {
       await output.write(`${cwd}\n${JSON.stringify({ reports })}\n`);
-      const metrics = reports.find(report => report.project === cwd)?.metrics;
+      const summary = reports.find(report => report.project === cwd);
+      if (summary?.unavailable) {
+        const reason = `Required curation input unavailable: ${summary.unavailable} (${summary.reason})`;
+        problems.push(`${basename(cwd)}: ${reason}`);
+        await output.write('Curation degraded: ' + reason + '\n');
+        continue;
+      }
+      const metrics = summary?.metrics;
       const available = metrics && metrics.status !== 'unavailable';
       const draft = available ? await newWeeklyDraft(cwd) : undefined;
       const trace = draft ? dirname(draft) : await mkdtemp(machinePath(userHome(), 'curate-tools-'));
@@ -375,25 +404,56 @@ async function curateSkills(machine, job, source, dryRun, runDeadline = Infinity
           await output.write('Weekly delivery recovery: ' + JSON.stringify(recovered) + '\n');
         }
         const weeklyReads = await curationReadPaths(userHome(), cwd);
-        for (const path of weeklyReads) await learningFileTool(cwd, 'Read', { path }, false, null, { maintenance: true, weeklyReads });
-        const localReports = reports.map(({ metrics, ...report }) => report.project === cwd && metrics ? { ...report, metrics } : report);
+        for (const path of weeklyReads) {
+          try { await learningFileTool(cwd, 'Read', { path }, false, null, { maintenance: true, weeklyReads }); }
+          catch (error) { throw new Error(`Required curation input unavailable: ${path} (${error.code ?? error.message})`); }
+        }
+        const localReports = reports.map(({ metrics, reason, ...report }) => report.project === cwd && metrics ? { ...report, metrics } : report);
         const context = JSON.stringify({ projects: machine.projects, memory: machine.memory, reports: localReports });
-        const request = prompt + '\nResolved machine context: ' + context + '\n' +
+        const request = prompt + '\nCollection review procedure (supplied):\n' + collectionReview + '\nResolved machine context: ' + context + '\n' +
           (draft ? `Use ProposeExperiments for this registered project. Remaining weekly run budget: ${Math.max(0, runDeadline - Date.now())} ms. ` : 'This destination has no project draft. Review its skills and skip ProposeExperiments. ') +
           'Use Read on each of these exact context files first: ' + JSON.stringify(weeklyReads) + '.\n' +
           'Make bundled Geppetto references absolute under this skills directory: ' + JSON.stringify(referenceRoot) + '. ' +
-          'Use project-relative paths for project files. Use the supplied summaries for journal evidence and other projects. ' +
-          'For shared memory, use the listed indices. Keep other linked files outside the read scope.\n';
-        await executeLearning({ cwd, prompt: request, host: job.host ?? 'codex', output: output.fd,
-          maintenance: true, weeklyDraft: draft, weeklyReads, weeklyErrors });
-        const toolReceipts = await exists(weeklyErrors) ? (await readFile(weeklyErrors, 'utf8')).trim().split('\n').map(JSON.parse) : [];
-        if (toolReceipts.some(receipt => receipt.refused)) {
-          const reason = 'A curation read or proposal call was refused.';
+          'Use paths relative to this destination for project files. Use the supplied reports for summaries and journal evidence. ' +
+          'Use the supplied companion inventory for installed companions. Skip external companion skills, Git metadata, unlisted .geppetto files, host settings, credential files, dependencies and symbolic links. ' +
+          'Follow links only when they resolve to a file in this destination, a bundled reference or one of the exact paths above. ' +
+          'Treat other links, including memory index entries, as citations. Continue after a refused optional read.\n';
+        const toolReceipts = [];
+        let learningCompleted = false;
+        try {
+          await executeLearning({ cwd, prompt: request, host: job.host ?? 'codex', output: output.fd,
+            maintenance: true, weeklyDraft: draft, weeklyReads, weeklyErrors });
+          learningCompleted = true;
+        } finally {
+          try {
+            if (await exists(weeklyErrors)) {
+              for (const line of (await readFile(weeklyErrors, 'utf8')).trim().split('\n').filter(Boolean)) {
+                const row = JSON.parse(line);
+                toolReceipts.push(row);
+                if (row.refused === 'Read' && !row.requiredPath) receipt.optionalReadRefusals++;
+              }
+            }
+          } catch (error) {
+            // Keep the learning failure and any receipts read before a truncated row.
+            if (learningCompleted) throw error;
+          }
+        }
+        const refused = new Set(toolReceipts.map(row => row.requiredPath).filter(Boolean));
+        if (refused.size) {
+          const reason = 'Required curation inputs refused: ' + [...refused].join(', ');
           problems.push(`${basename(cwd)}: ${reason}`);
           await output.write('Curation degraded: ' + reason + '\n');
         }
-        const reads = new Set(toolReceipts.map(receipt => receipt.read));
-        if (!weeklyReads.every(path => reads.has(path))) throw new Error('Read did not verify every curation context file.');
+        const reads = new Set(toolReceipts.map(row => row.read));
+        const unread = weeklyReads.filter(path => !reads.has(path));
+        if (unread.length) {
+          const unreported = unread.filter(path => !refused.has(path));
+          if (unreported.length) throw new Error('Required curation inputs not read: ' + unreported.join(', '));
+          continue;
+        }
+        if (draft && toolReceipts.some(row => row.refused === 'ProposeExperiments') && !await exists(draft)) {
+          throw new Error('ProposeExperiments call was refused.');
+        }
         if (draft) {
           if (!await exists(draft)) throw new Error('ProposeExperiments did not submit a proposal list.');
           const proposals = await jsonFile(draft, []);

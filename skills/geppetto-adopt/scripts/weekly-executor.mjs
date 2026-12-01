@@ -3,6 +3,7 @@ import { realpath, unlink } from 'node:fs/promises';
 import { basename, resolve } from 'node:path';
 import { contained, gitOutput, jsonFile, rejectSymlinks } from './common.mjs';
 import { executeLearning } from './learn-runner.mjs';
+import { weeklyTrialBudget } from './weekly-report.mjs';
 import { registerMemoryRun, removeMemoryRun } from './memory-run-resources.mjs';
 import { redact } from './signal.mjs';
 import { runWeeklyHost, stopWeeklyShell, verifyWeeklyShell } from './weekly-trial.mjs';
@@ -11,11 +12,17 @@ import { geppettoRepository, proposalRemote, publishProposal, weeklyDeliveryRese
 export async function executeWeeklyProposal(project, proposal, {
   home, host, log, runDeadline = Infinity, now = Date.now, learn = executeLearning, publish = publishProposal, verifyShell = verifyWeeklyShell, resolveRemote = proposalRemote,
 }) {
-  const { estimatedMs, marginMs, estimateEvidence, ...candidate } = proposal;
-  const budgetMs = estimatedMs + marginMs;
-  const outcome = { project: basename(project), title: proposal.title, benefit: proposal.benefit, estimatedMs, estimateEvidence, budgetMs };
-  if (![estimatedMs, marginMs, budgetMs].every(value => Number.isSafeInteger(value) && value > 0) || budgetMs > runDeadline - now()) {
-    return { ...outcome, status: 'rejected', reason: 'The estimated trial and margin do not fit in the remaining weekly run. Split the proposal or submit a measured estimate.' };
+  const { estimatedMs, marginMs, estimateEvidence, budgetSource, ...candidate } = proposal;
+  const budget = weeklyTrialBudget(proposal);
+  const { budgetMs } = budget;
+  const usesDefault = budget.budgetSource === 'default';
+  const trialLimit = usesDefault ? 'default ' + budgetMs / 60_000 + '-minute trial cap' : 'estimated trial';
+  const outcome = { project: basename(project), title: proposal.title, benefit: proposal.benefit, ...budget };
+  const durations = usesDefault ? [budgetMs] : [estimatedMs, marginMs, budgetMs];
+  if (!durations.every(value => Number.isSafeInteger(value) && value > 0) || budgetMs > runDeadline - now()) {
+    const reason = usesDefault ? 'The ' + trialLimit + ' does not fit in the remaining weekly run.'
+      : 'The estimated trial and margin do not fit in the remaining weekly run.';
+    return { ...outcome, status: 'rejected', reason: reason + ' Split the proposal or submit a measured estimate.' };
   }
   const id = randomUUID(), container = 'geppetto-weekly-' + id;
   let temporary, result, reported, sandbox;
@@ -26,7 +33,7 @@ export async function executeWeeklyProposal(project, proposal, {
     outcome.deliveryReserveMs = reserveMs;
     const trialEndsBy = runDeadline - reserveMs;
     if (budgetMs > trialEndsBy - now()) {
-      return (reported = { ...outcome, status: 'rejected', reason: 'The estimated trial and delivery do not fit in the remaining weekly run.' });
+      return (reported = { ...outcome, status: 'rejected', reason: 'The ' + trialLimit + ' and delivery do not fit in the remaining weekly run.' });
     }
     const branch = 'weekly/' + createHash('sha256').update(JSON.stringify([remote.base, candidate])).digest('hex').slice(0, 20);
     temporary = await registerMemoryRun(home, id, project, 'weekly');
@@ -43,7 +50,7 @@ export async function executeWeeklyProposal(project, proposal, {
     const checkout = await realpath(cwd);
     if (!contained(await realpath(temporary), checkout) || checkout === await realpath(project)) throw new Error('The checkout is outside the trial directory.');
     if (budgetMs > trialEndsBy - now()) {
-      return (reported = { ...outcome, status: 'rejected', reason: 'The estimated trial no longer fits after preparing its checkout.' });
+      return (reported = { ...outcome, status: 'rejected', reason: 'The ' + trialLimit + ' no longer fits after preparing its checkout.' });
     }
     const configPath = resolve(project, '.geppetto/config.json');
     await rejectSymlinks(configPath);
@@ -91,7 +98,7 @@ export async function executeWeeklyProposal(project, proposal, {
     }
     git(['diff', '--cached', '--check']);
     git(['commit', '-m', proposal.title]);
-    const delivery = await publish({ git, cwd, project, temporary, remote, branch, geppetto, proposal, result, runDeadline });
+    const delivery = await publish({ git, cwd, project, temporary, remote, branch, geppetto, proposal, result, budget, runDeadline });
     reported = { ...outcome, ...result, ...delivery, status: geppetto || remote.local ? 'adopted' : 'proposed' };
     return reported;
   } catch (error) {

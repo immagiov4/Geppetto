@@ -64,7 +64,12 @@
             "estimatedMs": { "type": "integer", "minimum": 1 },
             "marginMs": { "type": "integer", "minimum": 1 }
           },
-          "required": ["kind", "title", "benefit", "minimumImprovement", "evidence", "procedure", "decisionRule", "estimateEvidence", "estimatedMs", "marginMs"],
+          "required": ["kind", "title", "benefit", "minimumImprovement", "evidence", "procedure", "decisionRule"],
+          "dependentRequired": {
+            "estimatedMs": ["marginMs", "estimateEvidence"],
+            "marginMs": ["estimatedMs", "estimateEvidence"],
+            "estimateEvidence": ["estimatedMs", "marginMs"]
+          },
           "additionalProperties": false
         }
       }

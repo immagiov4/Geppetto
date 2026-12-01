@@ -18,6 +18,12 @@ function blockedPath(parts, directory = false) {
   return parts.some(blocked);
 }
 export class LearningScopeError extends Error {}
+
+function curationReadPath(root, path, files = []) {
+  if (typeof path !== 'string') return undefined;
+  const key = memoryPathKey(resolve(root, path));
+  return files.find(file => memoryPathKey(file) === key);
+}
 export async function learningFilePath(root, name) {
   if (typeof name !== 'string' || !name || name.includes('\0')) throw new LearningScopeError('A project-relative file path is required');
   const path = resolve(root, name);
@@ -54,8 +60,7 @@ export async function learningFileTool(root, name, args, readOnly = false, refer
     return name === 'RunWeeklyCommand' ? weeklyShell(root, args.command, telemetry.trial) : saveWeeklyDecision(telemetry.trial.decision, args);
   }
   if (name === 'Read' && telemetry.maintenance) {
-    const path = resolve(requestedRoot, args.path);
-    const allowed = telemetry.weeklyReads?.find(file => memoryPathKey(file) === memoryPathKey(path));
+    const allowed = curationReadPath(requestedRoot, args.path, telemetry.weeklyReads);
     if (allowed) {
       await rejectSymlinks(allowed);
       if (!(await lstat(allowed)).isFile()) throw new LearningScopeError('Curation context must be a regular file');
@@ -113,19 +118,19 @@ if (isMain(import.meta.url)) {
     if (request.method === 'initialize') result = { protocolVersion: request.params.protocolVersion, capabilities: { tools: {} }, serverInfo: { name: 'geppetto-learning-files', version: '1.0.0' } };
     else if (request.method === 'tools/list') result = { tools: Object.entries(schemas).filter(([name]) => allowed.includes(name) && (!readOnly || !['Write', 'Edit', 'MaintainEvidence', 'ProposeExperiments'].includes(name))).map(([name, properties]) => ({ name, description: `${name} project files within the learning boundary`, inputSchema: { type: 'object', properties, required: Object.keys(properties).filter(key => !['glob', 'category'].includes(key)), additionalProperties: false } })) };
     else if (request.method === 'tools/call') {
+      const { name, arguments: args } = request.params;
+      const requiredPath = name === 'Read' && curationReadPath(root, args?.path, weeklyReads);
       try {
-        if (!allowed.includes(request.params.name)) throw new Error('Tool outside the configured selection');
-        const { name, arguments: args } = request.params;
+        if (!allowed.includes(name)) throw new Error('Tool outside the configured selection');
         const text = await learningFileTool(root, name, args, readOnly, referenceRoot, { recordRevision: !trial, maintenance: process.argv[3] === 'maintenance', weeklyDraft, weeklyReads, trial });
-        if (weeklyErrors && name === 'Read') {
-          const path = weeklyReads.find(file => memoryPathKey(file) === memoryPathKey(resolve(root, args.path)));
-          if (path) await appendFile(weeklyErrors, JSON.stringify({ read: path }) + '\n', { mode: 0o600 });
+        if (weeklyErrors && requiredPath) {
+          await appendFile(weeklyErrors, JSON.stringify({ read: requiredPath }) + '\n', { mode: 0o600 });
         }
         result = { content: [{ type: 'text', text }] };
       }
       catch {
-        if (weeklyErrors && ['Read', 'ProposeExperiments'].includes(request.params.name)) {
-          await appendFile(weeklyErrors, JSON.stringify({ refused: request.params.name }) + '\n', { mode: 0o600 });
+        if (weeklyErrors && ['Read', 'ProposeExperiments'].includes(name)) {
+          await appendFile(weeklyErrors, JSON.stringify({ refused: name, requiredPath: requiredPath || undefined }) + '\n', { mode: 0o600 });
         }
         result = { isError: true, content: [{ type: 'text', text: 'File operation rejected; verify the project path, tool and exact edit match.' }] };
       }

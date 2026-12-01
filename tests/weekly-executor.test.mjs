@@ -4,6 +4,7 @@ import { resolve } from 'node:path';
 import { test } from 'node:test';
 import { fixture, get, git, put } from './helpers.mjs';
 import { executeWeeklyProposal } from '../skills/geppetto-adopt/scripts/weekly-executor.mjs';
+import { resumeWeeklyDelivery } from '../skills/geppetto-adopt/scripts/weekly-publish.mjs';
 import { saveWeeklyDecision, verifyWeeklyShell, weeklyShell, weeklyTree } from '../skills/geppetto-adopt/scripts/weekly-trial.mjs';
 
 const proposal = { title: 'Reuse test setup', kind: 'experiment', benefit: 'time', minimumImprovement: 10, estimatedMs: 2000, marginMs: 20_000 };
@@ -54,7 +55,7 @@ for (const [after, checked, expected] of [[79, true, 'proposed'], [95, true, 're
   assert.deepEqual(await readdir(resolve(home, '.geppetto/worktrees')), []);
 });
 
-test('a project without origin keeps the accepted candidate on a local branch', async t => {
+test('a project without origin and timing history adopts within the default cap on a local branch', async t => {
   const home = fixture(t), project = fixture(t);
   const check = args => {
     const result = git(project, args);
@@ -69,10 +70,11 @@ test('a project without origin keeps the accepted candidate on a local branch', 
   check(['commit', '-m', 'base']);
   const base = check(['rev-parse', 'HEAD']);
   put(project, 'script.txt', 'uncommitted source');
-  const outcome = await executeWeeklyProposal(project, { ...proposal, estimatedMs: 20 * 60_000, marginMs: 2 * 60_000 }, {
+  const { estimatedMs, marginMs, ...untimed } = proposal;
+  const outcome = await executeWeeklyProposal(project, { ...untimed, budgetSource: 'default' }, {
     home, host: 'codex', now: () => 100_000, runDeadline: 100_000 + 24 * 60_000, verifyShell: () => ({}),
     learn: async ({ cwd, trial }) => {
-      assert.equal(trial.deadline, 100_000 + 22 * 60_000);
+      assert.equal(trial.deadline, 100_000 + 15 * 60_000);
       assert.equal(get(cwd, 'script.txt'), 'baseline');
       put(cwd, 'script.txt', 'accepted candidate');
       put(cwd, trial.proof, [{ exit: 0, tree: weeklyTree(cwd, trial.proof + '.index') }]);
@@ -80,6 +82,8 @@ test('a project without origin keeps the accepted candidate on a local branch', 
     },
   });
   assert.equal(outcome.status, 'adopted', outcome.reason);
+  assert.equal(outcome.budgetSource, 'default');
+  assert.equal(outcome.budgetMs, 15 * 60_000);
   assert.match(outcome.branch, /^weekly\/[0-9a-f]+$/);
   assert.equal(check(['show', outcome.branch + ':script.txt']), 'accepted candidate');
   assert.equal(check(['rev-parse', outcome.branch + '^']), base);
@@ -101,6 +105,46 @@ test('the trial uses its measured estimate plus margin and drops work that canno
   assert.equal(outcome.status, 'rejected', outcome.reason);
   assert.equal(entered, false);
   assert.equal(outcome.budgetMs, budgetMs);
+  assert.match(outcome.reason, /estimated trial and margin/);
+});
+
+for (const remainingMs of [14 * 60_000, 15 * 60_000]) test('an untimed trial names its default cap when rejected with ' + remainingMs + ' ms left', async () => {
+  const { estimatedMs, marginMs, ...untimed } = proposal;
+  const outcome = await executeWeeklyProposal('fixture', { ...untimed, budgetSource: 'default' }, {
+    now: () => 0, runDeadline: remainingMs,
+    resolveRemote: () => ({ local: true }),
+    verifyShell: () => assert.fail('the trial started without enough time'),
+  });
+  assert.equal(outcome.status, 'rejected');
+  assert.match(outcome.reason, /default 15-minute trial cap/);
+});
+
+test('a legacy pending delivery recovers the measured budget from its proposal', async t => {
+  const project = fixture(t);
+  const estimateEvidence = 'Comparable test runs in the weekly report.';
+  put(project, '.geppetto/weekly-metrics/pending-delivery.json', {
+    pr: 'https://github.com/fixture/project/pull/42', proposal: { ...proposal, estimateEvidence },
+    remote: { repository: 'fixture/project' }, result: { adopt: true, before: 100, after: 79 },
+  });
+  const outcome = await resumeWeeklyDelivery(project);
+  assert.equal(outcome.status, 'failed');
+  assert.equal(outcome.budgetSource, 'measured');
+  assert.equal(outcome.budgetMs, 22_000);
+  assert.equal(outcome.estimatedMs, 2_000);
+  assert.equal(outcome.estimateEvidence, estimateEvidence);
+});
+
+test('a delivery recovery receipt retains the default cap even when delivery is still blocked', async t => {
+  const project = fixture(t);
+  put(project, '.geppetto/weekly-metrics/pending-delivery.json', {
+    pr: 'https://github.com/fixture/project/pull/42', proposal,
+    remote: { repository: 'fixture/project' }, result: { adopt: true, before: 100, after: 79 },
+    budget: { budgetSource: 'default', budgetMs: 900_000 },
+  });
+  const outcome = await resumeWeeklyDelivery(project);
+  assert.equal(outcome.status, 'failed');
+  assert.equal(outcome.budgetSource, 'default');
+  assert.equal(outcome.budgetMs, 900_000);
 });
 
 test('admission reserves time for delivery before starting the trial', async () => {
