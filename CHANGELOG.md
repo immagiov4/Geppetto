@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.33.0
+
+- Challenge the proposed approach against repository evidence before drafting a full specification. Compare viable options and turn likely failures into design choices, tests or open decisions.
+- Amend approved specifications when direction changes and challenge the new approach before continuing.
+
 ## 0.32.3
 
 - Accept a requirements screen across messages in the same turn and identify the reason when a receipt is refused.
