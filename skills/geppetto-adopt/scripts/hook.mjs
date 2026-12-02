@@ -739,7 +739,10 @@ async function completionEvent(event, reviewArchive, home) {
     if (state?.turn !== event.turn_id) return {};
   }
   if (state && event.turn_id && state.turn !== event.turn_id) {
-    await atomicJson(turnStatePath(root, event.session_id, state.turn), state);
+    const archived = { ...state };
+    delete archived.feedbackJob;
+    delete archived.feedbackReply;
+    await atomicJson(turnStatePath(root, event.session_id, state.turn), archived);
     const resumed = currentState(await jsonFile(turnStatePath(root, event.session_id, event.turn_id), null));
     if (resumed) { state = resumed; resumedTurn = true; previousFeedbackReply = undefined; await atomicJson(statePath, state); }
   }
@@ -773,6 +776,7 @@ async function completionEvent(event, reviewArchive, home) {
       if (!state.messageError) { state.messageError = error.code ?? 'invalid-transcript'; await atomicJson(statePath, state); await logHookEvent(root, { hook: 'turnGate', status: 'transcript-unavailable', reason: state.messageError, modelCalls: 0 }, event); }
     }
     if (checkpoint) {
+      const feedbackChanged = feedbackEnabled(event) && observeFeedback(state, checkpoint);
       if (resumedTurn) await logHookEvent(root, { hook: 'turnGate', status: 'resumed', bytesRead: checkpoint.bytesRead, modelCalls: 0 }, event);
       if (checkpoint.userMessage && state.initialMessagePending) {
         state.initialMessagePending = false;
@@ -798,7 +802,6 @@ async function completionEvent(event, reviewArchive, home) {
         }
         await logHookEvent(root, { hook: 'turnGate', status: 'user-message', bytesRead: checkpoint.bytesRead, modelCalls: 0 }, event);
       }
-      const feedbackChanged = feedbackEnabled(event) && observeFeedback(state, checkpoint);
       const pendingMessage = checkpoint.partial ? checkpoint.cursor.offset : undefined;
       const notificationWake = checkpoint.notification || (!checkpoint.userMessage && state.notificationWake);
       if (feedbackChanged || JSON.stringify(checkpoint.cursor) !== JSON.stringify(state.promptCursor) || state.messageError ||

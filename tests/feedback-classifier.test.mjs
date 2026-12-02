@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { appendFileSync, cpSync, existsSync } from 'node:fs';
+import { appendFileSync, cpSync, existsSync, readdirSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
 import { resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -35,7 +35,7 @@ function setup(t, harness = 'codex', extra = {}) {
   const requests = resolve(local, 'requests.jsonl');
   const transcript = resolve(local, 'transcript.jsonl');
   put(local, 'transcript.jsonl', '');
-  put(local, 'provider.mjs', "import { appendFileSync, cpSync, existsSync } from 'node:fs';\n"
+  put(local, 'provider.mjs', "import { appendFileSync, cpSync, existsSync, readdirSync } from 'node:fs';\n"
     + "import { setTimeout as pause } from 'node:timers/promises';\n"
     + "const timeout = AbortSignal.timeout; AbortSignal.timeout = ms => timeout(ms === 10_000 && process.env.TEST_FEEDBACK_SLOW !== '1' ? 100 : ms);\n"
     + "globalThis.fetch = async (url, { body, signal }) => {\n"
@@ -43,6 +43,7 @@ function setup(t, harness = 'codex', extra = {}) {
     + "  const text = request.state.maintainer_message;\n"
     + "  if (text.startsWith('timeout')) await pause(1000, undefined, { signal });\n"
     + "  while (text.startsWith('delayed') && !existsSync(process.env.TEST_FEEDBACK_RELEASE)) await pause(15, undefined, { signal });\n"
+    + "  if (text.startsWith('invalid array')) return Response.json({ model: 'liquid/d1.3-ultra', answers: { label: { type: 'choice', choice: ['neither'] }, reason: { type: 'choice', choice: 'ordinary_steering' } } });\n"
     + "  if (text.startsWith('invalid')) return Response.json({ bad: true });\n"
     + "  const label = text.startsWith('Next') ? 'neither' : text.startsWith('Again') ? 'frustration' : 'correction';\n"
     + "  return Response.json({ model: 'liquid/d1.3-ultra-20261130', answers: { label: { type: 'choice', choice: label }, reason: { type: 'choice', choice: 'prior_omission' } }, usage: { cost: 0.00002 } });\n"
@@ -129,7 +130,7 @@ test('missing permission, key, timeout and invalid responses never block', async
   assert.equal(noKey.send('Stop').decision, undefined);
   assert.equal(noKey.classifier('skipped').reason, 'missing-key');
   assert.equal(existsSync(noKey.requests), false);
-  for (const [prompt, reason] of [['timeout request', 'timeout'], ['invalid response', 'invalid-response']]) {
+  for (const [prompt, reason] of [['timeout request', 'timeout'], ['invalid response', 'invalid-response'], ['invalid array', 'invalid-response']]) {
     const f = setup(t);
     f.send('UserPromptSubmit', { prompt });
     assert.equal((await waitFor(() => f.classifier('failed'))).reason, reason);
@@ -196,15 +197,54 @@ hook['before_turn'](session_id='entry', turn_id='hermes-turn',
                         {'role': 'assistant', 'content': 'Do not send tool call', 'tool_calls': ['example']},
                     ])
 assert hook['after_turn'](session_id='rotated', turn_id='hermes-turn') is None
+pem = '-----BEGIN PRIVATE KEY-----' + chr(10) + ('example/+key/' * 4 + chr(10)) * 20 + '-----END PRIVATE KEY-----'
+hook['before_turn'](session_id='rotated', turn_id='hermes-pem',
+                    user_message='You omitted the requested export.',
+                    conversation_history=[{'role': 'assistant', 'content': pem}])
+assert hook['after_turn'](session_id='rotated', turn_id='hermes-pem') is None
 `, resolve(plugin, '__init__.py')], { cwd: f.cwd, env: { ...process.env, ...f.env }, encoding: 'utf8', windowsHide: true });
   assert.equal(result.status, 0, result.stderr);
-  const classified = await waitFor(f.classifier);
-  assert.equal(classified.delivery, 'observe-only');
-  assert.equal(classified.turnId, 'hermes-turn');
-  const request = JSON.parse(get(f.local, f.requests));
+  const classified = await waitFor(() => {
+    const rows = f.journal().filter(event => event.hook === 'feedbackClassifier' && event.status === 'classified');
+    return rows.length === 2 ? rows : null;
+  });
+  assert.ok(classified.every(row => row.delivery === 'observe-only'));
+  assert.ok(classified.some(row => row.turnId === 'hermes-turn'));
+  const requests = get(f.local, f.requests).trim().split('\n').map(JSON.parse);
+  const request = requests.find(row => row.state.previous_assistant_reply.startsWith('Previous reply'));
+  assert.ok(requests.some(row => row.state.previous_assistant_reply === '[REDACTED]'));
+  assert.ok(!JSON.stringify(requests).includes('example/+key/'));
   assert.equal(request.state.maintainer_message, correction);
   assert.ok(request.state.previous_assistant_reply.startsWith('Previous reply'));
   assert.ok(request.state.previous_assistant_reply.length <= 600);
   assert.equal(JSON.stringify(request).includes('Do not send'), false);
   assert.equal(f.journal().some(event => event.hook === 'feedbackStop'), false);
+});
+
+test('Stop ignores a classifier result when the entry row disagrees and no matching row arrives', async t => {
+  for (const beforeSubmit of [true, false]) {
+    const f = setup(t);
+    const ordinary = 'Next, change the page title.';
+    if (beforeSubmit) f.row(ordinary);
+    f.send('UserPromptSubmit', { prompt: correction });
+    if (!beforeSubmit) f.row(ordinary);
+    await waitFor(f.classifier);
+    assert.equal(f.send('Stop').decision, undefined);
+    assert.equal(f.journal().find(row => row.hook === 'feedbackStop').status, 'unverified');
+  }
+});
+
+test('the previous reply is sent once and omitted from archived turn state', async t => {
+  const f = setup(t);
+  const previous = 'This reply belongs only to the next prompt.';
+  f.send('UserPromptSubmit', { prompt: 'Next, export the document.' });
+  await waitFor(f.classifier);
+  assert.equal(f.send('Stop', { last_assistant_message: previous }).decision, undefined);
+  f.send('UserPromptSubmit', { turn_id: 'next-turn', prompt: 'Next, rename the title.' });
+  await waitFor(() => f.journal().find(row => row.hook === 'feedbackClassifier' && row.turnId === 'next-turn'));
+  const requests = get(f.local, f.requests).trim().split('\n').map(JSON.parse);
+  assert.deepEqual(requests.map(row => row.state.previous_assistant_reply), ['', previous]);
+  const states = resolve(f.cwd, '.geppetto/hook-state');
+  const stored = readdirSync(states).filter(name => name.endsWith('.json')).map(name => get(states, name));
+  assert.equal(stored.some(text => text.includes(previous)), false);
 });

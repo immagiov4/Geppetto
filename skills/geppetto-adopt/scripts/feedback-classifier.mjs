@@ -43,7 +43,8 @@ export function feedbackEnabled(event) {
 
 function prose(text) {
   if (typeof text !== 'string') return '';
-  return redact(text)
+  const withoutPrivateKeys = text.replace(/-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY-----[\s\S]*?(?:-----END (?:[A-Z0-9]+ )*PRIVATE KEY-----|$)/gi, '[REDACTED]');
+  return redact(withoutPrivateKeys)
     .replace(/<(pasted_content|environment_context|system-reminder|details|pre|code|script|style)\b[^>]*>[\s\S]*?(?:<\/\1\b[^>]*>|$)/gi, '')
     .replace(/^[ \t]*(?:--- Attached Context ---|\[Content of [^\r\n]*\]:|\[The user sent [^\r\n]*\])[\s\S]*/im, '')
     .replace(/^[ \t]*(\x60{3,}|~{3,})[^\r\n]*\r?\n[\s\S]*?(?:^[ \t]*\1[ \t]*\r?$)/gm, '')
@@ -78,7 +79,8 @@ export async function beginFeedback(root, statePath, state, event, checkpoint, p
     return;
   }
   const id = randomUUID();
-  state.feedbackJob = { id, fingerprint, row: checkpoint?.userFingerprint === fingerprint ? checkpoint.userMessage : null };
+  const matchingRow = checkpoint?.userFingerprint === fingerprint ? checkpoint.userMessage : null;
+  state.feedbackJob = { id, fingerprint, row: matchingRow, needsRow: Boolean(checkpoint?.userMessage && !matchingRow) };
   delete state.feedbackReply;
   await atomicJson(statePath, state, { mode: 0o600 });
   const reply = event.harness === 'hermes' ? event.previous_assistant_reply : previousReply;
@@ -117,22 +119,27 @@ export function observeFeedback(state, checkpoint) {
 export async function checkFeedback(root, statePath, state, event, staged, override, recordCommand) {
   if (!feedbackEnabled(event) || !process.env.OPENROUTER_API_KEY?.trim() || event.harness === 'hermes' || state.notificationWake) return {};
   const job = state.feedbackJob;
+  if (!job) return {};
   let status;
-  if (job && !job.checked) {
+  if (!job.checked) {
     const decisions = staged?.userEpoch === state.userEpoch
       ? staged?.decisions.slice(staged.userDecisionIndex ?? 0) : [];
     const positive = decisions?.some(({ decision }) => decision.feedback?.applies || decision.frustration?.applies);
-    if (job.stale || state.pendingMessage !== undefined || state.messageError && state.messageError !== 'TRANSCRIPT_PATH_MISSING') status = 'unverified';
+    const unverified = job.stale || (job.needsRow && !job.row) || state.pendingMessage !== undefined ||
+      (state.messageError && state.messageError !== 'TRANSCRIPT_PATH_MISSING');
+    if (unverified) status = 'unverified';
     else if (override || state.feedbackBlocked && event.harness === 'codex') status = 'already-handled';
     else if (positive) status = 'recorded';
     else if (job.result?.status === 'failed') status = 'failed';
     else if (!job.result) status = 'pending';
     else if (job.result.label === 'neither') status = 'ordinary';
-    else status = 'block';
+    else status = ['correction', 'frustration'].includes(job.result.label) ? 'block' : 'failed';
     job.checked = true;
     if (status === 'block') state.feedbackBlocked = true;
   }
-  if (status !== 'block') state.feedbackReply = prose(event.last_assistant_message).slice(0, replyLimit);
+  if (status !== 'block' && status !== 'unverified' && !job.stale) {
+    state.feedbackReply = prose(event.last_assistant_message).slice(0, replyLimit);
+  }
   await atomicJson(statePath, state, { mode: 0o600 });
   if (status) await logHookEvent(root, {
     hook: 'feedbackStop', status, jobId: job.id, label: job.result?.label ?? null,
@@ -162,8 +169,8 @@ async function classify(state) {
       const decision = body?.answers?.label;
       const explanation = body?.answers?.reason;
       const validModel = typeof body?.model === 'string' && /^liquid\/d1\.3-ultra(?:-\d{8})?$/.test(body.model);
-      if (validModel && decision?.type === 'choice' && Object.hasOwn(labels, decision.choice) &&
-          explanation?.type === 'choice' && Object.hasOwn(reasons, explanation.choice)) {
+      if (validModel && decision?.type === 'choice' && typeof decision.choice === 'string' && Object.hasOwn(labels, decision.choice) &&
+          explanation?.type === 'choice' && typeof explanation.choice === 'string' && Object.hasOwn(reasons, explanation.choice)) {
         status = 'classified';
         label = decision.choice;
         servedModel = body.model;
