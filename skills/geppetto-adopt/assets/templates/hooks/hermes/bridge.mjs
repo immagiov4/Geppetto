@@ -31,7 +31,8 @@ if (input.phase === 'begin') {
 }
 if (input.turn_id && ['begin', 'finish'].includes(input.phase)) {
   const { handleEvent } = await import(pathToFileURL(resolve(settings.scripts, 'hook.mjs')));
-  const result = await handleEvent({ ...event, hook_event_name: input.phase === 'begin' ? 'UserPromptSubmit' : 'Stop' }, { harness: 'hermes' });
+  const result = await handleEvent({ ...event, prompt: input.prompt, previous_assistant_reply: input.previous_assistant_reply,
+    hook_event_name: input.phase === 'begin' ? 'UserPromptSubmit' : 'Stop' }, { harness: 'hermes' });
   turnChecks = result.turnChecks ?? '';
 }
 console.log(JSON.stringify({ turnChecks, memory: memory.hookSpecificOutput?.additionalContext ?? '', learning: learning.hookSpecificOutput?.additionalContext ?? '' }));

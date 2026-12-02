@@ -11,6 +11,7 @@ import { randomUUID, createHash } from 'node:crypto';
 export const hookWorkBudgetMs = 25_000;
 const digest = text => createHash('sha256').update(text).digest('hex'); export const decisionPath = (root, session, turn) => resolve(root, '.geppetto/hook-state', `decision-${digest(session)}-${digest(turn)}.json`);
 export const currentDecision = decision => decision && typeof decision.epoch === 'string' && decision.value && Array.isArray(decision.decisions) && decision.decisions.length ? decision : null; export const turnStatePath = (root, session, turn) => resolve(root, '.geppetto/hook-state', `review-turn-${digest(session)}${turn ? '-' + digest(turn) : ''}.json`);
+export const promptFingerprint = text => digest(text.trim().replace(/\r\n/g, '\n'));
 export async function readTurnState(root, session, turn) {
   const activePath = turnStatePath(root, session);
   await rejectSymlinks(activePath);
@@ -24,7 +25,7 @@ export async function messageCheckpoint(path, cursor) {
   const info = await stat(path, { bigint: true }), size = Number(info.size), identity = `${info.dev}:${info.ino}`;
   const start = cursor?.path === path && cursor.identity === identity && Number.isSafeInteger(cursor.offset) && cursor.offset >= 0 && cursor.offset <= size ? cursor.offset : 0;
   let offset = start, bytesRead = 0, pending = Buffer.alloc(0), userMessage = null, userMessages = 0;
-  let userPosition, notification = false;
+  let userPosition, userFingerprint, notification = false;
   if (size > start) for await (const chunk of createReadStream(path, { start, end: size - 1, signal: commandSignal() })) {
     remainingCommandTime();
     bytesRead += chunk.length; pending = Buffer.concat([pending, chunk]); let end;
@@ -38,6 +39,7 @@ export async function messageCheckpoint(path, cursor) {
         if (typeof record.content === 'string' && record.content.trim()) {
           userMessages++;
           userPosition = position; notification = false;
+          userFingerprint = promptFingerprint(record.content);
           userMessage = createHash('sha256').update(`${path}:${identity}:${position}:${line}`).digest('hex');
         }
         continue;
@@ -53,14 +55,16 @@ export async function messageCheckpoint(path, cursor) {
       }
       const metadata = message.internal_chat_message_metadata_passthrough?.content_item_metadata;
       if (Array.isArray(metadata) && metadata.length && !metadata.some(item => item?.provenance?.type === 'user')) continue;
-      const text = typeof message.content === 'string' ? message.content.trim() : message.content?.some(block => ['text', 'input_text'].includes(block.type) && block.text?.trim());
-      if (text) {
+      const text = typeof message.content === 'string' ? message.content : Array.isArray(message.content)
+        ? message.content.filter(block => ['text', 'input_text'].includes(block?.type) && typeof block.text === 'string').map(block => block.text).join('\n') : '';
+      if (text.trim()) {
         userMessages++; userPosition = position; notification = false;
+        userFingerprint = promptFingerprint(text);
         userMessage = createHash('sha256').update(`${path}:${identity}:${position}:${line}`).digest('hex');
       }
     }
   }
-  return { cursor: { path, identity, offset }, userMessage, userMessages, userPosition, notification, partial: offset < size, bytesRead };
+  return { cursor: { path, identity, offset }, userMessage, userMessages, userPosition, userFingerprint, notification, partial: offset < size, bytesRead };
 }
 
 /** Serialize one session's state changes and recover a verified abandoned owner. */

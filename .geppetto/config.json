@@ -85,7 +85,7 @@
   ],
   "foundations": {
     "documentation": "Use docs/system-map.md as the router and keep procedures and feature observability with their existing skill/document owners. Preserve the author\u2019s project layout.",
-    "observability": "Use the maintainer-specified local redacted JSONL evidence, hook events and read-path telemetry, with audit and weekly outcome reports; hooks make no model calls."
+    "observability": "Use the maintainer-specified local redacted JSONL evidence, hook events and read-path telemetry, with audit and weekly outcome reports; hooks keep diagnostics local. The opt-in prompt feedback check may call Liquid in the background under docs/adr/feedback-classifier.md."
   },
   "screen": {
     "shareSource": true

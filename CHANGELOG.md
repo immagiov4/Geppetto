@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.34.0
+
+- Add an opt-in background check for missed feedback. Codex and Claude Code can ask for one decision at Stop. Hermes records the result.
+
 ## 0.33.1
 
 - Record feedback and frustration decisions at the end of native Hermes turns using the existing turn journal.

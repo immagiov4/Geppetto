@@ -27,6 +27,16 @@ PostToolUse also recognizes Write/Edit/MultiEdit and apply_patch paths in Claude
 
 Hermes uses its [plugin template](hermes/plugin.yaml) for read-only memory listings, learning reminders and semantic decisions on events with a native turn ID. Copy `settings.example.json` to the profile's `settings.json` and resolve its paths. A standalone profile uses the default turn checks when it has no project configuration.
 
+## Feedback classifier
+
+Geppetto can look for missed corrections and signs of frustration in the background. To enable it, launch the client or Hermes profile with both the local environment setting `GEPPETTO_FEEDBACK_CLASSIFIER=1` and an `OPENROUTER_API_KEY`. The key alone leaves it off. Enable it only in profiles whose prompts you can share with OpenRouter. Codex and Claude Code use it in adopted Git workspaces with a HEAD. Hermes uses it in the configured plugin profile.
+
+The worker sends Liquid d1.3-ultra the submitted text and up to 600 characters from the preceding assistant reply, when available. It removes marked pasted blocks, recognizable code, credential patterns and links. Review what you paste into an enabled profile. Free-form text can still contain private material. The worker sends no files, attachments or conversation transcript. It makes one request with a ten-second deadline.
+
+When the result flags a correction or frustration, Codex or Claude Code can ask the agent to record a decision once. Earlier review and learning checks have priority. If the model is wrong, the agent can record its own assessment. A missing key, failed call, or result that is still pending when Stop checks it lets the turn continue. Hermes records what the model found.
+
+In `hook-events.jsonl`, find `feedbackClassifier` and `feedbackStop` rows for the session and turn. Use `jobId` to match the result with the action. The classifier row records status, label, request time in milliseconds and charge in USD when OpenRouter reports it. The Stop row shows whether Geppetto asked for a decision, found one already recorded, or continued for another reason. A late result gets its own row. Journal entries contain no prompt or reply text.
+
 ## Review gate
 
 `hooks.reviewGate` is enabled by default. Stop blocks when source changed this turn by at least `threshold` added/deleted lines (default 30), the current diff has no matching independent review, and edits since the latest review also reach that threshold. `docGlobs` and `testGlobs` configure exclusions; defaults exclude Markdown, reStructuredText, docs, tests, fixtures and common test filenames. SessionStart fingerprints existing dirty source paths. Stop excludes paths whose line fingerprints still match that baseline unless a completed edit in the current turn was attributed to that path. Prompt or first-tool events capture the current turn's initial source state. On Codex the block stays active until a matching review or recorded Stop override. On Claude the second attempt can close, and an unavailable reviewer can be reported with `Independent review blocked: <concrete reason>`.
