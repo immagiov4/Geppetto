@@ -749,9 +749,10 @@ async function completionEvent(event, reviewArchive, home) {
     const base = gitProject ? gitOutput(root, ['rev-parse', 'HEAD']) : '';
     const prior = event.turn_id ? currentDecision(await jsonFile(decisionPath(root, event.session_id, event.turn_id), null)) : null;
     fresh = !prior;
+    const turnStartedAt = Date.now();
     const review = hermes ? { worktree: '', snapshot: '' }
       : { worktree: await worktreeFingerprint(root), ...await reviewSnapshot(root, base, policy, watched) };
-    state = { harness: event.harness, turnStartedAt: Date.now(), reviewArchive, transcript_path: event.transcript_path ? resolve(event.cwd ?? root, event.transcript_path) : state?.transcript_path, turn: event.turn_id ?? randomUUID(), previousTurnId: state?.turn ?? null, epoch: prior?.epoch ?? 'initial', userEpoch: prior?.userEpoch, userDecisionIndex: prior?.userDecisionIndex ?? 0, initialMessagePending: !prior, promptCursor: state?.promptCursor, base, ...await learningBaselines(root, home, gitProject), ...review };
+    state = { harness: event.harness, turnStartedAt, reviewArchive, transcript_path: event.transcript_path ? resolve(event.cwd ?? root, event.transcript_path) : state?.transcript_path, turn: event.turn_id ?? randomUUID(), previousTurnId: state?.turn ?? null, epoch: prior?.epoch ?? 'initial', userEpoch: prior?.userEpoch, userDecisionIndex: prior?.userDecisionIndex ?? 0, initialMessagePending: !prior, promptCursor: state?.promptCursor, base, ...await learningBaselines(root, home, gitProject), ...review };
     await atomicJson(statePath, state);
   }
   const context = recordContext.getStore();
