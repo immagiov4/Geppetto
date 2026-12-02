@@ -13,6 +13,7 @@ if (input.phase === 'begin') {
   // Recover an unfired reminder from a previous turn before resetting its counters.
   try { learning = await learningEvent({ ...event, turn_id: undefined, hook_event_name: 'PostToolUse' }, Date.now); }
   catch (error) {
+    if (!(error.cause instanceof SyntaxError)) throw error;
     const { redact } = await import(pathToFileURL(resolve(settings.scripts, 'signal.mjs')));
     console.error('Geppetto deferred learning diagnostic:', redact(error.message));
   }

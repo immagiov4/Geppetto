@@ -122,8 +122,10 @@ async function validateLearning(root, existingOutcome, learning, bindSignal = fa
     return existingOutcome;
   }
   if (bindSignal && learning.key && learning.outcome !== 'blocked') {
-    const signal = (await signalArchive(root)).find(row => row.key === learning.key && row.status === 'open');
-    return { ...learning, signalId: signal?.id ?? null };
+    let signalId = null;
+    try { signalId = (await signalArchive(root)).find(row => row.key === learning.key && row.status === 'open')?.id ?? null; }
+    catch (error) { console.error('Geppetto learning signal diagnostic:', redact(error.message)); }
+    return { ...learning, signalId };
   }
   return learning;
 }
@@ -141,8 +143,8 @@ async function finishLearning(root, state, statePath, event, learning, staged) {
     if (signalId !== undefined && signalId !== signal.id) throw new UsageError('Learning key no longer identifies the signal recorded in this turn.');
     await resolveSignals(root, [learning.key], { reference: `${event.session_id}:${state.turn}`, reason: learning.reason, paths: learning.path ? [learning.path] : [], through: { [learning.key]: signal.id } });
   }
-  await logHookEvent(root, { hook: 'learningOutcome', ...redactValue(outcome), userEpoch: state.userEpoch ?? 'initial', ts, modelCalls: 0 }, event);
   state.learningRecorded = true; await atomicJson(statePath, state);
+  await logHookEvent(root, { hook: 'learningOutcome', ...redactValue(outcome), userEpoch: state.userEpoch ?? 'initial', ts, modelCalls: 0 }, event);
 }
 async function learningGate(root, state, statePath, event, staged, home) {
   if (state.learningRecorded || state.notificationWake) return {};
@@ -207,10 +209,11 @@ async function sessionStart(event, options) {
   return { hookSpecificOutput: { hookEventName: 'SessionStart', additionalContext: [memory.hookSpecificOutput?.additionalContext, text].filter(Boolean).join('\n') } }; }
 const foundationReminder = 'Resolve foundations.documentation for documentation design and foundations.observability for new or changed behaviour through $geppetto-spec. For every new or changed foundation, apply $geppetto-spec and set requirements.foundation to pending until the user decision is recorded. Then supply its foundations.<key> or project-relative Markdown decision record in an adr/ directory. For substantial work with no foundation, set requirements.foundation to false. For behaviour changes, name the affected metrics and expected budgets.';
 function recordCommand(session, turn, executable = 'node', powerShell = false) {
-  const script = fileURLToPath(import.meta.url).replaceAll('\\', '/');
+  const normalize = path => process.platform === 'win32' ? path.replaceAll('\\', '/') : path;
+  const script = normalize(fileURLToPath(import.meta.url));
   const quote = value => `'${value.replaceAll("'", powerShell ? "''" : "'\\''")}'`;
   const invocation = executable === 'node' ? `node "${script}"`
-    : `${powerShell ? '& ' : ''}${quote(executable.replaceAll('\\', '/'))} ${quote(script)}`;
+    : `${powerShell ? '& ' : ''}${quote(normalize(executable))} ${quote(script)}`;
   return `${invocation} --record-turn '<json>' --session ${JSON.stringify(session)}${turn ? ` --turn ${JSON.stringify(turn)}` : ''}`;
 }
 const overrideFor = (state, gate) => state.overrides?.epoch === state.epoch && state.overrides[gate];
@@ -807,8 +810,9 @@ async function completionEvent(event, reviewArchive, home) {
   if (kind === 'Stop') {
     const staged = currentDecision(await jsonFile(decisionPath(root, event.session_id, state.turn), null));
     if (hermes) {
-      try { return await learningGate(root, state, statePath, { ...event, stop_hook_active: true }, staged, home); }
-      finally { await persistTurn(root, state, event, { status: 'not-enforced' }, staged); }
+      try { await persistTurn(root, state, event, { status: 'not-enforced' }, staged); }
+      finally { await learningGate(root, state, statePath, { ...event, stop_hook_active: true }, staged, home); }
+      return {};
     }
     const learning = await learningGate(root, state, statePath, event, staged, home);
     if (learning.decision) return learning;
@@ -876,10 +880,10 @@ function hermesTurnPrompt(event, { checks }, state) {
   const semantic = checks.filter(({ id }) => id === 'feedback' || id === 'frustration');
   if (!semantic.length) return '';
   const command = recordCommand(event.session_id, event.turn_id, process.execPath);
-  const powerShell = process.platform === 'win32' ? ` In PowerShell, use ${recordCommand(event.session_id, event.turn_id, process.execPath, true)}.` : '';
+  const powerShell = process.platform === 'win32' ? `\nIn PowerShell, run\n${recordCommand(event.session_id, event.turn_id, process.execPath, true)}` : '';
   const schema = Object.fromEntries(checks.map(({ id }) => [id, { [decisionFields(id)[0]]: false }]));
   const lesson = state.learningFiles ? 'Use lesson only for a verified edit to a shared owner. ' : state.memoryLearningFiles ? 'Use lesson only for a verified edit in the configured Git memory repository. ' : 'This profile has no verifiable lesson owner; do not use lesson. ';
-  return `Geppetto turn checks: evaluate the current user message in context. Plain steering is not feedback or frustration; if neither applies, do not record anything. If either applies, apply the relevant skill and record the decision before answering, even on a direct reply. From ${event.cwd}, run ${command}.${powerShell} Minimal schema: ${JSON.stringify(schema)}. Set userCorrection true only when this message corrects preceding work. For a substantive correction, even when calm, use $geppetto-learn to check for reusable prevention. For frustration, close the episode before answering. ${lesson}Other outcomes are covered (existing rule path), one-off (concrete reason), or blocked (owner path, reason and signal key). Record the outcome in this same turn with the command above and a JSON payload such as {"learning":{"outcome":"one-off","reason":"<specific reason>"}}.\n${semantic.map(({ id, question, skill }) => `${id}: ${question} If true, use $${skill} and supply ${decisionFields(id).slice(1).join(' and ')}.`).join('\n')}`;
+  return `Geppetto turn checks: evaluate the current user message in context. Plain steering is not feedback or frustration; if neither applies, do not record anything. If either applies, apply the relevant skill and record the decision before answering, even on a direct reply. From ${event.cwd}, run\n${command}${powerShell}\nMinimal schema: ${JSON.stringify(schema)}. Set userCorrection true only when this message corrects preceding work. For a substantive correction, even when calm, use $geppetto-learn to check for reusable prevention. For frustration, close the episode before answering. ${lesson}Other outcomes are covered (existing rule path), one-off (concrete reason), or blocked (owner path, reason and signal key). Record the outcome in this same turn with the command above and a JSON payload such as {"learning":{"outcome":"one-off","reason":"<specific reason>"}}.\n${semantic.map(({ id, question, skill }) => `${id}: ${question} If true, use $${skill} and supply ${decisionFields(id).slice(1).join(' and ')}.`).join('\n')}`;
 }
 
 async function dispatch(event, { runCommand = run, now = Date.now, home, codexHome = nativeReviewHome(), queueHealthRepair: queueRepair = queueHealthRepair } = {}) {
