@@ -9,11 +9,6 @@ const event = { session_id: input.session_id, turn_id: input.turn_id, cwd: root 
 let learning = {};
 let memory = {};
 let turnChecks = '';
-if (input.turn_id && ['begin', 'finish'].includes(input.phase)) {
-  const { handleEvent } = await import(pathToFileURL(resolve(settings.scripts, 'hook.mjs')));
-  const result = await handleEvent({ ...event, hook_event_name: input.phase === 'begin' ? 'UserPromptSubmit' : 'Stop' }, { harness: 'hermes' });
-  turnChecks = result.turnChecks ?? '';
-}
 if (input.phase === 'begin') {
   // Recover an unfired reminder from a previous turn before resetting its counters.
   learning = await learningEvent({ ...event, turn_id: undefined, hook_event_name: 'PostToolUse' }, Date.now);
@@ -28,5 +23,10 @@ if (input.phase === 'begin') {
   if (input.can_remind) learning = await learningEvent({ ...event, hook_event_name: 'PostToolUse' }, () => now);
 } else if (input.phase !== 'finish') {
   throw new Error('Unsupported bridge phase');
+}
+if (input.turn_id && ['begin', 'finish'].includes(input.phase)) {
+  const { handleEvent } = await import(pathToFileURL(resolve(settings.scripts, 'hook.mjs')));
+  const result = await handleEvent({ ...event, hook_event_name: input.phase === 'begin' ? 'UserPromptSubmit' : 'Stop' }, { harness: 'hermes' });
+  turnChecks = result.turnChecks ?? '';
 }
 console.log(JSON.stringify({ turnChecks, memory: memory.hookSpecificOutput?.additionalContext ?? '', learning: learning.hookSpecificOutput?.additionalContext ?? '' }));

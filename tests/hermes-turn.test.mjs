@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, cpSync, writeFileSync, readFileSync, rmSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, cpSync, writeFileSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { execFileSync } from 'node:child_process';
@@ -36,22 +36,46 @@ test('Hermes requests positive-only decisions on entry and records direct turns 
     const scripts = resolve('skills/geppetto-adopt/scripts');
     const plugin = join(directory, 'plugin');
     cpSync('skills/geppetto-adopt/assets/templates/hooks/hermes', plugin, { recursive: true });
-    cpSync('.geppetto/config.json', join(root, '.geppetto/config.json'));
-    writeFileSync(join(root, '.geppetto/config.json'), JSON.stringify({ hooks: { reviewGate: { enabled: false } } }));
+    mkdirSync(join(root, '.geppetto'), { recursive: true });
+    const configPath = join(root, '.geppetto/config.json');
+    const config = {
+      screen: { shareSource: true },
+      hooks: { reviewGate: { enabled: false }, signalLearning: { enabled: false }, learnNudge: { minToolCalls: 1 } },
+    };
+    writeFileSync(configPath, JSON.stringify(config));
     writeFileSync(join(plugin, 'settings.json'), JSON.stringify({ projectRoot: root, scripts }));
-    const bridge = (phase, turn_id, session_id = 'a') => JSON.parse(execFileSync(process.execPath, [join(plugin, 'bridge.mjs')], { cwd: root, input: JSON.stringify({ phase, turn_id, session_id }) }));
+    const bridge = (phase, turn_id, extra = {}) => JSON.parse(execFileSync(process.execPath, [join(plugin, 'bridge.mjs')], { cwd: root, input: JSON.stringify({ phase, turn_id, session_id: 'a', ...extra }), windowsHide: true }));
     const context = bridge('begin', 'correction').turnChecks;
     assert.match(context ?? '', /Plain steering/);
     assert.match(context, /correction.*geppetto-learn/i);
     assert.match(context, /no verifiable lesson owner/i);
     assert.match(context, /--record-turn.*--session "a" --turn "correction"/);
-    const record = input => execFileSync(process.execPath, [join(scripts, 'hook.mjs'), '--record-turn', JSON.stringify(input), '--session', 'a', '--turn', 'correction'], { cwd: root });
-    record({ requirements: { changes: false }, feedback: { applies: true, on: 'Wrong count', action: 'Correct the count' }, frustration: { applies: true, cause: 'Repeated wrong count', prevention: 'Check the tally' }, userCorrection: true });
+    assert.ok(context.replaceAll('\\', '/').includes(process.execPath.replaceAll('\\', '/')));
+    const record = (input, turn = 'correction') => execFileSync(process.execPath, [join(scripts, 'hook.mjs'), '--record-turn', JSON.stringify(input), '--session', 'a', '--turn', turn], { cwd: root, env: { ...process.env, OPENROUTER_API_KEY: 'synthetic-screen-key' }, windowsHide: true });
+    const correction = { requirements: { changes: true, what: 'Correct report totals', foundation: false }, feedback: { applies: true, on: 'Wrong count', action: 'Correct the count' }, frustration: { applies: true, cause: 'Repeated wrong count', prevention: 'Check the tally' }, userCorrection: true };
+    record(correction);
     record({ learning: { outcome: 'one-off', reason: 'Mistyped an isolated synthetic value' } });
-    bridge('begin', 'other', 'b'); bridge('finish', 'other', 'b');
+    bridge('tool', 'correction', { tool_call_id: 'deferred', can_remind: false });
+    const next = bridge('begin', 'other');
     bridge('finish', 'correction'); bridge('finish', 'correction');
+    bridge('finish', 'other');
     bridge('begin', 'steering'); bridge('finish', 'steering');
+    config.hooks.learnNudge.minToolCalls = 100;
+    writeFileSync(configPath, JSON.stringify(config));
+    bridge('begin', 'learning-error');
+    record(correction, 'learning-error');
+    assert.ok(bridge('tool', 'learning-error', { tool_call_id: 'assessed', can_remind: true }).learning,
+      'the recorded correction qualifies below the activity threshold');
+    record({ learning: { outcome: 'one-off', reason: 'Synthetic outcome whose signal has already closed', key: 'closed-signal' } }, 'learning-error');
+    bridge('finish', 'learning-error');
     const rows = readFileSync(join(root, '.geppetto/turns.jsonl'), 'utf8').trim().split('\n').map(JSON.parse);
-    assert.deepEqual(rows.map(row => [row.sessionId, row.turnId, row.userCorrection]), [['a', 'correction', true]]);
+    assert.deepEqual(rows.map(row => [row.sessionId, row.turnId, row.userCorrection]), [['a', 'correction', true], ['a', 'learning-error', true]]);
+    assert.deepEqual(rows[0].requirements, correction.requirements);
+    assert.equal(rows[0].edited, null, 'Hermes does not observe edits through the turn gate');
+    assert.ok(next.learning, 'the next turn recovers the deferred reminder');
+    const diagnostics = readFileSync(join(root, '.geppetto/hook-events.jsonl'), 'utf8').trim().split('\n').map(JSON.parse);
+    assert.ok(diagnostics.some(row => row.turnId === 'learning-error' && row.hook === 'completion' && row.status === 'error'));
+    rmSync(configPath);
+    assert.ok(bridge('begin', 'standalone').turnChecks, 'a standalone profile uses the default turn checks');
   } finally { rmSync(directory, { recursive: true, force: true }); }
 });

@@ -195,7 +195,14 @@ async function sessionStart(event, options) {
   catch (error) { await unlink(`${turnStatePath(root, event.session_id)}.startup`); throw error; }
   return { hookSpecificOutput: { hookEventName: 'SessionStart', additionalContext: [memory.hookSpecificOutput?.additionalContext, text].filter(Boolean).join('\n') } }; }
 const foundationReminder = 'Resolve foundations.documentation for documentation design and foundations.observability for new or changed behaviour through $geppetto-spec. For every new or changed foundation, apply $geppetto-spec and set requirements.foundation to pending until the user decision is recorded. Then supply its foundations.<key> or project-relative Markdown decision record in an adr/ directory. For substantial work with no foundation, set requirements.foundation to false. For behaviour changes, name the affected metrics and expected budgets.';
-const recordCommand = (session, turn) => `node "${fileURLToPath(import.meta.url).replaceAll('\\', '/')}" --record-turn '<json>' --session ${JSON.stringify(session)}${turn ? ` --turn ${JSON.stringify(turn)}` : ''}`;
+function recordCommand(session, turn, executable = 'node') {
+  const script = fileURLToPath(import.meta.url).replaceAll('\\', '/');
+  const windows = process.platform === 'win32';
+  const quote = value => `'${value.replaceAll("'", windows ? "''" : "'\\''")}'`;
+  const invocation = executable === 'node' ? `node "${script}"`
+    : `${windows ? '& ' : ''}${quote(executable)} ${quote(script)}`;
+  return `${invocation} --record-turn '<json>' --session ${JSON.stringify(session)}${turn ? ` --turn ${JSON.stringify(turn)}` : ''}`;
+}
 const overrideFor = (state, gate) => state.overrides?.epoch === state.epoch && state.overrides[gate];
 const overrideCommand = (event, state, gate) => recordCommand(event.session_id, state.turn)
   .replace('<json>', JSON.stringify({ override: { gate, reason: '<specific reason>' } }));
@@ -251,7 +258,7 @@ export async function recordTurn(root, session, turn, input) { return withTurnLo
   if ((renewed || state.epoch === state.userEpoch) && value?.continuation) throw new UsageError('A new user message or renewed feedback requires explicit decisions.');
   turnDecision(value, feedbackOnly ? checks.filter(check => check.id === 'feedback') : checks);
   const requirements = value.requirements;
-  if (requirements?.changes && process.env.OPENROUTER_API_KEY) {
+  if (requirements?.changes && process.env.OPENROUTER_API_KEY && (state.harness !== 'hermes' || state.base)) {
     const screening = await screenSourceStatus(root);
     const mismatch = screening.shareSource &&
       await screenRunMismatch(root, requirements.screenRun, session, turn, state.turnStartedAt ?? 0);
@@ -696,17 +703,23 @@ export async function recordReview(root, base, outcome, { session, turn, evidenc
 async function completionEvent(event, reviewArchive, home) {
   const kind = event.hook_event_name;
   if (process.env.GEPPETTO_LEARNING_CHILD === '1' || !event.session_id || !['UserPromptSubmit', 'PreToolUse', 'PostToolUse', 'Stop'].includes(kind)) return {};
-  const root = await projectRoot(event.cwd ?? '.'); if (!await exists(resolve(root, '.geppetto/config.json'))) return {}; const policy = await reviewPolicy(root);
-  const gitProject = run('git', ['rev-parse', '--verify', 'HEAD'], { cwd: root }).status === 0;
   const hermes = event.harness === 'hermes';
+  const root = await projectRoot(event.cwd ?? '.');
+  if (!hermes && !await exists(resolve(root, '.geppetto/config.json'))) return {};
+  const policy = await reviewPolicy(root);
+  const gitProject = run('git', ['rev-parse', '--verify', 'HEAD'], { cwd: root }).status === 0;
   if (!gitProject && !hermes) return {};
   if (!Number.isSafeInteger(policy.threshold) || policy.threshold <= 0 || ![policy.docGlobs, policy.testGlobs].every(globs => Array.isArray(globs) && globs.every(glob => typeof glob === 'string'))) throw new UsageError('Invalid hooks.reviewGate threshold or globs.');
   return withTurnLock(`${turnStatePath(root, event.session_id)}.lock`, async () => {
-  const statePath = turnStatePath(root, event.session_id);
+  let statePath = turnStatePath(root, event.session_id);
   const startup = await jsonFile(`${statePath}.startup-review.json`, {});
   const watched = new Set(Object.keys(startup));
   let state = currentState(await jsonFile(statePath, null)), fresh = false, resumedTurn = false, checkpoint, checkpointError;
-  if (hermes && kind === 'Stop' && state?.turn !== event.turn_id) return {};
+  if (hermes && kind === 'Stop' && state?.turn !== event.turn_id) {
+    statePath = turnStatePath(root, event.session_id, event.turn_id);
+    state = currentState(await readTurnState(root, event.session_id, event.turn_id));
+    if (state?.turn !== event.turn_id) return {};
+  }
   if (state && event.turn_id && state.turn !== event.turn_id) {
     await atomicJson(turnStatePath(root, event.session_id, state.turn), state);
     const resumed = currentState(await jsonFile(turnStatePath(root, event.session_id, event.turn_id), null));
@@ -723,7 +736,9 @@ async function completionEvent(event, reviewArchive, home) {
     const base = gitProject ? gitOutput(root, ['rev-parse', 'HEAD']) : '';
     const prior = event.turn_id ? currentDecision(await jsonFile(decisionPath(root, event.session_id, event.turn_id), null)) : null;
     fresh = !prior;
-    state = { harness: event.harness, turnStartedAt: Date.now(), reviewArchive, transcript_path: event.transcript_path ? resolve(event.cwd ?? root, event.transcript_path) : state?.transcript_path, turn: event.turn_id ?? randomUUID(), previousTurnId: state?.turn ?? null, epoch: prior?.epoch ?? 'initial', userEpoch: prior?.userEpoch, userDecisionIndex: prior?.userDecisionIndex ?? 0, initialMessagePending: !prior, promptCursor: state?.promptCursor, base, ...(gitProject ? { worktree: await worktreeFingerprint(root), ...await learningBaselines(root, home), ...await reviewSnapshot(root, base, policy, watched) } : { worktree: '', snapshot: '', ...await learningBaselines(root, home, false) }) };
+    const review = hermes ? { worktree: '', snapshot: '' }
+      : { worktree: await worktreeFingerprint(root), ...await reviewSnapshot(root, base, policy, watched) };
+    state = { harness: event.harness, turnStartedAt: Date.now(), reviewArchive, transcript_path: event.transcript_path ? resolve(event.cwd ?? root, event.transcript_path) : state?.transcript_path, turn: event.turn_id ?? randomUUID(), previousTurnId: state?.turn ?? null, epoch: prior?.epoch ?? 'initial', userEpoch: prior?.userEpoch, userDecisionIndex: prior?.userDecisionIndex ?? 0, initialMessagePending: !prior, promptCursor: state?.promptCursor, base, ...await learningBaselines(root, home, gitProject), ...review };
     await atomicJson(statePath, state);
   }
   const context = recordContext.getStore();
@@ -733,7 +748,7 @@ async function completionEvent(event, reviewArchive, home) {
     await atomicJson(statePath, state);
   }
   if (event.transcript_path && state.transcript_path !== event.transcript_path) { state.transcript_path = resolve(event.cwd ?? root, event.transcript_path); await atomicJson(statePath, state); }
-  const turnConfig = await jsonFile(resolve(root, '.geppetto/config.json'), {}); if (turnPolicy(turnConfig).checks.length || (state.transcript_path && (event.harness === 'antigravity' || turnConfig.hooks?.learnNudge?.enabled !== false))) {
+  const turnConfig = await jsonFile(resolve(root, '.geppetto/config.json'), {}); if (!hermes && (turnPolicy(turnConfig).checks.length || (state.transcript_path && (event.harness === 'antigravity' || turnConfig.hooks?.learnNudge?.enabled !== false)))) {
     try { if (checkpointError) throw checkpointError; checkpoint ??= await messageCheckpoint(state.transcript_path, state.promptCursor); }
     catch (error) {
       if (!state.messageError) { state.messageError = error.code ?? 'invalid-transcript'; await atomicJson(statePath, state); await logHookEvent(root, { hook: 'turnGate', status: 'transcript-unavailable', reason: state.messageError, modelCalls: 0 }, event); }
@@ -775,13 +790,17 @@ async function completionEvent(event, reviewArchive, home) {
     }
   }
   if (kind === 'UserPromptSubmit') return hermes ? { turnChecks: hermesTurnPrompt(event, turnPolicy(turnConfig), state) } : {};
-  if (kind === 'Stop') { const staged = currentDecision(await jsonFile(decisionPath(root, event.session_id, state.turn), null)); const learning = await learningGate(root, state, statePath, hermes ? { ...event, stop_hook_active: true } : event, staged, home); if (learning.decision) return learning; }
+  if (kind === 'Stop') {
+    const staged = currentDecision(await jsonFile(decisionPath(root, event.session_id, state.turn), null));
+    if (hermes) {
+      await persistTurn(root, state, event, { status: 'not-enforced' }, staged);
+      return learningGate(root, state, statePath, { ...event, stop_hook_active: true }, staged, home);
+    }
+    const learning = await learningGate(root, state, statePath, event, staged, home);
+    if (learning.decision) return learning;
+  }
   if (['PreToolUse', 'PostToolUse'].includes(kind)) return editingEvent(root, state, statePath, event, turnPolicy(turnConfig));
   if (kind !== 'Stop') return {};
-  if (hermes) {
-    await persistTurn(root, state, event, { status: 'not-enforced' });
-    return {};
-  }
   if (policy.enabled === false) return {};
   const reviews = await localRecords(root, 'reviews', { currentWorktree: true });
   const records = [];
@@ -825,7 +844,8 @@ async function persistTurn(root, state, event, review, staged) {
   staged ??= currentDecision(await jsonFile(decisionPath(root, event.session_id, state.turn), null));
   if (staged) {
     const marker = `${decisionPath(root, event.session_id, state.turn)}.recorded`; if (await claimFile(marker)) try {
-      const transcriptPath = state.transcript_path ?? null, transcriptOffset = transcriptPath ? (await lstat(transcriptPath)).size : null; const decisions = staged.decisions, first = decisions[0]; const edited = await lstat(`${decisionPath(root, event.session_id, state.turn)}.edited`).then(() => true, error => { if (error.code === 'ENOENT') return false; throw error; });
+      const transcriptPath = state.transcript_path ?? null, transcriptOffset = transcriptPath ? (await lstat(transcriptPath)).size : null; const decisions = staged.decisions, first = decisions[0];
+      const edited = event.harness === 'hermes' ? null : await lstat(`${decisionPath(root, event.session_id, state.turn)}.edited`).then(() => true, error => { if (error.code === 'ENOENT') return false; throw error; });
       await appendRecord(root, 'turns', { ...staged.value, requestedAt: first.requestedAt, decidedAt: first.decidedAt, decisions, userDecisionIndex: staged.userDecisionIndex ?? 0, edited, addedSeconds: decisions.reduce((sum, d) => sum + Math.max(0, Date.parse(d.decidedAt) - Date.parse(d.requestedAt)) / 1000, 0), review, sessionId: event.session_id, turnId: state.turn, previousTurnId: state.previousTurnId, ts: new Date().toISOString(), transcriptPath, transcriptOffset });
       await logHookEvent(root, { hook: 'turnGate', status: 'recorded' }, event);
     } catch (error) { await unlink(marker); throw error; }
@@ -841,7 +861,7 @@ function hermesTurnPrompt(event, { checks }, state) {
   if (!semantic.length) return '';
   const schema = Object.fromEntries(checks.map(({ id }) => [id, { [decisionFields(id)[0]]: false }]));
   const lesson = state.learningFiles ? 'Use lesson only for a verified edit to a shared owner. ' : state.memoryLearningFiles ? 'Use lesson only for a verified edit in the configured Git memory repository. ' : 'This profile has no verifiable lesson owner; do not use lesson. ';
-  return `Geppetto turn checks: evaluate the current user message in context. Plain steering is not feedback or frustration; if neither applies, do not record anything. If either applies, apply the relevant skill and record the decision before answering, even on a direct reply. From ${event.cwd}, run ${recordCommand(event.session_id, event.turn_id)}. Minimal schema: ${JSON.stringify(schema)}. Set userCorrection true only when this message corrects preceding work. For a substantive correction, even when calm, use $geppetto-learn to check for reusable prevention. For frustration, close the episode before answering. ${lesson}Other outcomes are covered (existing rule path), one-off (concrete reason), or blocked (owner path, reason and signal key). Record the outcome in this same turn with the command above and a JSON payload such as {"learning":{"outcome":"one-off","reason":"<specific reason>"}}.\n${semantic.map(({ id, question, skill }) => `${id}: ${question} If true, use $${skill} and supply ${decisionFields(id).slice(1).join(' and ')}.`).join('\n')}`;
+  return `Geppetto turn checks: evaluate the current user message in context. Plain steering is not feedback or frustration; if neither applies, do not record anything. If either applies, apply the relevant skill and record the decision before answering, even on a direct reply. From ${event.cwd}, run ${recordCommand(event.session_id, event.turn_id, process.execPath)}. Minimal schema: ${JSON.stringify(schema)}. Set userCorrection true only when this message corrects preceding work. For a substantive correction, even when calm, use $geppetto-learn to check for reusable prevention. For frustration, close the episode before answering. ${lesson}Other outcomes are covered (existing rule path), one-off (concrete reason), or blocked (owner path, reason and signal key). Record the outcome in this same turn with the command above and a JSON payload such as {"learning":{"outcome":"one-off","reason":"<specific reason>"}}.\n${semantic.map(({ id, question, skill }) => `${id}: ${question} If true, use $${skill} and supply ${decisionFields(id).slice(1).join(' and ')}.`).join('\n')}`;
 }
 
 async function dispatch(event, { runCommand = run, now = Date.now, home, codexHome = nativeReviewHome(), queueHealthRepair: queueRepair = queueHealthRepair } = {}) {
@@ -912,7 +932,7 @@ async function handleWithEvidence(event, options) {
   catch (error) {
     const timedOut = error.code === 'GEPPETTO_HOOK_DEADLINE' || commandSignal()?.aborted;
     const phase = event?.hook_event_name;
-    if (!['PreToolUse', 'PostToolUse', 'Stop'].includes(phase)) throw error;
+    if (!['PreToolUse', 'PostToolUse', 'Stop'].includes(phase) && !(event?.harness === 'hermes' && phase === 'UserPromptSubmit')) throw error;
     const diagnostic = error => redact(error.message).replace(/[\r\n]+/g, ' ').slice(0, 500);
     let journalError, stopState, firstError;
     try {
