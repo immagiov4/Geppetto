@@ -55,11 +55,11 @@ function prose(text) {
     .trim();
 }
 
-function submittedProse(event) {
+function submittedPrompt(event) {
   const { prompt } = event;
   if (typeof prompt !== 'string' || event.agent_id || event.stop_hook_active || event.prompt_source === 'system' ||
       /^\s*(?:\[T3 Code:[^\r\n]*,\s*not the user\.\]|Geppetto feedback check:|Code changed without an independent review:|Frustration needs a learning outcome in this turn\.|<system-reminder>|\[System(?: note)?:|# AGENTS\.md instructions)/i.test(prompt)) return '';
-  return prose(prompt);
+  return prompt;
 }
 
 function logClassifier(root, event, jobId, result) {
@@ -67,15 +67,20 @@ function logClassifier(root, event, jobId, result) {
 }
 
 export async function beginFeedback(root, statePath, state, event, checkpoint, previousReply) {
-  if (!feedbackEnabled(event) || checkpoint?.notification) return;
-  const text = submittedProse(event);
-  if (!text) return;
-  const fingerprint = promptFingerprint(event.prompt);
+  if (!feedbackEnabled(event) || (typeof event.prompt !== 'string' && !checkpoint?.notification)) return;
+  const prompt = checkpoint?.notification ? '' : submittedPrompt(event);
+  const fingerprint = promptFingerprint(prompt);
   const old = state.feedbackJob;
-  if (old?.fingerprint === fingerprint && !old.stale && !old.checked) return;
-  if (old?.fingerprint === fingerprint && !old.stale && event.harness === 'codex') return;
-  if (!process.env.OPENROUTER_API_KEY?.trim()) {
-    await logClassifier(root, event, null, { status: 'skipped', reason: 'missing-key', latencyMs: null, costUsd: null });
+  if (old?.fingerprint === fingerprint && !old.stale && (!old.checked || event.harness === 'codex')) return;
+  const text = prose(prompt);
+  const hasKey = Boolean(process.env.OPENROUTER_API_KEY?.trim());
+  if (!text || !hasKey) {
+    if (old || state.feedbackReply) {
+      delete state.feedbackJob;
+      delete state.feedbackReply;
+      await atomicJson(statePath, state, { mode: 0o600 });
+    }
+    if (text) await logClassifier(root, event, null, { status: 'skipped', reason: 'missing-key', latencyMs: null, costUsd: null });
     return;
   }
   const id = randomUUID();

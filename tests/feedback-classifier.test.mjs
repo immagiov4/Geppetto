@@ -248,3 +248,32 @@ test('the previous reply is sent once and omitted from archived turn state', asy
   const stored = readdirSync(states).filter(name => name.endsWith('.json')).map(name => get(states, name));
   assert.equal(stored.some(text => text.includes(previous)), false);
 });
+
+test('Stop fails open when an unavailable transcript replaces an absent transcript', async t => {
+  const f = setup(t);
+  f.send('UserPromptSubmit', { prompt: correction, transcript_path: undefined });
+  await waitFor(f.classifier);
+  put(f.local, 'transcript.jsonl', 'invalid JSONL\n');
+  assert.equal(f.send('Stop').decision, undefined);
+  assert.equal(f.journal().find(row => row.hook === 'feedbackStop').status, 'unverified');
+});
+
+test('an earlier Codex Stop preserves the current turn classifier result', async t => {
+  const f = setup(t);
+  f.send('UserPromptSubmit', { prompt: 'Next, export the document.' });
+  await waitFor(f.classifier);
+  f.send('UserPromptSubmit', { turn_id: 'next-turn', prompt: correction });
+  await waitFor(() => f.journal().find(row => row.hook === 'feedbackClassifier' && row.turnId === 'next-turn'));
+  assert.equal(f.send('Stop').decision, undefined);
+  assert.equal(f.send('Stop', { turn_id: 'next-turn' }).decision, 'block');
+});
+
+test('steering without shareable prose supersedes a prior positive result', async t => {
+  const f = setup(t);
+  f.send('UserPromptSubmit', { prompt: correction });
+  await waitFor(f.classifier);
+  const fence = String.fromCharCode(96).repeat(3);
+  f.send('UserPromptSubmit', { prompt: fence + 'js\nconst privateFixture = 1;\n' + fence });
+  assert.equal(f.send('Stop').decision, undefined);
+  assert.equal(get(f.local, f.requests).trim().split('\n').length, 1);
+});

@@ -733,7 +733,9 @@ async function completionEvent(event, reviewArchive, home) {
   const watched = new Set(Object.keys(startup));
   let state = currentState(await jsonFile(statePath, null)), fresh = false, resumedTurn = false, checkpoint, checkpointError;
   let previousFeedbackReply = state?.feedbackReply;
-  if (hermes && kind === 'Stop' && state?.turn !== event.turn_id) {
+  const lateStop = kind === 'Stop' && state?.turn !== event.turn_id &&
+    (hermes || (state && event.turn_id && event.harness === 'codex' && feedbackEnabled(event)));
+  if (lateStop) {
     statePath = turnStatePath(root, event.session_id, event.turn_id);
     state = currentState(await readTurnState(root, event.session_id, event.turn_id));
     if (state?.turn !== event.turn_id) return {};
@@ -773,7 +775,12 @@ async function completionEvent(event, reviewArchive, home) {
   const turnConfig = await jsonFile(resolve(root, '.geppetto/config.json'), {}); if (!hermes && (feedbackEnabled(event) || turnPolicy(turnConfig).checks.length || (state.transcript_path && (event.harness === 'antigravity' || turnConfig.hooks?.learnNudge?.enabled !== false)))) {
     try { if (checkpointError) throw checkpointError; checkpoint ??= await messageCheckpoint(state.transcript_path, state.promptCursor); }
     catch (error) {
-      if (!state.messageError) { state.messageError = error.code ?? 'invalid-transcript'; await atomicJson(statePath, state); await logHookEvent(root, { hook: 'turnGate', status: 'transcript-unavailable', reason: state.messageError, modelCalls: 0 }, event); }
+      const reason = error.code ?? 'invalid-transcript';
+      if (state.messageError !== reason) {
+        state.messageError = reason;
+        await atomicJson(statePath, state);
+        await logHookEvent(root, { hook: 'turnGate', status: 'transcript-unavailable', reason, modelCalls: 0 }, event);
+      }
     }
     if (checkpoint) {
       const feedbackChanged = feedbackEnabled(event) && observeFeedback(state, checkpoint);
