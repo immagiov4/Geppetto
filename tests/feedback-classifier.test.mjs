@@ -202,11 +202,16 @@ hook['before_turn'](session_id='rotated', turn_id='hermes-pem',
                     user_message='You omitted the requested export.',
                     conversation_history=[{'role': 'assistant', 'content': pem}])
 assert hook['after_turn'](session_id='rotated', turn_id='hermes-pem') is None
+token = 'sk-' + 'synthetic-only-' * 5
+hook['before_turn'](session_id='rotated', turn_id='hermes-credential',
+                    user_message='You omitted the requested export.',
+                    conversation_history=[{'role': 'assistant', 'content': 'word ' * 119 + token}])
+assert hook['after_turn'](session_id='rotated', turn_id='hermes-credential') is None
 `, resolve(plugin, '__init__.py')], { cwd: f.cwd, env: { ...process.env, ...f.env }, encoding: 'utf8', windowsHide: true });
   assert.equal(result.status, 0, result.stderr);
   const classified = await waitFor(() => {
     const rows = f.journal().filter(event => event.hook === 'feedbackClassifier' && event.status === 'classified');
-    return rows.length === 2 ? rows : null;
+    return rows.length === 3 ? rows : null;
   });
   assert.ok(classified.every(row => row.delivery === 'observe-only'));
   assert.ok(classified.some(row => row.turnId === 'hermes-turn'));
@@ -214,6 +219,8 @@ assert hook['after_turn'](session_id='rotated', turn_id='hermes-pem') is None
   const request = requests.find(row => row.state.previous_assistant_reply.startsWith('Previous reply'));
   assert.ok(requests.some(row => row.state.previous_assistant_reply === '[REDACTED]'));
   assert.ok(!JSON.stringify(requests).includes('example/+key/'));
+  assert.ok(requests.some(row => row.state.previous_assistant_reply.endsWith('[REDA')));
+  assert.ok(!JSON.stringify(requests).includes('sk-sy'));
   assert.equal(request.state.maintainer_message, correction);
   assert.ok(request.state.previous_assistant_reply.startsWith('Previous reply'));
   assert.ok(request.state.previous_assistant_reply.length <= 600);

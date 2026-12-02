@@ -6,11 +6,11 @@ Classify maintainer feedback with a background model and one optional Stop block
 
 ## Approval
 
-On 2026-12-02 the maintainer chose option 2, the independent decision model, and named D1.3 Ultra in the Improve Geppetto Code Review Skill conversation. The coordinator approved implementation after the trial. The trial missed its original 85% recall target. The measured 69.5% recall, 97.4% precision and 1.1% false-alarm rate supported trying this narrowly scoped check.
+On 2026-12-02 the maintainer chose a model that judges the message independently of the agent and named D1.3 Ultra. The coordinator approved implementation after the trial. The trial missed its original 85% recall target. The measured 69.5% recall, 97.4% precision and 1.1% false-alarm rate supported trying this narrowly scoped check.
 
 ## Decision
 
-Replace the blanket rule that hooks make no model calls. Allow one background OpenRouter call to Liquid d1.3-ultra for an explicitly enabled feedback check at prompt entry. With consent, send only the sanitized prompt and up to 600 characters from the preceding assistant reply, when available. Stop never waits on the provider. Codex and Claude Code can block once for the current turn if the result flags a correction or frustration and the agent has no positive decision. Hermes only records the result. Other diagnostics remain local.
+Replace the blanket rule that hooks make no model calls. Allow one background OpenRouter call to Liquid d1.3-ultra for an explicitly enabled feedback check at prompt entry. With consent, send only the sanitized prompt and up to 600 characters from the preceding assistant reply, when available. Stop never waits on the provider. Codex and Claude Code can block once for the current turn if the result flags a correction or frustration and the agent has no positive decision. Hermes only records the result. Other diagnostics remain local. See [Feedback classifier](../../skills/geppetto-adopt/assets/templates/hooks/README.md#feedback-classifier) for the opt-in setting and the text the worker removes before sending a request.
 
 ## Alternatives
 

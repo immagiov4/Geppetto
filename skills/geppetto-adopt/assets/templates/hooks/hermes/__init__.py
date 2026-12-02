@@ -55,7 +55,7 @@ def before_turn(session_id='', turn_id='', parent_session_id='', user_message=No
             if isinstance(message, dict) and message.get('role') == 'assistant' and not message.get('tool_calls'):
                 reply = message.get('content')
                 if isinstance(reply, str) and reply.strip():
-                    payload['previous_assistant_reply'] = reply[:600]
+                    payload['previous_assistant_reply'] = reply
                     break
     result = _run(payload)
     if turn_id:
