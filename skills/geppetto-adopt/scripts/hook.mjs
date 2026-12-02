@@ -14,6 +14,7 @@ import { spawn } from 'node:child_process';
 import { commandSignal, remainingCommandTime, withCommandDeadline, cli, isMain, hookMain, run, UsageError, projectRoot, remapProjectAlias, userHome, jsonFile, atomicJson, ignoreLocalFiles, gitOutput, reviewGateDefaults, parseArgs, claimFile, appendRecord, recordContext, exists, contained, rejectSymlinks } from './common.mjs';
 import { hookWorkBudgetMs, messageCheckpoint, withTurnLock, turnStatePath, readTurnState, decisionPath, currentDecision } from './turn-messages.mjs';
 import { logHookEvent, logReads } from './hook-events.mjs';
+import { beginFeedback, checkFeedback, feedbackEnabled, observeFeedback } from './feedback-classifier.mjs';
 import { compileIntegrations } from './maintenance.mjs';
 import { healthContext } from './health.mjs';
 import { redact, localRecords, signalArchive, resolveSignals, redactValue, learningPolicy } from './signal.mjs';
@@ -731,15 +732,21 @@ async function completionEvent(event, reviewArchive, home) {
   const startup = await jsonFile(`${statePath}.startup-review.json`, {});
   const watched = new Set(Object.keys(startup));
   let state = currentState(await jsonFile(statePath, null)), fresh = false, resumedTurn = false, checkpoint, checkpointError;
-  if (hermes && kind === 'Stop' && state?.turn !== event.turn_id) {
+  let previousFeedbackReply = state?.feedbackReply;
+  const lateStop = kind === 'Stop' && state?.turn !== event.turn_id &&
+    (hermes || (state && event.turn_id && event.harness === 'codex' && feedbackEnabled(event)));
+  if (lateStop) {
     statePath = turnStatePath(root, event.session_id, event.turn_id);
     state = currentState(await readTurnState(root, event.session_id, event.turn_id));
     if (state?.turn !== event.turn_id) return {};
   }
   if (state && event.turn_id && state.turn !== event.turn_id) {
-    await atomicJson(turnStatePath(root, event.session_id, state.turn), state);
+    const archived = { ...state };
+    delete archived.feedbackJob;
+    delete archived.feedbackReply;
+    await atomicJson(turnStatePath(root, event.session_id, state.turn), archived);
     const resumed = currentState(await jsonFile(turnStatePath(root, event.session_id, event.turn_id), null));
-    if (resumed) { state = resumed; resumedTurn = true; await atomicJson(statePath, state); }
+    if (resumed) { state = resumed; resumedTurn = true; previousFeedbackReply = undefined; await atomicJson(statePath, state); }
   }
   if (kind === 'UserPromptSubmit' && !event.turn_id && state?.transcript_path) {
     try { checkpoint = await messageCheckpoint(event.transcript_path ? resolve(event.cwd ?? root, event.transcript_path) : state.transcript_path, state.promptCursor); }
@@ -765,12 +772,18 @@ async function completionEvent(event, reviewArchive, home) {
     await atomicJson(statePath, state);
   }
   if (event.transcript_path && state.transcript_path !== event.transcript_path) { state.transcript_path = resolve(event.cwd ?? root, event.transcript_path); await atomicJson(statePath, state); }
-  const turnConfig = await jsonFile(resolve(root, '.geppetto/config.json'), {}); if (!hermes && (turnPolicy(turnConfig).checks.length || (state.transcript_path && (event.harness === 'antigravity' || turnConfig.hooks?.learnNudge?.enabled !== false)))) {
+  const turnConfig = await jsonFile(resolve(root, '.geppetto/config.json'), {}); if (!hermes && (feedbackEnabled(event) || turnPolicy(turnConfig).checks.length || (state.transcript_path && (event.harness === 'antigravity' || turnConfig.hooks?.learnNudge?.enabled !== false)))) {
     try { if (checkpointError) throw checkpointError; checkpoint ??= await messageCheckpoint(state.transcript_path, state.promptCursor); }
     catch (error) {
-      if (!state.messageError) { state.messageError = error.code ?? 'invalid-transcript'; await atomicJson(statePath, state); await logHookEvent(root, { hook: 'turnGate', status: 'transcript-unavailable', reason: state.messageError, modelCalls: 0 }, event); }
+      const reason = error.code ?? 'invalid-transcript';
+      if (state.messageError !== reason) {
+        state.messageError = reason;
+        await atomicJson(statePath, state);
+        await logHookEvent(root, { hook: 'turnGate', status: 'transcript-unavailable', reason, modelCalls: 0 }, event);
+      }
     }
     if (checkpoint) {
+      const feedbackChanged = feedbackEnabled(event) && observeFeedback(state, checkpoint);
       if (resumedTurn) await logHookEvent(root, { hook: 'turnGate', status: 'resumed', bytesRead: checkpoint.bytesRead, modelCalls: 0 }, event);
       if (checkpoint.userMessage && state.initialMessagePending) {
         state.initialMessagePending = false;
@@ -798,7 +811,7 @@ async function completionEvent(event, reviewArchive, home) {
       }
       const pendingMessage = checkpoint.partial ? checkpoint.cursor.offset : undefined;
       const notificationWake = checkpoint.notification || (!checkpoint.userMessage && state.notificationWake);
-      if (JSON.stringify(checkpoint.cursor) !== JSON.stringify(state.promptCursor) || state.messageError ||
+      if (feedbackChanged || JSON.stringify(checkpoint.cursor) !== JSON.stringify(state.promptCursor) || state.messageError ||
           state.pendingMessage !== pendingMessage || state.notificationWake !== notificationWake) {
         state.promptCursor = checkpoint.cursor; delete state.messageError;
         state.pendingMessage = pendingMessage; state.notificationWake = notificationWake;
@@ -806,7 +819,17 @@ async function completionEvent(event, reviewArchive, home) {
       }
     }
   }
-  if (kind === 'UserPromptSubmit') return hermes ? { turnChecks: hermesTurnPrompt(event, turnPolicy(turnConfig), state) } : {};
+  if (kind === 'UserPromptSubmit') {
+    await beginFeedback(root, statePath, state, event, checkpoint, previousFeedbackReply).catch(async () => {
+      await logHookEvent(root, { hook: 'feedbackClassifier', status: 'failed', reason: 'setup-error', latencyMs: null, costUsd: null }, event).catch(() => {});
+    });
+    return hermes ? { turnChecks: hermesTurnPrompt(event, turnPolicy(turnConfig), state) } : {};
+  }
+  const feedbackAtStop = staged => checkFeedback(root, statePath, state, event, staged,
+    overrideFor(state, 'stop'), recordCommand(event.session_id, state.turn)).catch(async () => {
+      await logHookEvent(root, { hook: 'feedbackStop', status: 'error', reason: 'state-error' }, event).catch(() => {});
+      return {};
+    });
   if (kind === 'Stop') {
     const staged = currentDecision(await jsonFile(decisionPath(root, event.session_id, state.turn), null));
     if (hermes) {
@@ -819,7 +842,12 @@ async function completionEvent(event, reviewArchive, home) {
   }
   if (['PreToolUse', 'PostToolUse'].includes(kind)) return editingEvent(root, state, statePath, event, turnPolicy(turnConfig));
   if (kind !== 'Stop') return {};
-  if (policy.enabled === false) return {};
+  if (policy.enabled === false) {
+    const staged = currentDecision(await jsonFile(decisionPath(root, event.session_id, state.turn), null));
+    const feedback = await feedbackAtStop(staged);
+    if (feedbackEnabled(event) && state.feedbackJob && !feedback.decision) await persistTurn(root, state, event, { status: 'not-enforced' }, staged);
+    return feedback;
+  }
   const reviews = await localRecords(root, 'reviews', { currentWorktree: true });
   const records = [];
   for (const record of reviews) if (record.provenance === 'active-turn' && record.evidence?.kind === 'review-runner' && await exists(resolve(root, '.geppetto/hook-state', `review-${record.base}-${record.hash}.json`))) records.push(record);
@@ -855,9 +883,10 @@ async function completionEvent(event, reviewArchive, home) {
   if (block && !strict) block = first;
   if (status === 'block' && !block) status = 'second-stop';
   await logHookEvent(root, { hook: 'reviewGate', status, disposition: block ? (first ? 'denied' : 'retry-denied') : status === 'second-stop' ? 'unresolved' : status, retry, lines, sinceReview, hash: current.hash }, event);
-  if (!block) await persistTurn(root, state, event, { status, lines, sinceReview, hash: current.hash }, staged);
+  const feedback = block ? {} : await feedbackAtStop(staged);
+  if (!block && !feedback.decision) await persistTurn(root, state, event, { status, lines, sinceReview, hash: current.hash }, staged);
   let review_blocked = false; try { review_blocked = !['reviewed', 'below-threshold', 'external-change'].includes(status) && (await readFile(blockPath, 'utf8')) === 'block'; } catch (error) { if (error.code !== 'ENOENT') throw error; }
-  return { ...(block ? { decision: 'block', reason: [...reasons, ...(strict ? [`For an explicit override, run ${overrideCommand(event, state, 'stop')} with the real reason.`] : [])].join('\n') } : {}), review_blocked }; }); }
+  return { ...(block ? { decision: 'block', reason: [...reasons, ...(strict ? [`For an explicit override, run ${overrideCommand(event, state, 'stop')} with the real reason.`] : [])].join('\n') } : feedback), review_blocked }; }); }
 async function persistTurn(root, state, event, review, staged) {
   staged ??= currentDecision(await jsonFile(decisionPath(root, event.session_id, state.turn), null));
   if (staged) {

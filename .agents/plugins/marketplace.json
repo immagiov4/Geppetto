@@ -6,7 +6,7 @@
   "plugins": [
     {
       "name": "geppetto",
-      "version": "0.33.1",
+      "version": "0.34.0",
       "description": "Portable engineering skills and deterministic gates.",
       "source": {
         "source": "local",
