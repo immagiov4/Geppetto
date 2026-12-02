@@ -33,3 +33,7 @@ A separate signal will increase the share of genuine feedback turns with a posit
 ## Inspectability
 
 Find the worker and Stop records in hook-events.jsonl by session, turn and job ID. Records show status, label where available, model, round-trip time and reported charge. They omit message text and provider output. A late or failed worker is visible without delaying the turn. The trial found 27 of 61 calm corrections and measured 0.32 s median and 0.64 s p95. Those times exclude worker startup.
+
+## Observability
+
+Count how often agents record a positive decision on genuine feedback. Compare that with the false-block rate on ordinary turns and the reported cost per submitted message. The hook journal shows what the check did. To measure changes in lesson capture, match it with recorded turn decisions and sample the underlying messages within the agreed privacy scope.
