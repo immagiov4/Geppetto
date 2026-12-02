@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtempSync, mkdirSync, cpSync, writeFileSync, readFileSync, rmSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { homedir, tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { execFileSync } from 'node:child_process';
 
@@ -30,7 +30,7 @@ assert observed == [
 });
 
 test('Hermes requests positive-only decisions on entry and records direct turns on exit', () => {
-  const directory = mkdtempSync(join(tmpdir(), 'hermes-turn-'));
+  const directory = mkdtempSync(join(homedir(), 'hermes-turn-'));
   try {
     const root = join(directory, 'profile');
     const scripts = resolve('skills/geppetto-adopt/scripts');
@@ -68,14 +68,18 @@ test('Hermes requests positive-only decisions on entry and records direct turns 
       'the recorded correction qualifies below the activity threshold');
     record({ learning: { outcome: 'one-off', reason: 'Synthetic outcome whose signal has already closed', key: 'closed-signal' } }, 'learning-error');
     bridge('finish', 'learning-error');
+    rmSync(configPath);
+    assert.ok(bridge('begin', 'standalone').turnChecks, 'a standalone profile uses the default turn checks');
+    record(correction, 'standalone');
+    bridge('finish', 'standalone');
     const rows = readFileSync(join(root, '.geppetto/turns.jsonl'), 'utf8').trim().split('\n').map(JSON.parse);
-    assert.deepEqual(rows.map(row => [row.sessionId, row.turnId, row.userCorrection]), [['a', 'correction', true], ['a', 'learning-error', true]]);
+    assert.deepEqual(rows.map(row => [row.sessionId, row.turnId, row.userCorrection]), [
+      ['a', 'correction', true], ['a', 'learning-error', true], ['a', 'standalone', true],
+    ]);
     assert.deepEqual(rows[0].requirements, correction.requirements);
     assert.equal(rows[0].edited, null, 'Hermes does not observe edits through the turn gate');
     assert.ok(next.learning, 'the next turn recovers the deferred reminder');
     const diagnostics = readFileSync(join(root, '.geppetto/hook-events.jsonl'), 'utf8').trim().split('\n').map(JSON.parse);
     assert.ok(diagnostics.some(row => row.turnId === 'learning-error' && row.hook === 'completion' && row.status === 'error'));
-    rmSync(configPath);
-    assert.ok(bridge('begin', 'standalone').turnChecks, 'a standalone profile uses the default turn checks');
   } finally { rmSync(directory, { recursive: true, force: true }); }
 });
