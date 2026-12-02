@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.33.1
+
+- Record feedback and frustration decisions at the end of native Hermes turns using the existing turn journal.
+
 ## 0.33.0
 
 - Challenge the proposed approach against repository evidence before drafting a full specification. Compare viable options and turn likely failures into design choices, tests or open decisions.

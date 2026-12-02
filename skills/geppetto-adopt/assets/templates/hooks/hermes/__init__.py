@@ -1,11 +1,13 @@
 """Native Hermes adapter for the upstream Geppetto memory and learn-nudge hooks."""
 import json
+import logging
 from pathlib import Path
 import subprocess
 import threading
 
 _CTX = None
 _CHILD_SESSIONS = set()
+_TURN_SESSIONS = {}
 
 _SETTINGS = json.loads(Path(__file__).with_name('settings.json').read_text(encoding='utf-8'))
 _LOCK = threading.RLock()
@@ -23,6 +25,8 @@ def _run(payload):
             timeout=timeout if timeout > 0 else None,
             creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0),
         )
+    if proc.stderr:
+        logging.getLogger(__name__).warning('Geppetto bridge: %s', proc.stderr.rstrip())
     return json.loads(proc.stdout)
 
 
@@ -41,10 +45,13 @@ def _reminder(reason):
 
 
 def before_turn(session_id='', turn_id='', parent_session_id='', **_):
-    if not session_id or session_id in _CHILD_SESSIONS:
+    if not session_id or parent_session_id or session_id in _CHILD_SESSIONS:
         return None
     result = _run({'phase': 'begin', 'session_id': session_id, 'turn_id': turn_id})
-    parts = [part for part in (result['memory'], _reminder(result['learning'])) if part]
+    if turn_id:
+        with _LOCK:
+            _TURN_SESSIONS[turn_id] = session_id
+    parts = [part for part in (result['memory'], result['turnChecks'], _reminder(result['learning'])) if part]
     return {'context': '\n\n'.join(parts)} if parts else None
 
 
@@ -71,8 +78,17 @@ def after_tool(result=None, session_id='', turn_id='', tool_call_id='', duration
     return result + '\n\n' + reminder
 
 
+def after_turn(session_id='', turn_id='', **_):
+    with _LOCK:
+        # Hermes retains the turn ID when it rotates the session during inference.
+        begin_session = _TURN_SESSIONS.pop(turn_id, None)
+        if begin_session:
+            _run({'phase': 'finish', 'session_id': begin_session, 'turn_id': turn_id})
+
+
 def register(ctx):
     global _CTX
     _CTX = ctx
     ctx.register_hook('pre_llm_call', before_turn)
+    ctx.register_hook('post_llm_call', after_turn)
     ctx.register_hook('transform_tool_result', after_tool)
