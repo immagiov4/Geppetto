@@ -93,7 +93,7 @@ const episodeLearning = (state, staged) => (staged?.userEpoch === state.userEpoc
   staged?.pendingMessage === state.pendingMessage ? staged?.learningOutcome : undefined) ??
   (state.learningPendingMessage === state.pendingMessage ? state.learningOutcome : undefined);
 
-async function validateLearning(root, existingOutcome, learning) {
+async function validateLearning(root, existingOutcome, learning, bindSignal = false) {
   if (!learning || typeof learning !== 'object' || Array.isArray(learning)) throw new UsageError('learning must be an object.');
   const unknown = Object.keys(learning).find(key => !learningFields.includes(key));
   if (unknown !== undefined) throw new UsageError(`Unknown learning.${unknown} field. Accepted fields: ${learningFields.join(', ')}.`);
@@ -115,11 +115,21 @@ async function validateLearning(root, existingOutcome, learning) {
       throw error;
     }
   }
-  if (existingOutcome && !isDeepStrictEqual(existingOutcome, learning)) throw new UsageError('learning already has an outcome for this user message.');
+  if (existingOutcome) {
+    const recorded = { ...existingOutcome };
+    delete recorded.signalId;
+    if (!isDeepStrictEqual(recorded, learning)) throw new UsageError('learning already has an outcome for this user message.');
+    return existingOutcome;
+  }
+  if (bindSignal && learning.key && learning.outcome !== 'blocked') {
+    const signal = (await signalArchive(root)).find(row => row.key === learning.key && row.status === 'open');
+    return { ...learning, signalId: signal?.id ?? null };
+  }
   return learning;
 }
 async function finishLearning(root, state, statePath, event, learning, staged) {
   if (!learning) return;
+  const { signalId, ...outcome } = learning;
   const ts = new Date().toISOString();
   if (learning.outcome === 'blocked') {
     const decision = userTurnDecision({ decisions: staged?.decisions.slice(staged.userDecisionIndex ?? 0) }), source = decision?.frustration?.applies || decision?.feedback?.applies ? 'user' : 'agent';
@@ -128,9 +138,10 @@ async function finishLearning(root, state, statePath, event, learning, staged) {
   }
   else if (learning.key) {
     const signal = (await signalArchive(root)).find(row => row.key === learning.key); if (!signal || signal.status !== 'open') throw new UsageError('Learning key must name an open signal.');
+    if (signalId !== undefined && signalId !== signal.id) throw new UsageError('Learning key no longer identifies the signal recorded in this turn.');
     await resolveSignals(root, [learning.key], { reference: `${event.session_id}:${state.turn}`, reason: learning.reason, paths: learning.path ? [learning.path] : [], through: { [learning.key]: signal.id } });
   }
-  await logHookEvent(root, { hook: 'learningOutcome', ...redactValue(learning), userEpoch: state.userEpoch ?? 'initial', ts, modelCalls: 0 }, event);
+  await logHookEvent(root, { hook: 'learningOutcome', ...redactValue(outcome), userEpoch: state.userEpoch ?? 'initial', ts, modelCalls: 0 }, event);
   state.learningRecorded = true; await atomicJson(statePath, state);
 }
 async function learningGate(root, state, statePath, event, staged, home) {
@@ -195,12 +206,11 @@ async function sessionStart(event, options) {
   catch (error) { await unlink(`${turnStatePath(root, event.session_id)}.startup`); throw error; }
   return { hookSpecificOutput: { hookEventName: 'SessionStart', additionalContext: [memory.hookSpecificOutput?.additionalContext, text].filter(Boolean).join('\n') } }; }
 const foundationReminder = 'Resolve foundations.documentation for documentation design and foundations.observability for new or changed behaviour through $geppetto-spec. For every new or changed foundation, apply $geppetto-spec and set requirements.foundation to pending until the user decision is recorded. Then supply its foundations.<key> or project-relative Markdown decision record in an adr/ directory. For substantial work with no foundation, set requirements.foundation to false. For behaviour changes, name the affected metrics and expected budgets.';
-function recordCommand(session, turn, executable = 'node') {
+function recordCommand(session, turn, executable = 'node', powerShell = false) {
   const script = fileURLToPath(import.meta.url).replaceAll('\\', '/');
-  const windows = process.platform === 'win32';
-  const quote = value => `'${value.replaceAll("'", windows ? "''" : "'\\''")}'`;
+  const quote = value => `'${value.replaceAll("'", powerShell ? "''" : "'\\''")}'`;
   const invocation = executable === 'node' ? `node "${script}"`
-    : `${windows ? '& ' : ''}${quote(executable)} ${quote(script)}`;
+    : `${powerShell ? '& ' : ''}${quote(executable.replaceAll('\\', '/'))} ${quote(script)}`;
   return `${invocation} --record-turn '<json>' --session ${JSON.stringify(session)}${turn ? ` --turn ${JSON.stringify(turn)}` : ''}`;
 }
 const overrideFor = (state, gate) => state.overrides?.epoch === state.epoch && state.overrides[gate];
@@ -244,13 +254,15 @@ export async function recordTurn(root, session, turn, input) { return withTurnLo
   }
   const { checks } = turnPolicy(await jsonFile(resolve(root, '.geppetto/config.json'), {}));
   const path = decisionPath(root, session, turn), previous = currentDecision(await jsonFile(path, null));
-  const outcome = hasLearning ? await validateLearning(root, episodeLearning(state, previous), learning) : undefined;
+  const outcome = hasLearning ? await validateLearning(root, episodeLearning(state, previous), learning, state.harness === 'hermes') : undefined;
   if (hasLearning && Object.keys(value).length === 0) {
     const statePath = turnStatePath(root, session, state.turn === (await readTurnState(root, session))?.turn ? undefined : turn);
     state.learningOutcome = outcome;
     state.learningPendingMessage = state.pendingMessage;
     await atomicJson(statePath, state);
-    return outcome;
+    const recorded = { ...outcome };
+    delete recorded.signalId;
+    return recorded;
   }
   const renewed = state.epoch !== 'initial' && state.epoch !== state.userEpoch && previous !== null;
   const feedbackOnly = checks.some(check => check.id === 'feedback') && hasTurnDecision(previous, state) &&
@@ -258,7 +270,8 @@ export async function recordTurn(root, session, turn, input) { return withTurnLo
   if ((renewed || state.epoch === state.userEpoch) && value?.continuation) throw new UsageError('A new user message or renewed feedback requires explicit decisions.');
   turnDecision(value, feedbackOnly ? checks.filter(check => check.id === 'feedback') : checks);
   const requirements = value.requirements;
-  if (requirements?.changes && process.env.OPENROUTER_API_KEY && (state.harness !== 'hermes' || state.base)) {
+  if (requirements?.changes && process.env.OPENROUTER_API_KEY &&
+      (state.harness !== 'hermes' || state.base || run('git', ['rev-parse', '--verify', 'HEAD'], { cwd: root }).status === 0)) {
     const screening = await screenSourceStatus(root);
     const mismatch = screening.shareSource &&
       await screenRunMismatch(root, requirements.screenRun, session, turn, state.turnStartedAt ?? 0);
@@ -793,8 +806,8 @@ async function completionEvent(event, reviewArchive, home) {
   if (kind === 'Stop') {
     const staged = currentDecision(await jsonFile(decisionPath(root, event.session_id, state.turn), null));
     if (hermes) {
-      await persistTurn(root, state, event, { status: 'not-enforced' }, staged);
-      return learningGate(root, state, statePath, { ...event, stop_hook_active: true }, staged, home);
+      try { return await learningGate(root, state, statePath, { ...event, stop_hook_active: true }, staged, home); }
+      finally { await persistTurn(root, state, event, { status: 'not-enforced' }, staged); }
     }
     const learning = await learningGate(root, state, statePath, event, staged, home);
     if (learning.decision) return learning;
@@ -843,12 +856,14 @@ async function completionEvent(event, reviewArchive, home) {
 async function persistTurn(root, state, event, review, staged) {
   staged ??= currentDecision(await jsonFile(decisionPath(root, event.session_id, state.turn), null));
   if (staged) {
-    const marker = `${decisionPath(root, event.session_id, state.turn)}.recorded`; if (await claimFile(marker)) try {
+    const marker = `${decisionPath(root, event.session_id, state.turn)}.recorded`;
+    if (!await claimFile(marker)) return;
+    try {
       const transcriptPath = state.transcript_path ?? null, transcriptOffset = transcriptPath ? (await lstat(transcriptPath)).size : null; const decisions = staged.decisions, first = decisions[0];
       const edited = event.harness === 'hermes' ? null : await lstat(`${decisionPath(root, event.session_id, state.turn)}.edited`).then(() => true, error => { if (error.code === 'ENOENT') return false; throw error; });
       await appendRecord(root, 'turns', { ...staged.value, requestedAt: first.requestedAt, decidedAt: first.decidedAt, decisions, userDecisionIndex: staged.userDecisionIndex ?? 0, edited, addedSeconds: decisions.reduce((sum, d) => sum + Math.max(0, Date.parse(d.decidedAt) - Date.parse(d.requestedAt)) / 1000, 0), review, sessionId: event.session_id, turnId: state.turn, previousTurnId: state.previousTurnId, ts: new Date().toISOString(), transcriptPath, transcriptOffset });
-      await logHookEvent(root, { hook: 'turnGate', status: 'recorded' }, event);
     } catch (error) { await unlink(marker); throw error; }
+    await logHookEvent(root, { hook: 'turnGate', status: 'recorded' }, event);
   }
 }
 function queueHealthRepair(home) {
@@ -859,9 +874,11 @@ function queueHealthRepair(home) {
 function hermesTurnPrompt(event, { checks }, state) {
   const semantic = checks.filter(({ id }) => id === 'feedback' || id === 'frustration');
   if (!semantic.length) return '';
+  const command = recordCommand(event.session_id, event.turn_id, process.execPath);
+  const powerShell = process.platform === 'win32' ? ` In PowerShell, use ${recordCommand(event.session_id, event.turn_id, process.execPath, true)}.` : '';
   const schema = Object.fromEntries(checks.map(({ id }) => [id, { [decisionFields(id)[0]]: false }]));
   const lesson = state.learningFiles ? 'Use lesson only for a verified edit to a shared owner. ' : state.memoryLearningFiles ? 'Use lesson only for a verified edit in the configured Git memory repository. ' : 'This profile has no verifiable lesson owner; do not use lesson. ';
-  return `Geppetto turn checks: evaluate the current user message in context. Plain steering is not feedback or frustration; if neither applies, do not record anything. If either applies, apply the relevant skill and record the decision before answering, even on a direct reply. From ${event.cwd}, run ${recordCommand(event.session_id, event.turn_id, process.execPath)}. Minimal schema: ${JSON.stringify(schema)}. Set userCorrection true only when this message corrects preceding work. For a substantive correction, even when calm, use $geppetto-learn to check for reusable prevention. For frustration, close the episode before answering. ${lesson}Other outcomes are covered (existing rule path), one-off (concrete reason), or blocked (owner path, reason and signal key). Record the outcome in this same turn with the command above and a JSON payload such as {"learning":{"outcome":"one-off","reason":"<specific reason>"}}.\n${semantic.map(({ id, question, skill }) => `${id}: ${question} If true, use $${skill} and supply ${decisionFields(id).slice(1).join(' and ')}.`).join('\n')}`;
+  return `Geppetto turn checks: evaluate the current user message in context. Plain steering is not feedback or frustration; if neither applies, do not record anything. If either applies, apply the relevant skill and record the decision before answering, even on a direct reply. From ${event.cwd}, run ${command}.${powerShell} Minimal schema: ${JSON.stringify(schema)}. Set userCorrection true only when this message corrects preceding work. For a substantive correction, even when calm, use $geppetto-learn to check for reusable prevention. For frustration, close the episode before answering. ${lesson}Other outcomes are covered (existing rule path), one-off (concrete reason), or blocked (owner path, reason and signal key). Record the outcome in this same turn with the command above and a JSON payload such as {"learning":{"outcome":"one-off","reason":"<specific reason>"}}.\n${semantic.map(({ id, question, skill }) => `${id}: ${question} If true, use $${skill} and supply ${decisionFields(id).slice(1).join(' and ')}.`).join('\n')}`;
 }
 
 async function dispatch(event, { runCommand = run, now = Date.now, home, codexHome = nativeReviewHome(), queueHealthRepair: queueRepair = queueHealthRepair } = {}) {

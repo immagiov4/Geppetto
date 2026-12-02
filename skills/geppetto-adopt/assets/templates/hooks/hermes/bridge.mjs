@@ -11,7 +11,11 @@ let memory = {};
 let turnChecks = '';
 if (input.phase === 'begin') {
   // Recover an unfired reminder from a previous turn before resetting its counters.
-  learning = await learningEvent({ ...event, turn_id: undefined, hook_event_name: 'PostToolUse' }, Date.now);
+  try { learning = await learningEvent({ ...event, turn_id: undefined, hook_event_name: 'PostToolUse' }, Date.now); }
+  catch (error) {
+    const { redact } = await import(pathToFileURL(resolve(settings.scripts, 'signal.mjs')));
+    console.error('Geppetto deferred learning diagnostic:', redact(error.message));
+  }
   await learningEvent({ ...event, hook_event_name: 'UserPromptSubmit' }, Date.now);
   const { handleMemoryEvent } = await import(pathToFileURL(resolve(settings.scripts, 'memory-hook.mjs')));
   // SessionStart supplies read-only memory indexes.

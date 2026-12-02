@@ -50,7 +50,8 @@ test('Hermes requests positive-only decisions on entry and records direct turns 
     assert.match(context, /correction.*geppetto-learn/i);
     assert.match(context, /no verifiable lesson owner/i);
     assert.match(context, /--record-turn.*--session "a" --turn "correction"/);
-    assert.ok(context.replaceAll('\\', '/').includes(process.execPath.replaceAll('\\', '/')));
+    const executable = process.execPath.replaceAll('\\', '/');
+    assert.ok(context.includes(`'${executable.replaceAll("'", "'\\''")}'`));
     const record = (input, turn = 'correction') => execFileSync(process.execPath, [join(scripts, 'hook.mjs'), '--record-turn', JSON.stringify(input), '--session', 'a', '--turn', turn], { cwd: root, env: { ...process.env, OPENROUTER_API_KEY: 'synthetic-screen-key' }, windowsHide: true });
     const correction = { requirements: { changes: true, what: 'Correct report totals', foundation: false }, feedback: { applies: true, on: 'Wrong count', action: 'Correct the count' }, frustration: { applies: true, cause: 'Repeated wrong count', prevention: 'Check the tally' }, userCorrection: true };
     record(correction);
@@ -68,13 +69,25 @@ test('Hermes requests positive-only decisions on entry and records direct turns 
       'the recorded correction qualifies below the activity threshold');
     record({ learning: { outcome: 'one-off', reason: 'Synthetic outcome whose signal has already closed', key: 'closed-signal' } }, 'learning-error');
     bridge('finish', 'learning-error');
+
+    const signal = args => execFileSync(process.execPath, [join(scripts, 'signal.mjs'), ...args], { cwd: root, encoding: 'utf8', windowsHide: true });
+    const observe = session => signal(['Check the reported total', '--key', 'reopened', '--session', session, '--category', 'workflow']);
+    observe('first-observation');
+    bridge('begin', 'late-signal');
+    record({ ...correction, learning: { outcome: 'one-off', reason: 'Closed the first occurrence', key: 'reopened' } }, 'late-signal');
+    bridge('begin', 'observing-again');
+    signal(['--close', 'reopened', '--reference', 'synthetic-fix', '--reason', 'Closed the first occurrence']);
+    observe('second-observation');
+    bridge('finish', 'late-signal');
+    assert.ok(JSON.parse(signal(['--list'])).includes('reopened'), 'a late completion leaves the newer occurrence open');
+
     rmSync(configPath);
     assert.ok(bridge('begin', 'standalone').turnChecks, 'a standalone profile uses the default turn checks');
     record(correction, 'standalone');
     bridge('finish', 'standalone');
     const rows = readFileSync(join(root, '.geppetto/turns.jsonl'), 'utf8').trim().split('\n').map(JSON.parse);
     assert.deepEqual(rows.map(row => [row.sessionId, row.turnId, row.userCorrection]), [
-      ['a', 'correction', true], ['a', 'learning-error', true], ['a', 'standalone', true],
+      ['a', 'correction', true], ['a', 'learning-error', true], ['a', 'late-signal', true], ['a', 'standalone', true],
     ]);
     assert.deepEqual(rows[0].requirements, correction.requirements);
     assert.equal(rows[0].edited, null, 'Hermes does not observe edits through the turn gate');

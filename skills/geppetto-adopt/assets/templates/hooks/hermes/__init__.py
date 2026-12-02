@@ -1,5 +1,6 @@
 """Native Hermes adapter for the upstream Geppetto memory and learn-nudge hooks."""
 import json
+import logging
 from pathlib import Path
 import subprocess
 import threading
@@ -24,6 +25,8 @@ def _run(payload):
             timeout=timeout if timeout > 0 else None,
             creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0),
         )
+    if proc.stderr:
+        logging.getLogger(__name__).warning('Geppetto bridge: %s', proc.stderr.rstrip())
     return json.loads(proc.stdout)
 
 
