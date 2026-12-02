@@ -23,8 +23,8 @@ If `~/.geppetto/integrations.md` has a section for this skill, read it.
 
 Use installed `grilling`, `to-spec` or `to-tickets` where applicable. Read `$geppetto-x-ray` for technical observability, `$geppetto-living-docs` for documentation and [process execution](../geppetto-adopt/references/processes.md) before tools.
 
-**Amend on pivots.** When direction changes after the specification is approved, write an amendment before continuing: decisions replaced, decisions kept, work reused, tasks and tests retired, new risks. Run step 0 again on the new approach. Update the affected requirements, acceptance criteria and proof, then review the amended specification through step 5 before resuming build.
+**Amend on pivots.** When direction changes after the specification is approved, write an amendment before continuing: decisions replaced, decisions kept, work reused, tasks and tests retired, new risks. Run step 0 again on the new approach. Update the affected requirements, acceptance criteria and proof, then complete steps 5 and 6 on the amended specification before resuming build.
 
 ## Observability
 
-Compare the share of full specs that cite repository evidence for the premise and explicitly recommend changing a risky approach. Watch spec length as a cost. For pivots, compare the amendment with the approved spec to find decisions, tasks or tests left unaccounted for. Track time spent revisiting the spec before build resumes.
+Compare the share of full specs that cite repository evidence for the premise and explicitly recommend changing a risky approach. Watch spec length as a cost. For pivots, compare the amendment with the approved spec to find decisions, tasks or tests left unaccounted for. Track time spent revisiting the spec before build resumes. For a process evaluation, use the baseline, ownership and decision method in [evaluation design](../geppetto-measure-it/references/evaluation-design.md).
