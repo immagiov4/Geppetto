@@ -1,6 +1,7 @@
 import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { readFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
 import { atomicJson, isMain, jsonFile, recordContext } from './common.mjs';
 import { logHookEvent } from './hook-events.mjs';
@@ -98,7 +99,7 @@ export async function beginFeedback(root, statePath, state, event, checkpoint, p
     { status: 'failed', reason, latencyMs: null, costUsd: null }).catch(() => {});
   try {
     const child = spawn(process.execPath, [fileURLToPath(import.meta.url)], {
-      cwd: root, detached: true, windowsHide: true, stdio: ['pipe', 'ignore', 'ignore'],
+      cwd: tmpdir(), detached: true, windowsHide: true, stdio: ['pipe', 'ignore', 'ignore'],
     });
     let logged = false;
     const failure = () => {

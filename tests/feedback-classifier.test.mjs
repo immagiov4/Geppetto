@@ -24,8 +24,8 @@ async function waitFor(probe) {
 }
 
 function setup(t, harness = 'codex', extra = {}) {
-  const cwd = fixture(t);
-  const local = fixture(t);
+  const cwd = fixture(t, { maxRetries: 10, retryDelay: 100 });
+  const local = fixture(t, { maxRetries: 10, retryDelay: 100 });
   git(cwd, ['init', '-q']);
   put(cwd, '.geppetto/config.json', { ...config(), hooks: { reviewGate: { enabled: false }, learnNudge: { enabled: false } } });
   git(cwd, ['add', '.']);
