@@ -3,6 +3,7 @@
 ## 0.34.0
 
 - Add an opt-in background check for missed feedback. Codex and Claude Code can ask for one decision at Stop. Hermes records the result.
+- Migration: update the plugins. Reapprove Codex hooks if `install.mjs --check-update` reports them untrusted. Set `GEPPETTO_FEEDBACK_CLASSIFIER=1` and `OPENROUTER_API_KEY` in the client environment to enable the check.
 
 ## 0.33.1
 
