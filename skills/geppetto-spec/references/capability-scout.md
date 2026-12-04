@@ -1,6 +1,6 @@
 # Scout the live capability
 
-Start here before proposing a design. Read the live code in the planning session and take short notes. Cite the `path:line` you read for each code claim. Record gaps where you cannot verify a path.
+Start here before proposing a design. Read the live code in the planning session and take short notes. Cite the `path:line` and inspected revision (commit or ref) for each code claim. Record gaps where you cannot verify a path.
 
 ## 1. Capability and owners
 
