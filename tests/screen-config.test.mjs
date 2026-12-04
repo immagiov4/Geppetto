@@ -6,7 +6,7 @@ import { test } from 'node:test';
 import { appendRecord } from '../skills/geppetto-adopt/scripts/common.mjs';
 import { handleEvent, recordTurn } from '../skills/geppetto-adopt/scripts/hook.mjs';
 import { readTurnState } from '../skills/geppetto-adopt/scripts/turn-messages.mjs';
-import { screenSourceStatus } from '../skills/geppetto-adopt/scripts/screen-config.mjs';
+import { screenRunMismatch, screenSourceStatus } from '../skills/geppetto-adopt/scripts/screen-config.mjs';
 import { config, fixture, get, git, invoke, put, repo, restoreEnv } from './helpers.mjs';
 
 test('the project override wins and an unconfigured public origin is checked anonymously', async t => {
@@ -26,6 +26,53 @@ test('the project override wins and an unconfigured public origin is checked ano
   assert.equal(fetch.mock.callCount(), 1);
 });
 
+for (const [scope, harness] of [['project', 'codex'], ['user', 'codex'], ['public', 'codex'], ['project', 'claude']]) {
+  test(`the substantial turn gate handles an absent key at ${scope} scope in ${harness}`, async t => {
+    const root = fixture(t), home = fixture(t), saved = { ...process.env };
+    t.after(() => restoreEnv(saved));
+    Object.assign(process.env, { HOME: home, USERPROFILE: home });
+    delete process.env.OPENROUTER_API_KEY;
+    for (const args of [['init', '-q'], ['config', 'user.name', 'Fixture'], ['config', 'user.email', 'fixture@example.invalid']]) git(root, args);
+    put(root, '.geppetto/config.json', config());
+    if (scope !== 'public') put(scope === 'project' ? root : home, '.geppetto/config.json', { ...config(), screen: { shareSource: true } });
+    else {
+      git(root, ['remote', 'add', 'origin', 'https://github.com/example/public-project']);
+      t.mock.method(globalThis, 'fetch', async () => Response.json({ private: false, full_name: 'example/public-project' }));
+    }
+    git(root, ['add', '.']);
+    git(root, ['commit', '-qm', 'fixture']);
+    const transcript = resolve(home, 'codex.jsonl');
+    const message = 'Update application reports.';
+    put(home, transcript, JSON.stringify(harness === 'codex'
+      ? { type: 'event_msg', payload: { type: 'user_message', message } }
+      : { type: 'user', message: { role: 'user', content: message } }) + '\n');
+    const ctx = { cwd: root, session_id: 'no-key', transcript_path: transcript, hook_event_name: 'UserPromptSubmit' };
+    await handleEvent(ctx, { harness });
+    const { turn } = await readTurnState(root, ctx.session_id);
+    const decision = { requirements: { changes: true, what: 'Update application reports.', foundation: false },
+      feedback: { applies: false }, frustration: { applies: false } };
+    const edit = () => handleEvent({ ...ctx, hook_event_name: 'PreToolUse', tool_name: 'Bash',
+      tool_input: { command: 'touch report.mjs' } }, { harness });
+    if (harness === 'claude') {
+      assert.equal((await edit()).hookSpecificOutput?.permissionDecision, 'deny');
+      assert.deepEqual(await edit(), {});
+    }
+    if (scope === 'public') {
+      await recordTurn(root, ctx.session_id, turn, decision);
+    } else {
+      await assert.rejects(recordTurn(root, ctx.session_id, turn, decision),
+        new RegExp(`enabled at ${scope} scope.*OPENROUTER_API_KEY.*Stop and ask the user.*authorize skipping`));
+      assert.equal((await edit()).hookSpecificOutput?.permissionDecision, 'deny');
+      assert.equal((await edit()).hookSpecificOutput?.permissionDecision, 'deny');
+      const override = { override: { gate: 'edit', reason: 'The maintainer approved proceeding without semantic screening.' } };
+      const recorded = invoke('hook.mjs', ['--record-turn', JSON.stringify(override),
+        '--session', ctx.session_id, '--turn', turn], { cwd: root, home });
+      assert.equal(recorded.status, 0, recorded.stderr);
+    }
+    assert.deepEqual(await edit(), {});
+  });
+}
+
 test('an eligible substantial turn requires a provider screen event for the current turn', async t => {
   const root = fixture(t), saved = { ...process.env };
   t.after(() => restoreEnv(saved));
@@ -37,13 +84,13 @@ test('an eligible substantial turn requires a provider screen event for the curr
   const transcript = resolve(fixture(t), 'claude.jsonl');
   const prompt = (content, metadata = {}) => JSON.stringify({ type: 'user', message: { role: 'user', content }, ...metadata }) + '\n';
   put(root, transcript, prompt('Update application reports.'));
-  const ctx = { cwd: root, harness: 'claude', session_id: 'screen',
+  const ctx = { cwd: root, session_id: 'screen',
     transcript_path: transcript, hook_event_name: 'UserPromptSubmit' };
-  await handleEvent(ctx);
+  await handleEvent(ctx, { harness: 'claude' });
   const { turn } = await readTurnState(root, ctx.session_id);
   const bash = { ...ctx, hook_event_name: 'PreToolUse', tool_name: 'Bash',
     tool_input: { command: 'touch report.mjs' } };
-  assert.equal((await handleEvent(bash)).hookSpecificOutput?.permissionDecision, 'deny');
+  assert.equal((await handleEvent(bash, { harness: 'claude' })).hookSpecificOutput?.permissionDecision, 'deny');
   const decision = { requirements: { changes: true, what: 'Update application reports.', foundation: false },
     feedback: { applies: false }, frustration: { applies: false } };
   await assert.rejects(recordTurn(root, ctx.session_id, turn, decision), /requirements\.screenRun/);
@@ -53,6 +100,9 @@ test('an eligible substantial turn requires a provider screen event for the curr
     revision: git(root, ['rev-parse', 'HEAD']).stdout.trim() };
   for (const [index, [override, reason]] of [
     [{ status: 'skipped' }, /status/],
+    [{ status: 'failed', stage: 'credentials', reason: 'OpenRouter rejected OPENROUTER_API_KEY (HTTP 401).' }, /failure stage/],
+    [{ status: 'failed', stage: 'credentials', reason: 'OpenRouter rejected OPENROUTER_API_KEY (HTTP 403).' }, /failure stage/],
+    [{ status: 'partial', stage: 'credentials' }, /failure stage/],
     [{ mode: 'chat' }, /mode/],
     [{ sessionId: 'old-session' }, /session mismatch/],
     [{ turnId: 'old-turn' }, /turn mismatch/],
@@ -63,7 +113,13 @@ test('an eligible substantial turn requires a provider screen event for the curr
     const runId = (index + 1).toString(16).repeat(32);
     decision.requirements.screenRun = runId;
     await appendFile(resolve(root, '.git/geppetto/hook-events.jsonl'), JSON.stringify({ ...entry, status: 'completed', ...override, runId }) + '\n');
+    if (override.stage === 'credentials') {
+      assert.match(await screenRunMismatch(root, runId, ctx.session_id, turn, 0), reason);
+    }
     await assert.rejects(recordTurn(root, ctx.session_id, turn, decision), reason);
+    if (override.status === 'failed' && override.stage === 'credentials') {
+      assert.equal((await handleEvent(bash, { harness: 'claude' })).hookSpecificOutput?.permissionDecision, 'deny');
+    }
   }
   const responseFile = resolve(root, 'result.json');
   put(root, 'request.txt', 'Update application reports.');
@@ -102,20 +158,26 @@ test('an eligible substantial turn requires a provider screen event for the curr
     assert.equal(receipt.modelFallbackReason, fallbackReason);
     decision.requirements.screenRun = response.screenRun;
     if (model === override) {
-      await handleEvent(bash);
+      await handleEvent(bash, { harness: 'claude' });
       await appendFile(transcript, prompt('<task-notification>Background task finished.</task-notification>',
         { promptSource: 'system', turnOrigin: 'task_notification' }));
-      await handleEvent(ctx);
+      await handleEvent(ctx, { harness: 'claude' });
       assert.equal((await readTurnState(root, ctx.session_id)).turn, turn);
     }
     const recorded = invoke('hook.mjs', ['--record-turn', JSON.stringify(decision),
       '--session', ctx.session_id, '--turn', turn], { cwd: root, env: { OPENROUTER_API_KEY: 'fixture' } });
     assert.equal(recorded.status, 0, recorded.stderr);
+    assert.deepEqual(await handleEvent(bash, { harness: 'claude' }), {});
   }
 });
 
-test('provider screening checks paid selection, admission and the calibrated deadline', () => {
+test('provider screening checks credentials, paid selection, admission and the calibrated deadline', () => {
   const result = spawnSync('python', ['-B', 'skills/requirements-blast-radius/scripts/test_screen.py',
+    'ScreenChecks.test_cached_scores_do_not_count_as_fresh_provider_successes',
+    'ScreenChecks.test_anonymous_catalog_http_error_diagnostic_keeps_only_the_status',
+    'ScreenChecks.test_repository_at_default_home_uses_user_scope',
+    'ScreenChecks.test_supervisor_uses_observed_auth_rejection_before_timeout',
+    'ScreenChecks.test_worker_checkpoints_auth_rejection_and_fresh_progress_before_the_next_result',
     'ScreenChecks.test_latest_decider_uses_filtered_catalog_and_daily_cache',
     'ScreenChecks.test_selected_model_is_checkpointed_before_chunk_cache_lookup',
     'ScreenChecks.test_rate_limit_honors_retry_after_and_reports_http_time_separately',

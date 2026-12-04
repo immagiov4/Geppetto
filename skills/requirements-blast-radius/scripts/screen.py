@@ -465,13 +465,14 @@ def public_remote(repo):
 
 
 def share_source(repo, home=None):
-    project = config_choice(repo / '.geppetto/config.json')
-    if project is not None:
-        return project, 'user' if home is not None and repo == home else 'project'
     try:
         home = Path.home() if home is None else home
     except RuntimeError:
         home = None
+    if repo != home:
+        project = config_choice(repo / '.geppetto/config.json')
+        if project is not None:
+            return project, 'project'
     user = config_choice(home / '.geppetto/config.json') if home is not None else None
     if user is not None:
         return user, 'user'
@@ -497,12 +498,33 @@ CATALOG_ROUTE = 'https://openrouter.ai/api/v1/models?endpoints=%2Fapi%2Falpha%2F
 
 
 def decisions_catalog():
-    with urllib.request.urlopen(CATALOG_ROUTE, timeout=15) as response:
-        return json.load(response)['data']
+    try:
+        with urllib.request.urlopen(CATALOG_ROUTE, timeout=15) as response:
+            return json.load(response)['data']
+    except urllib.error.HTTPError as error:
+        error.close()
+        raise CatalogHttpError(f'OpenRouter catalog HTTP {error.code}') from None
+
+
+class CatalogHttpError(RuntimeError):
+    pass
 
 
 class NoPaidDecider(LookupError):
     pass
+
+
+class MissingScreenCredentials(RuntimeError):
+    pass
+
+
+AUTH_REJECTIONS = {'OpenRouter HTTP 401', 'OpenRouter HTTP 403'}
+
+
+def rejected_key_reason(rejection):
+    status = rejection.removeprefix('OpenRouter ')
+    return (f'OpenRouter rejected OPENROUTER_API_KEY ({status}). '
+            'Stop and ask the user to fix the key or authorize skipping.')
 
 
 def has_paid_pricing(pricing):
@@ -626,12 +648,15 @@ def run(args):
         path = Path(args.output)
         result = json.loads(path.read_text(encoding='utf-8'))
     except Exception as error:
-        reason = str(error) if isinstance(error, NoPaidDecider) else type(error).__name__
+        reason = str(error) if isinstance(error, (CatalogHttpError, NoPaidDecider, MissingScreenCredentials)) else type(error).__name__
         result = {'complete': False, 'reason': reason,
                   'model_fallback_reason': getattr(args, '_model_fallback_reason', None)}
         status, code = 'failed', 1
     else:
-        status = 'skipped' if result.get('skipped') else 'completed' if code == 0 else 'partial'
+        if args._stage == 'credentials':
+            status = 'failed'
+        else:
+            status = 'skipped' if result.get('skipped') else 'completed' if code == 0 else 'partial'
 
     if getattr(args, 'screen_worker', False):
         # The supervisor alone writes receipts, including when termination races with exit.
@@ -646,11 +671,15 @@ def run(args):
 def finish_screen(repo, args, status, result, started, code):
     identity = uuid.uuid4().hex
     record_screen(repo, args, identity, status, result, started)
+    response = {'screenRun': identity, 'status': status}
     if status == 'failed':
-        print(json.dumps({'screenRun': identity, 'status': status, 'reason': result['reason']}))
+        response['reason'] = result['reason']
+        if args._stage == 'credentials':
+            response['stage'] = args._stage
+            save_json(Path(args.output), {'revision': args._revision, **result, **response})
     else:
         save_json(Path(args.output), {**result, 'screenRun': identity})
-        print(json.dumps({'screenRun': identity, 'status': status}))
+    print(json.dumps(response))
     return code
 
 
@@ -673,6 +702,11 @@ def run_screen(args):
         source = receipt_log.parents[1] if receipt_log else Path(git(repo, 'rev-parse', '--path-format=absolute', '--git-common-dir').strip()).resolve()
         if any(part.casefold() == 'devdata' for part in source.parts):
             raise ValueError('Private data repositories are outside the source boundary.')
+    if scope in {'project', 'user'} and not os.environ.get('OPENROUTER_API_KEY'):
+        args._stage = 'credentials'
+        raise MissingScreenCredentials(
+            f'OPENROUTER_API_KEY is absent while screen.shareSource is explicitly enabled at {scope} scope. '
+            'Stop and ask the user how to supply OPENROUTER_API_KEY or authorize skipping.')
     args._stage = 'inventory'
     request = Path(args.request_file).read_text(encoding='utf-8-sig')
     revision = getattr(args, '_revision', None) or git(repo, 'rev-parse', args.ref).strip()
@@ -688,7 +722,7 @@ def run_screen(args):
     if args.inventory_only:
         print(json.dumps({'revision': revision, 'files': len(files), 'chunks': len(chunks), 'excluded': len(exclusions)}))
         return 0
-    if not args.inventory_only and args.mode != 'grep' and not os.environ.get('OPENROUTER_API_KEY'):
+    if scope == 'public' and not os.environ.get('OPENROUTER_API_KEY'):
         output.write_text(json.dumps({'revision': revision, 'skipped': True, 'complete': False, 'reason': 'OPENROUTER_API_KEY is absent; semantic screen skipped.'}, indent=2), encoding='utf-8')
         print('OPENROUTER_API_KEY is absent; semantic screen skipped. Continue with lexical search and caller tracing.')
         return 0
@@ -717,6 +751,13 @@ def run_screen(args):
               **progress_totals(rows, errors)}
     if args.mode != 'grep':
         result.update(budget)
+    if not any(not row.get('cached') for row in rows):
+        rejection = next((error['error'] for error in errors if error['error'] in AUTH_REJECTIONS), None)
+        if rejection:
+            args._stage = 'credentials'
+            result['reason'] = rejected_key_reason(rejection)
+            save_json(output, result)
+            return 1
     if not result['complete']:
         result['reason'] = 'Provider or cache errors left chunks unscored. See errors.'
     save_json(output, result)
@@ -760,10 +801,19 @@ def screen_provider(args, request, chunks, cache, rows, errors, start, inventory
               'calibration_chunks_per_second': None, 'observed_chunks_per_second': None}
     checkpoint_path = getattr(args, 'checkpoint', None)
 
-    def checkpoint():
+    successful_requests = 0
+    auth_rejection = None
+    totals = {}
+
+    # Publish credential evidence immediately and keep aggregate scans on the periodic cadence.
+    def checkpoint(refresh_totals=True):
+        nonlocal totals
         if checkpoint_path:
+            if refresh_totals:
+                totals = progress_totals(rows, errors)
             publish_checkpoint(Path(checkpoint_path), {
-                **inventory_fields, **budget, **progress_totals(rows, errors),
+                **inventory_fields, **budget, **totals, 'completed_chunks': len(rows),
+                'auth_rejection': auth_rejection, 'uncached_completed': successful_requests,
                 'model': args.model, 'workers': admission.workers, 'min_workers': admission.min_workers,
             })
 
@@ -778,19 +828,23 @@ def screen_provider(args, request, chunks, cache, rows, errors, start, inventory
     pending.sort(key=lambda chunk: len(chunk['source']), reverse=True)
     scoring_started = time.perf_counter()
     checkpoint_at = scoring_started + CHECKPOINT_INTERVAL_SECONDS
-    successful_requests = 0
     try:
         with concurrent.futures.ThreadPoolExecutor(max_workers=args.workers) as pool:
             futures = {pool.submit(score_chunk, args.mode, args.model, request, chunk,
                                    cache, args.retries, admission): chunk for chunk in pending + cached}
             for completed, future in enumerate(concurrent.futures.as_completed(futures), 1):
                 chunk = futures[future]
+                fresh_row = new_rejection = False
                 try:
                     row = future.result()
                     rows.append(row)
-                    successful_requests += not row.get('cached')
+                    fresh_row = not row.get('cached')
+                    successful_requests += fresh_row
                 except Exception as error:
                     detail = str(error) if isinstance(error, (ValueError, RuntimeError)) else type(error).__name__
+                    new_rejection = auth_rejection is None and detail in AUTH_REJECTIONS
+                    if new_rejection:
+                        auth_rejection = detail
                     errors.append({'path': chunk['path'], 'offset': chunk['offset'], 'error': detail,
                                    'charged_usd': getattr(error, 'charged_usd', None),
                                    **transport_fields(getattr(error, 'transport', {}))})
@@ -810,6 +864,8 @@ def screen_provider(args, request, chunks, cache, rows, errors, start, inventory
                             budget['budget_seconds'] = max(INITIAL_SCREEN_SECONDS, math.ceil(estimate))
                     checkpoint()
                     checkpoint_at = now + CHECKPOINT_INTERVAL_SECONDS
+                elif fresh_row or new_rejection:
+                    checkpoint(refresh_totals=False)
     finally:
         close_connections()
     return {**budget, 'workers': admission.workers, 'min_workers': admission.min_workers}
@@ -884,9 +940,13 @@ def supervised_screen(args, argv):
             else 'The initial wall-clock budget expired before throughput could be measured.')
         progress.pop('finished', None)
         progress.pop('stage', None)
-        receipt = {**progress, 'screenRun': uuid.uuid4().hex, 'complete': False, 'status': 'timed-out',
-                   'reason': 'screen timed out', 'budget_reason': reason, 'revision': args._revision, 'budget_seconds': budget,
-                   'wall_seconds': time.perf_counter() - started}
+        result = {**progress, 'complete': False, 'budget_reason': reason, 'revision': args._revision,
+                  'budget_seconds': budget, 'wall_seconds': time.perf_counter() - started}
+        rejection = progress.get('auth_rejection')
+        if rejection in AUTH_REJECTIONS and progress.get('uncached_completed', 0) == 0:
+            args._stage = 'credentials'
+            return finish_screen(repo, args, 'failed', {**result, 'reason': rejected_key_reason(rejection)}, started, 1)
+        receipt = {**result, 'screenRun': uuid.uuid4().hex, 'status': 'timed-out', 'reason': 'screen timed out'}
         args._stage = 'timeout'
         record_screen(repo, args, receipt['screenRun'], receipt['status'], receipt, started)
         save_json(Path(args.output), receipt)

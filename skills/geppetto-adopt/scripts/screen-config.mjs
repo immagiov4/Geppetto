@@ -19,18 +19,20 @@ async function publicOrigin(root) {
   }
 }
 
-export async function screenSourceStatus(root, { home = userHome(), config } = {}) {
+export async function screenSourceStatus(root, { home = userHome(), config, publicWithoutKey = true } = {}) {
   config ??= await jsonFile(resolve(root, '.geppetto/config.json'), {});
   const project = root === home ? undefined : config?.screen?.shareSource;
   const key = Boolean(process.env.OPENROUTER_API_KEY);
   if (typeof project === 'boolean') return { shareSource: project, scope: 'project', key };
   const user = (await jsonFile(resolve(home, '.geppetto/config.json'), {}))?.screen?.shareSource;
   if (typeof user === 'boolean') return { shareSource: user, scope: 'user', key };
-  return await publicOrigin(root) ? { shareSource: true, scope: 'public', key }
+  return (key || publicWithoutKey) && await publicOrigin(root) ? { shareSource: true, scope: 'public', key }
     : { shareSource: null, scope: 'unset', key };
 }
 
 export const screenChoiceReminder = 'Geppetto semantic screening: source sharing is unset. Ask once for the user default and record the answer with screen.py --user --share-source yes|no.';
+
+export const screenCredentialsMismatch = 'credentials failure stage does not qualify';
 
 // Return the first failed condition for a receipt, or null when it applies.
 export async function screenRunMismatch(root, runId, session, turn, started) {
@@ -47,6 +49,7 @@ export async function screenRunMismatch(root, runId, session, turn, started) {
   const git = run('git', ['rev-parse', 'HEAD'], { cwd: root, timeout: 1500 });
   if (git.status !== 0) return 'current HEAD cannot be resolved';
   if (row.revision !== git.stdout.trim()) return 'revision must match the current HEAD';
+  if (row.stage === 'credentials') return screenCredentialsMismatch;
   if (['completed', 'partial'].includes(row.status) ||
       (row.status === 'timed-out' && row.reason === 'screen timed out') ||
       (row.status === 'failed' && ['catalog', 'decisions'].includes(row.stage))) return null;
