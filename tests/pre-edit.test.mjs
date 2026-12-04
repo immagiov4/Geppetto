@@ -360,8 +360,8 @@ test('hook-feedback-reblock: reads and compliance commands remain available afte
   }
 });
 
-test('brief-write-gate-screen: external writes bypass the edit gate while mixed patches are gated', async t => {
-  const { cwd, send, edit, record } = project(t, { screen: { shareSource: true } });
+test('external writes bypass the edit gate while mixed patches are gated', async t => {
+  const { cwd, send, edit, record } = project(t, { screen: { shareSource: false } });
   const outside = resolve(fixture(t), 'brief.md');
   const write = path => send('PreToolUse', { tool_name: 'Write', tool_input: { file_path: path } });
   const patch = paths => send('PreToolUse', { tool_name: 'apply_patch', tool_input: { input: paths.map(path => '*** Update File: ' + path).join('\n') } });

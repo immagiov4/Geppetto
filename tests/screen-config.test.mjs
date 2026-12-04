@@ -6,7 +6,7 @@ import { test } from 'node:test';
 import { appendRecord } from '../skills/geppetto-adopt/scripts/common.mjs';
 import { handleEvent, recordTurn } from '../skills/geppetto-adopt/scripts/hook.mjs';
 import { readTurnState } from '../skills/geppetto-adopt/scripts/turn-messages.mjs';
-import { screenSourceStatus } from '../skills/geppetto-adopt/scripts/screen-config.mjs';
+import { screenRunMismatch, screenSourceStatus } from '../skills/geppetto-adopt/scripts/screen-config.mjs';
 import { config, fixture, get, git, invoke, put, repo, restoreEnv } from './helpers.mjs';
 
 test('the project override wins and an unconfigured public origin is checked anonymously', async t => {
@@ -25,6 +25,45 @@ test('the project override wins and an unconfigured public origin is checked ano
   assert.equal((await screenSourceStatus(root, { home })).shareSource, false);
   assert.equal(fetch.mock.callCount(), 1);
 });
+
+for (const scope of ['project', 'user', 'public']) {
+  test(`the substantial turn gate handles an absent key at ${scope} scope`, async t => {
+    const root = fixture(t), home = fixture(t), saved = { ...process.env };
+    t.after(() => restoreEnv(saved));
+    Object.assign(process.env, { HOME: home, USERPROFILE: home });
+    delete process.env.OPENROUTER_API_KEY;
+    for (const args of [['init', '-q'], ['config', 'user.name', 'Fixture'], ['config', 'user.email', 'fixture@example.invalid']]) git(root, args);
+    put(root, '.geppetto/config.json', config());
+    if (scope !== 'public') put(scope === 'project' ? root : home, '.geppetto/config.json', { ...config(), screen: { shareSource: true } });
+    else {
+      git(root, ['remote', 'add', 'origin', 'https://github.com/example/public-project']);
+      t.mock.method(globalThis, 'fetch', async () => Response.json({ private: false, full_name: 'example/public-project' }));
+    }
+    git(root, ['add', '.']);
+    git(root, ['commit', '-qm', 'fixture']);
+    const transcript = resolve(home, 'codex.jsonl');
+    put(home, transcript, JSON.stringify({ type: 'event_msg', payload: { type: 'user_message', message: 'Update application reports.' } }) + '\n');
+    const ctx = { cwd: root, harness: 'codex', session_id: 'no-key', transcript_path: transcript, hook_event_name: 'UserPromptSubmit' };
+    await handleEvent(ctx);
+    const { turn } = await readTurnState(root, ctx.session_id);
+    const decision = { requirements: { changes: true, what: 'Update application reports.', foundation: false },
+      feedback: { applies: false }, frustration: { applies: false } };
+    const edit = () => handleEvent({ ...ctx, hook_event_name: 'PreToolUse', tool_name: 'Bash',
+      tool_input: { command: 'touch report.mjs' } });
+    if (scope === 'public') {
+      await recordTurn(root, ctx.session_id, turn, decision);
+    } else {
+      await assert.rejects(recordTurn(root, ctx.session_id, turn, decision),
+        new RegExp(`enabled at ${scope} scope.*OPENROUTER_API_KEY.*Stop and ask the user.*authorize skipping`));
+      assert.equal((await edit()).hookSpecificOutput?.permissionDecision, 'deny');
+      const override = { override: { gate: 'edit', reason: 'The maintainer approved proceeding without semantic screening.' } };
+      const recorded = invoke('hook.mjs', ['--record-turn', JSON.stringify(override),
+        '--session', ctx.session_id, '--turn', turn], { cwd: root, home });
+      assert.equal(recorded.status, 0, recorded.stderr);
+    }
+    assert.notEqual((await edit()).hookSpecificOutput?.permissionDecision, 'deny');
+  });
+}
 
 test('an eligible substantial turn requires a provider screen event for the current turn', async t => {
   const root = fixture(t), saved = { ...process.env };
@@ -53,6 +92,9 @@ test('an eligible substantial turn requires a provider screen event for the curr
     revision: git(root, ['rev-parse', 'HEAD']).stdout.trim() };
   for (const [index, [override, reason]] of [
     [{ status: 'skipped' }, /status/],
+    [{ status: 'failed', stage: 'credentials', reason: 'OpenRouter rejected OPENROUTER_API_KEY (HTTP 401).' }, /failure stage/],
+    [{ status: 'failed', stage: 'credentials', reason: 'OpenRouter rejected OPENROUTER_API_KEY (HTTP 403).' }, /failure stage/],
+    [{ status: 'partial', stage: 'credentials' }, /failure stage/],
     [{ mode: 'chat' }, /mode/],
     [{ sessionId: 'old-session' }, /session mismatch/],
     [{ turnId: 'old-turn' }, /turn mismatch/],
@@ -63,6 +105,9 @@ test('an eligible substantial turn requires a provider screen event for the curr
     const runId = (index + 1).toString(16).repeat(32);
     decision.requirements.screenRun = runId;
     await appendFile(resolve(root, '.git/geppetto/hook-events.jsonl'), JSON.stringify({ ...entry, status: 'completed', ...override, runId }) + '\n');
+    if (override.stage === 'credentials') {
+      assert.match(await screenRunMismatch(root, runId, ctx.session_id, turn, 0), reason);
+    }
     await assert.rejects(recordTurn(root, ctx.session_id, turn, decision), reason);
   }
   const responseFile = resolve(root, 'result.json');

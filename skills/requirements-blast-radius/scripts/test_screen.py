@@ -3,7 +3,7 @@ import importlib.util
 import json
 import os
 from pathlib import Path
-from contextlib import nullcontext, redirect_stderr
+from contextlib import nullcontext, redirect_stderr, redirect_stdout
 from io import StringIO
 import subprocess
 import sys
@@ -18,6 +18,62 @@ screen = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(screen)
 
 class ScreenChecks(unittest.TestCase):
+    def test_credentials_failures_write_a_receipt_and_public_missing_key_skips(self):
+        for scope, status in [('project', None), ('user', None), ('public', None),
+                              ('project', 401), ('project', 403)]:
+            with self.subTest(scope=scope, http_status=status), tempfile.TemporaryDirectory() as folder:
+                root = Path(folder)
+                home = root/'home'
+                screen.git(root, 'init', '-q')
+                (root/'save.py').write_text('save = True', encoding='utf-8')
+                screen.git(root, 'add', 'save.py')
+                screen.git(root, '-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid',
+                           'commit', '-qm', 'fixture')
+                if scope != 'public':
+                    config = (home if scope == 'user' else root)/'.geppetto/config.json'
+                    screen.save_json(config, {'screen': {'shareSource': True}})
+                request = root/'request.txt'
+                request.write_text('Save the report', encoding='utf-8')
+                output = root/'result.json'
+                args = ['--repo', folder, '--request-file', str(request), '--output', str(output),
+                        '--cache', str(root/'cache'), '--model', 'fixture', '--session', 'fixture', '--turn', 'active']
+                env = {**os.environ, 'HOME': str(home), 'USERPROFILE': str(home)}
+                env.pop('OPENROUTER_API_KEY', None)
+                if status:
+                    env['OPENROUTER_API_KEY'] = 'fixture-secret'
+                if scope == 'project' and status is None:
+                    # Exercise the real supervisor and worker for the early failure path.
+                    completed = subprocess.run([sys.executable, '-B', screen.__file__, *args], env=env,
+                                               capture_output=True, text=True, timeout=15,
+                                               creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
+                    code, stdout = completed.returncode, completed.stdout
+                else:
+                    with patch.dict(os.environ, env, clear=True), patch.object(screen, 'public_remote', return_value=True), \
+                         patch.object(screen, 'api', side_effect=RuntimeError(f'OpenRouter HTTP {status}')) as provider, \
+                         redirect_stdout(StringIO()) as captured:
+                        code = screen.main(args, supervise=False)
+                        self.assertEqual(provider.call_count, int(status is not None))
+                    stdout = captured.getvalue()
+                public = scope == 'public'
+                self.assertEqual(code, 0 if public else 1, stdout)
+                result = json.loads(output.read_text(encoding='utf-8'))
+                receipt = json.loads((root/'.git/geppetto/hook-events.jsonl').read_text(encoding='utf-8'))
+                self.assertEqual(result['screenRun'], receipt['runId'])
+                self.assertFalse(result['complete'])
+                if public:
+                    self.assertTrue(result['skipped'])
+                    self.assertEqual(receipt['status'], 'skipped')
+                else:
+                    self.assertEqual((result['status'], result['stage']), ('failed', 'credentials'))
+                    self.assertEqual((receipt['status'], receipt['stage']), ('failed', 'credentials'))
+                    self.assertEqual(result['reason'], receipt['reason'])
+                    self.assertIn(f'HTTP {status}' if status else f'{scope} scope', result['reason'])
+                    self.assertIn('Stop and ask the user', result['reason'])
+                    self.assertNotIn('Continue with lexical search', stdout)
+                    for text in (stdout, json.dumps(result), json.dumps(receipt)):
+                        self.assertNotIn('fixture-secret', text)
+                        self.assertNotIn('Save the report', text)
+
     def test_revision_timeout_is_an_explicit_context_error_without_a_receipt(self):
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)
@@ -61,8 +117,8 @@ class ScreenChecks(unittest.TestCase):
             args = [sys.executable, '-B', str(Path(screen.__file__).resolve()), '--repo', folder,
                     '--request-file', str(root/'request.txt'), '--cache', str(root/'cache'), '--output', str(output),
                     '--timeout-seconds', '2', '--session', 'fixture', '--turn', 'active']
-            env = {**os.environ, 'PYTHONPATH': folder, 'SCREEN_TEST_ROOT': folder}
-            env.pop('OPENROUTER_API_KEY', None)
+            env = {**os.environ, 'PYTHONPATH': folder, 'SCREEN_TEST_ROOT': folder,
+                   'OPENROUTER_API_KEY': 'synthetic-timeout-fixture'}
             started = time.perf_counter()
             result = subprocess.run(args, cwd=root, capture_output=True, text=True, timeout=15,
                                     env=env,

@@ -274,9 +274,12 @@ export async function recordTurn(root, session, turn, input) { return withTurnLo
   if ((renewed || state.epoch === state.userEpoch) && value?.continuation) throw new UsageError('A new user message or renewed feedback requires explicit decisions.');
   turnDecision(value, feedbackOnly ? checks.filter(check => check.id === 'feedback') : checks);
   const requirements = value.requirements;
-  if (requirements?.changes && process.env.OPENROUTER_API_KEY &&
+  if (requirements?.changes &&
       (state.harness !== 'hermes' || state.base || run('git', ['rev-parse', '--verify', 'HEAD'], { cwd: root }).status === 0)) {
-    const screening = await screenSourceStatus(root);
+    const screening = await screenSourceStatus(root, { publicWithoutKey: false });
+    if (screening.shareSource && !screening.key) {
+      throw new UsageError(`requirements.screenRun: Semantic screening is enabled at ${screening.scope} scope, but OPENROUTER_API_KEY is absent in this environment. Stop and ask the user how to supply OPENROUTER_API_KEY or authorize skipping.`);
+    }
     const mismatch = screening.shareSource &&
       await screenRunMismatch(root, requirements.screenRun, session, turn, state.turnStartedAt ?? 0);
     if (mismatch) {
