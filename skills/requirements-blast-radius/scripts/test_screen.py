@@ -360,6 +360,7 @@ class ScreenChecks(unittest.TestCase):
                             screen.open_request(request)
                         self.assertEqual(raised.exception.code, status)
                         self.assertEqual(raised.exception.headers, headers)
+                        response.read.assert_called_once_with()
                         response.__exit__.assert_called_once()
                         connection.close.assert_called_once()
                     finally:
