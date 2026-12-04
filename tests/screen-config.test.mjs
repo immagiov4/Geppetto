@@ -119,7 +119,18 @@ test('provider screening checks paid selection, admission and the calibrated dea
     'ScreenChecks.test_latest_decider_uses_filtered_catalog_and_daily_cache',
     'ScreenChecks.test_selected_model_is_checkpointed_before_chunk_cache_lookup',
     'ScreenChecks.test_rate_limit_honors_retry_after_and_reports_http_time_separately',
+    'ScreenChecks.test_headerless_429_with_admission_uses_soft_backoff_and_recovers',
     'ScreenChecks.test_free_admission_keeps_spacing_when_a_cooldown_ends',
+    'ScreenChecks.test_admission_recovers_concurrency_after_clean_completions',
+    'ScreenChecks.test_mixed_rate_limit_bursts_apply_the_hard_cap_in_either_order',
+    'ScreenChecks.test_work_admitted_before_cooldown_does_not_count_toward_recovery',
+    'ScreenChecks.test_open_request_reuses_keep_alive_and_recovers_before_sending',
+    'ScreenChecks.test_proxy_retries_create_fresh_https_requests',
+    'ScreenChecks.test_direct_transport_never_replays_after_headers',
+    'ScreenChecks.test_direct_transport_preserves_error_status_when_body_cannot_be_read',
+    'ScreenChecks.test_local_help_does_not_initialize_tls',
+    'ScreenChecks.test_503_is_retried_but_other_http_errors_are_terminal',
+    'ScreenChecks.test_retried_503_cost_gaps_survive_a_later_transport_failure',
     'ScreenChecks.test_screen_budget_covers_the_repository_at_observed_provider_throughput',
     'ScreenChecks.test_supervisor_waits_for_calibrated_budget_but_honors_an_explicit_cap',
   ], { cwd: repo, windowsHide: true, encoding: 'utf8' });
@@ -137,15 +148,16 @@ test('brief-write-gate-screen: a slow screen produces a timeout receipt that adm
   const ctx = { cwd: root, session_id: 'slow-screen', turn_id: 'active' };
   await handleEvent({ ...ctx, hook_event_name: 'UserPromptSubmit' });
   put(root, 'request.txt', 'Update application reports.');
-  put(root, 'sitecustomize.py', 'import time, urllib.request\nurllib.request.urlopen = lambda *a, **k: time.sleep(30)\n');
+  put(root, 'sitecustomize.py', 'import http.client, time, urllib.request\nurllib.request.urlopen = lambda *a, **k: time.sleep(30)\nhttp.client.HTTPSConnection.request = lambda *a, **k: time.sleep(30)\n');
   const responseFile = resolve(root, 'result.json');
   const result = spawnSync('python', ['-B', resolve(repo, 'skills/requirements-blast-radius/scripts/screen.py'),
     '--repo', root, '--request-file', resolve(root, 'request.txt'), '--cache', resolve(root, 'cache'),
-    '--session', ctx.session_id, '--output', responseFile, '--timeout-seconds', '8'],
+    '--session', ctx.session_id, '--output', responseFile, '--model', 'fixture', '--timeout-seconds', '8'],
   { cwd: root, windowsHide: true, encoding: 'utf8', timeout: 20000, env: { ...process.env, PYTHONPATH: root } });
   assert.equal(result.status, 0, result.stdout + result.stderr);
   assert.ok(JSON.parse(get(root, 'result.manifest.json')).files.some(file => file.path === 'source.py'));
   const receipt = JSON.parse(get(root, responseFile));
+  assert.equal(receipt.model, 'fixture');
   assert.equal(receipt.reason, 'screen timed out');
   assert.equal(receipt.complete, false);
   const decision = { requirements: { changes: true, what: 'Update application reports.', foundation: false, screenRun: receipt.screenRun },

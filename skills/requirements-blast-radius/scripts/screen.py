@@ -7,7 +7,11 @@ import argparse
 import concurrent.futures
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
+import http.client
+import io
+import random
 import socket
+import ssl
 import tempfile
 import threading
 import uuid
@@ -22,6 +26,7 @@ import subprocess
 import sys
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 
 VERSION = 'requirements-screen-v1'
@@ -110,11 +115,16 @@ def reserve_free_request():
 
 class ProviderAdmission:
     def __init__(self, workers, request_interval=0):
+        self.max_workers = workers
         self.workers = workers
+        self.min_workers = workers
+        self.burst_workers = workers
+        self.burst_hard_reduced = False
         self.request_interval = request_interval
         self.next_request = 0
         self.active = 0
         self.resume_at = 0
+        self.success_streak = 0
         self.condition = threading.Condition()
 
     def enter(self):
@@ -128,15 +138,137 @@ class ProviderAdmission:
                     return now
                 self.condition.wait(timeout=min(delay, threading.TIMEOUT_MAX) if delay > 0 else None)
 
-    def leave(self, admitted_at, retry_after=None):
+    def leave(self, admitted_at, retry_after=None, *, soft_rate_limit=False, succeeded=None):
         with self.condition:
             self.active -= 1
+            now = time.perf_counter()
             if retry_after is not None:
-                # Concurrent rejections from the same burst reduce the cap once.
+                self.success_streak = 0
+                # Apply the strongest limit in the burst to the original cap.
                 if admitted_at >= self.resume_at:
-                    self.workers = max(1, self.workers // 2)
-                self.resume_at = max(self.resume_at, time.perf_counter() + retry_after)
+                    self.burst_workers = self.workers
+                    self.burst_hard_reduced = False
+                    if soft_rate_limit:
+                        self.workers = max(1, (self.burst_workers * 3) // 4)
+                if not soft_rate_limit and not self.burst_hard_reduced:
+                    self.workers = max(1, self.burst_workers // 2)
+                    self.burst_hard_reduced = True
+                self.min_workers = min(self.min_workers, self.workers)
+                self.resume_at = max(self.resume_at, now + retry_after)
+            elif succeeded is False:
+                self.success_streak = 0
+            elif admitted_at >= self.resume_at:
+                self.success_streak += 1
+                if self.workers < self.max_workers and self.success_streak >= max(4, self.workers):
+                    self.workers = min(self.max_workers, self.workers + 1)
+                    self.success_streak = 0
             self.condition.notify_all()
+
+
+_SSL_CONTEXT = None
+_CONNECTIONS = threading.local()
+_CONNECTION_LOCK = threading.Lock()
+_OPEN_CONNECTIONS = []
+
+
+def _direct_ssl_context():
+    global _SSL_CONTEXT
+    with _CONNECTION_LOCK:
+        if _SSL_CONTEXT is None:
+            _SSL_CONTEXT = ssl.create_default_context()
+        return _SSL_CONTEXT
+
+
+def close_connections():
+    with _CONNECTION_LOCK:
+        connections = list(_OPEN_CONNECTIONS)
+        _OPEN_CONNECTIONS.clear()
+    for conn in connections:
+        try:
+            conn.close()
+        except Exception:
+            pass
+    pool = getattr(_CONNECTIONS, 'pool', None)
+    if pool is not None:
+        pool.clear()
+
+
+def _discard_connection(pool, key, conn):
+    if pool.get(key) is conn:
+        pool.pop(key, None)
+    with _CONNECTION_LOCK:
+        try:
+            _OPEN_CONNECTIONS.remove(conn)
+        except ValueError:
+            pass
+    try:
+        conn.close()
+    except Exception:
+        pass
+
+
+def open_request(request, timeout=180):
+    parsed = urllib.parse.urlsplit(request.full_url)
+    proxies = urllib.request.getproxies()
+    if parsed.scheme != 'https' or proxies.get('https') or proxies.get('all'):
+        return urllib.request.urlopen(request, timeout=timeout)
+    host = parsed.hostname
+    port = parsed.port or 443
+    path = parsed.path or '/'
+    if parsed.query:
+        path = f'{path}?{parsed.query}'
+    headers = dict(request.header_items())
+    headers['Connection'] = 'keep-alive'
+    pool = getattr(_CONNECTIONS, 'pool', None)
+    if pool is None:
+        pool = {}
+        _CONNECTIONS.pool = pool
+    key = (host, port)
+    for attempt in range(2):
+        conn = pool.get(key)
+        reused = conn is not None
+        if conn is None:
+            conn = http.client.HTTPSConnection(host, port=port, timeout=timeout, context=_direct_ssl_context())
+            pool[key] = conn
+            with _CONNECTION_LOCK:
+                _OPEN_CONNECTIONS.append(conn)
+        else:
+            conn.timeout = timeout
+            if getattr(conn, 'sock', None) is not None:
+                conn.sock.settimeout(timeout)
+        try:
+            conn.request(request.get_method(), path, body=request.data, headers=headers)
+        except http.client.CannotSendRequest:
+            _discard_connection(pool, key, conn)
+            # http.client rejects an invalid send state before writing the request.
+            if reused and attempt == 0:
+                continue
+            raise
+        except Exception:
+            _discard_connection(pool, key, conn)
+            raise
+        try:
+            with conn.getresponse() as response:
+                close = response.will_close
+                if 200 <= response.status < 300:
+                    body = response.read()
+                    error = None
+                else:
+                    error = urllib.error.HTTPError(request.full_url, response.status, response.reason,
+                                                   response.headers, None)
+                    if not close:
+                        try:
+                            response.read()
+                        except Exception:
+                            close = True
+        except Exception:
+            _discard_connection(pool, key, conn)
+            raise
+        if close:
+            _discard_connection(pool, key, conn)
+        if error is not None:
+            raise error
+        return io.BytesIO(body)
 
 
 def retry_delay(headers, attempt):
@@ -157,12 +289,15 @@ def retry_delay(headers, attempt):
     return 2 ** attempt
 
 
-def api(endpoint, payload, retries=2, admission=None):
+def soft_rate_limit_delay(attempt):
+    return min(4.0, 0.35 * (1.6 ** attempt)) + random.uniform(0.05, 0.25)
+
+
+def api(endpoint, payload, retries=5, admission=None):
     key = os.environ.get('OPENROUTER_API_KEY')
     if not key:
         raise ValueError('Set OPENROUTER_API_KEY in the environment.')
-    request = urllib.request.Request('https://openrouter.ai' + endpoint,
-        data=json.dumps(payload).encode(), headers={'Authorization': 'Bearer ' + key, 'Content-Type': 'application/json'})
+    payload_bytes = json.dumps(payload).encode()
     wait_seconds = request_seconds = 0.0
     retry503s = rate_limits = 0
     for attempt in range(retries + 1):
@@ -172,21 +307,29 @@ def api(endpoint, payload, retries=2, admission=None):
         admitted_at = admission.enter() if admission else time.perf_counter()
         wait_seconds += admitted_at - waiting_since
         cooldown = None
-        rate_limit = retry = False
+        rate_limit = soft_rate_limit = retry = False
         failure = None
         try:
-            with urllib.request.urlopen(request, timeout=180) as response:
+            # Proxy handlers can mutate the request while opening it.
+            request = urllib.request.Request('https://openrouter.ai' + endpoint, data=payload_bytes,
+                headers={'Authorization': 'Bearer ' + key, 'Content-Type': 'application/json'})
+            with open_request(request, timeout=180) as response:
                 result = json.load(response)
             if 'error' in result:
                 failure = RuntimeError('OpenRouter returned an error object')
         except urllib.error.HTTPError as error:
             status = error.code
-            retry = status in {429, 503} and attempt < retries
+            retry = status in {429, 502, 503, 504} and attempt < retries
             if status == 429:
                 rate_limit = True
                 rate_limits += 1
-                cooldown = retry_delay(error.headers, attempt)
-            if retry and status == 503:
+                has_retry_after = bool(error.headers and error.headers.get('Retry-After'))
+                if has_retry_after or admission is None:
+                    cooldown = retry_delay(error.headers, attempt)
+                else:
+                    soft_rate_limit = True
+                    cooldown = soft_rate_limit_delay(attempt)
+            if retry and status in {502, 503, 504}:
                 retry503s += 1
                 cooldown = retry_delay(error.headers, attempt)
             error.close()
@@ -198,7 +341,9 @@ def api(endpoint, payload, retries=2, admission=None):
         finally:
             request_seconds += time.perf_counter() - admitted_at
             if admission:
-                admission.leave(admitted_at, cooldown if rate_limit else None)
+                admission.leave(admitted_at, cooldown if rate_limit else None,
+                                soft_rate_limit=soft_rate_limit,
+                                succeeded=failure is None and not retry)
         timing = {'queue_seconds': wait_seconds, 'provider_request_seconds': request_seconds, 'rate_limits': rate_limits, 'retry503s': retry503s}
         if failure:
             failure.transport = timing
@@ -240,7 +385,7 @@ def transport_fields(response):
             'model_seconds': response.get('model_seconds')}
 
 
-def score_chunk(mode, model, request, chunk, cache, retries=2, admission=None):
+def score_chunk(mode, model, request, chunk, cache, retries=5, admission=None):
     dest = cache / (cache_key(mode, model, request, chunk) + '.json')
     if dest.exists():
         result = json.loads(dest.read_text(encoding='utf-8'))
@@ -456,6 +601,7 @@ def record_screen(repo, args, run, status, result, started):
              'queueSeconds': result.get('queue_seconds'), 'providerRequestSeconds': result.get('provider_request_seconds'),
              'modelSeconds': result.get('model_seconds'), 'modelTimedChunks': result.get('model_timed_chunks'),
              'rateLimits': result.get('rate_limits'), 'workers': result.get('workers'),
+             'minWorkers': result.get('min_workers'),
              'budgetReason': result.get('budget_reason')}
     with os.fdopen(os.open(args._receipt_log, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600), 'ab') as log:
         log.write((json.dumps(event, separators=(',', ':')) + '\n').encode('utf-8'))
@@ -618,7 +764,7 @@ def screen_provider(args, request, chunks, cache, rows, errors, start, inventory
         if checkpoint_path:
             publish_checkpoint(Path(checkpoint_path), {
                 **inventory_fields, **budget, **progress_totals(rows, errors),
-                'model': args.model, 'workers': admission.workers,
+                'model': args.model, 'workers': admission.workers, 'min_workers': admission.min_workers,
             })
 
     checkpoint()
@@ -633,37 +779,40 @@ def screen_provider(args, request, chunks, cache, rows, errors, start, inventory
     scoring_started = time.perf_counter()
     checkpoint_at = scoring_started + CHECKPOINT_INTERVAL_SECONDS
     successful_requests = 0
-    with concurrent.futures.ThreadPoolExecutor(max_workers=args.workers) as pool:
-        futures = {pool.submit(score_chunk, args.mode, args.model, request, chunk,
-                               cache, args.retries, admission): chunk for chunk in pending + cached}
-        for completed, future in enumerate(concurrent.futures.as_completed(futures), 1):
-            chunk = futures[future]
-            try:
-                row = future.result()
-                rows.append(row)
-                successful_requests += not row.get('cached')
-            except Exception as error:
-                detail = str(error) if isinstance(error, (ValueError, RuntimeError)) else type(error).__name__
-                errors.append({'path': chunk['path'], 'offset': chunk['offset'], 'error': detail,
-                               'charged_usd': getattr(error, 'charged_usd', None),
-                               **transport_fields(getattr(error, 'transport', {}))})
-            now = time.perf_counter()
-            first_estimate = budget['calibration_chunks_per_second'] is None
-            if (first_estimate and successful_requests) or now >= checkpoint_at or completed == len(chunks):
-                if successful_requests and now > scoring_started:
-                    rate = successful_requests / (now - scoring_started)
-                    if first_estimate:
-                        budget['calibration_chunks_per_second'] = rate
-                    budget['observed_chunks_per_second'] = rate
-                    # Allow one additional wave at the observed rate for the tail.
-                    work = len(chunks) - completed + args.workers
-                    estimate = now - start + work / rate
-                    budget['estimated_seconds'] = estimate
-                    if explicit_timeout is None:
-                        budget['budget_seconds'] = max(INITIAL_SCREEN_SECONDS, math.ceil(estimate))
-                checkpoint()
-                checkpoint_at = now + CHECKPOINT_INTERVAL_SECONDS
-    return {**budget, 'workers': admission.workers}
+    try:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=args.workers) as pool:
+            futures = {pool.submit(score_chunk, args.mode, args.model, request, chunk,
+                                   cache, args.retries, admission): chunk for chunk in pending + cached}
+            for completed, future in enumerate(concurrent.futures.as_completed(futures), 1):
+                chunk = futures[future]
+                try:
+                    row = future.result()
+                    rows.append(row)
+                    successful_requests += not row.get('cached')
+                except Exception as error:
+                    detail = str(error) if isinstance(error, (ValueError, RuntimeError)) else type(error).__name__
+                    errors.append({'path': chunk['path'], 'offset': chunk['offset'], 'error': detail,
+                                   'charged_usd': getattr(error, 'charged_usd', None),
+                                   **transport_fields(getattr(error, 'transport', {}))})
+                now = time.perf_counter()
+                first_estimate = budget['calibration_chunks_per_second'] is None
+                if (first_estimate and successful_requests) or now >= checkpoint_at or completed == len(chunks):
+                    if successful_requests and now > scoring_started:
+                        rate = successful_requests / (now - scoring_started)
+                        if first_estimate:
+                            budget['calibration_chunks_per_second'] = rate
+                        budget['observed_chunks_per_second'] = rate
+                        # Allow one additional wave at the observed rate for the tail.
+                        work = len(chunks) - completed + args.workers
+                        estimate = now - start + work / rate
+                        budget['estimated_seconds'] = estimate
+                        if explicit_timeout is None:
+                            budget['budget_seconds'] = max(INITIAL_SCREEN_SECONDS, math.ceil(estimate))
+                    checkpoint()
+                    checkpoint_at = now + CHECKPOINT_INTERVAL_SECONDS
+    finally:
+        close_connections()
+    return {**budget, 'workers': admission.workers, 'min_workers': admission.min_workers}
 
 
 def stop_worker(process):
@@ -761,7 +910,7 @@ def main(argv=None, *, supervise=True):
     parser.add_argument('--mode', choices=['decisions', 'chat', 'grep'], default='decisions')
     parser.add_argument('--model', default='')
     parser.add_argument('--workers', type=int, default=24, help='Transport parallelism; lower when the provider rejects admission.')
-    parser.add_argument('--retries', type=int, default=2, help='Additional transport attempts for HTTP 429 and 503; use zero for a single attempt.')
+    parser.add_argument('--retries', type=int, default=5, help='Additional transport attempts for HTTP 429, 502, 503 and 504; use zero for a single attempt.')
     parser.add_argument('--chunk-chars', type=int, default=24000, help='Full-coverage character windows, sized below candidate context limits.')
     parser.add_argument('--timeout-seconds', type=float, help='Hard wall-clock limit. By default, size the budget from measured throughput.')
     parser.add_argument('--screen-worker', action='store_true', help=argparse.SUPPRESS)

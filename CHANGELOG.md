@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.35.1
+
+- Speed up semantic requirements screening by reusing keep-alive HTTPS connections per worker, recovering worker concurrency after transient HTTP 429 bursts, and retrying transient HTTP 502, 503 and 504 responses up to 5 times by default.
+- Full specifications now use leading screening results and shared state to find related paths. Apply the same rule wherever the changed requirement applies or the same bug can occur, and document intentional exceptions.
+
 ## 0.35.0
 
 - Start full specifications by reading the live code in the same planning session. Record what stays true and what changes across every affected entry point.
