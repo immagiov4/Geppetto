@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.35.3
+
+- Fix the project test for missing OpenRouter keys. It now checks that screening fails when project or user settings enable it, and skips when only a verified public GitHub origin enables it.
+- Run the project test in Geppetto CI so it catches regressions before downstream projects do.
+
 ## 0.35.2
 
 - When project or user settings enable semantic screening, a missing OpenRouter key blocks substantial edits. When an authenticated scoring request returns HTTP 401 or 403 and no fresh score is received, the screen records a credentials failure, even with cached scores or an expired time budget. Ask the user to fix the key or approve skipping. An unconfigured repository with a verified public GitHub origin can still proceed without a key.

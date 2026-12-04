@@ -171,6 +171,12 @@ test('an eligible substantial turn requires a provider screen event for the curr
   }
 });
 
+test('the project install and screening integration suite passes', () => {
+  const result = spawnSync('python', ['-B', 'skills/requirements-blast-radius/scripts/test_project.py'],
+    { cwd: repo, windowsHide: true, encoding: 'utf8' });
+  assert.equal(result.status, 0, result.error?.message ?? result.stdout + result.stderr);
+});
+
 test('provider screening checks credentials, paid selection, admission and the calibrated deadline', () => {
   const result = spawnSync('python', ['-B', 'skills/requirements-blast-radius/scripts/test_screen.py',
     'ScreenChecks.test_cached_scores_do_not_count_as_fresh_provider_successes',
