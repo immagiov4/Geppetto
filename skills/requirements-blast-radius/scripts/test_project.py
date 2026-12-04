@@ -1,5 +1,6 @@
 """Check project installation and global/project hook coexistence."""
 import importlib.util
+from io import BytesIO
 import json
 import os
 from pathlib import Path
@@ -95,22 +96,58 @@ class ProjectChecks(unittest.TestCase):
             self.assertEqual(result.returncode,0,result.stderr)
             self.assertFalse((root/'.codex/hooks.json').exists())
 
-    def test_provider_screen_without_key_skips_without_network(self):
-        from unittest.mock import patch
+    def test_provider_screen_without_key_respects_sharing_scope(self):
         from types import SimpleNamespace
-        spec=importlib.util.spec_from_file_location('screen',HERE/'screen.py')
-        screen=importlib.util.module_from_spec(spec); spec.loader.exec_module(screen)
-        with tempfile.TemporaryDirectory() as folder:
-            root=Path(folder); (root/'request.txt').write_text('Implement feature')
-            (root/'.geppetto').mkdir(); (root/'.geppetto/config.json').write_text('{"screen":{"shareSource":true}}')
-            screen.git(root, 'init', '-q')
-            screen.git(root, '-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', 'commit', '--allow-empty', '-qm', 'fixture')
-            args=SimpleNamespace(repo=str(root),ref='HEAD',request_file=str(root/'request.txt'),output=str(root/'out.json'),cache=str(root/'cache'),chunk_chars=10,source_suffix=[],inventory_only=False,mode='decisions',model='fixture')
-            with patch.dict(os.environ), patch.object(screen,'api') as api:
-                os.environ.pop('OPENROUTER_API_KEY', None)
-                self.assertEqual(screen.run(args),0)
-                self.assertFalse(api.called)
-            result=json.loads((root/'out.json').read_text())
-            self.assertTrue(result['skipped']); self.assertFalse(result['complete'])
+        from unittest.mock import patch
+
+        spec = importlib.util.spec_from_file_location('screen', HERE/'screen.py')
+        screen = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(screen)
+        origin = 'example/public-project'
+
+        for scope in ('project', 'user', 'public'):
+            with self.subTest(scope=scope), tempfile.TemporaryDirectory() as folder:
+                root = Path(folder)
+                home = root/'home'
+                request = root/'request.txt'
+                output = root/'out.json'
+                request.write_text('Implement feature', encoding='utf-8')
+                screen.git(root, 'init', '-q')
+                screen.git(root, '-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid',
+                           'commit', '--allow-empty', '-qm', 'fixture')
+                if scope == 'public':
+                    screen.git(root, 'remote', 'add', 'origin', f'https://github.com/{origin}.git')
+                else:
+                    config = (root if scope == 'project' else home)/'.geppetto/config.json'
+                    config.parent.mkdir(parents=True)
+                    config.write_text('{"screen":{"shareSource":true}}', encoding='utf-8')
+
+                args = SimpleNamespace(repo=str(root), ref='HEAD', request_file=str(request),
+                                       output=str(output), cache=str(root/'cache'), chunk_chars=10,
+                                       source_suffix=[], inventory_only=False, mode='decisions', model='fixture')
+                github_response = BytesIO(json.dumps({'private': False, 'full_name': origin}).encode('utf-8'))
+                with (
+                    patch.dict(os.environ),
+                    patch.object(Path, 'home', return_value=home),
+                    patch.object(screen.urllib.request, 'urlopen', return_value=github_response) as lookup,
+                    patch.object(screen, 'api') as provider,
+                ):
+                    os.environ.pop('OPENROUTER_API_KEY', None)
+                    code = screen.run(args)
+                    provider.assert_not_called()
+
+                result = json.loads(output.read_text(encoding='utf-8'))
+                self.assertFalse(result['complete'])
+                self.assertIn('OPENROUTER_API_KEY', result['reason'])
+                if scope == 'public':
+                    self.assertEqual(code, 0)
+                    self.assertTrue(result['skipped'])
+                    lookup.assert_called_once()
+                    self.assertEqual(lookup.call_args.args[0].full_url, f'https://api.github.com/repos/{origin}')
+                else:
+                    self.assertEqual(code, 1)
+                    self.assertEqual((result['status'], result['stage']), ('failed', 'credentials'))
+                    self.assertIn(f'{scope} scope', result['reason'])
+                    lookup.assert_not_called()
 
 if __name__=='__main__': unittest.main()
