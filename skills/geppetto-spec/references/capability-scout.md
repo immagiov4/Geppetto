@@ -12,8 +12,9 @@ State the promise this request affects in one or two lines. Name the files and s
 
 Search across all layers, including routes, prompt builders, services, workflows, workers, import and restore paths, shared codecs and schemas, and the UI. Follow the same data, input class or state beyond the paths named in the request.
 
-- Find every path that writes the same state, saves a full snapshot, or decodes an import or restore.
-- Find sibling handlers that transform, validate, limit or render the same kind of input, including those with their own implementation.
+- When a semantic screen result is available, inspect its leading ranked files beyond the paths named in the request and verify whether each shares the same state, decoder or failure mechanism before treating it as unrelated.
+- Use shared state to find every parallel writer, full-snapshot writer, and import or restore decoder. For each path, check whether the changed invariant governs it or the same failure mechanism recurs, and cite any documented exception (`path:line`).
+- Find sibling handlers that transform, validate, limit or render the same kind of input, including those with their own implementation, and check whether they repeat the same failure mechanism (`path:line`).
 - Find callers and shared consumers that read, cache or display the result. For each path, note what it does today.
 
 ## 3. Outcomes, state and timing

@@ -3,7 +3,7 @@ import importlib.util
 import json
 import os
 from pathlib import Path
-from contextlib import redirect_stderr
+from contextlib import nullcontext, redirect_stderr
 from io import StringIO
 import subprocess
 import sys
@@ -11,7 +11,7 @@ import tempfile
 import time
 import unittest
 import urllib.error
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 spec = importlib.util.spec_from_file_location('screen', Path(__file__).with_name('screen.py'))
 screen = importlib.util.module_from_spec(spec)
@@ -237,6 +237,191 @@ class ScreenChecks(unittest.TestCase):
             admission.leave(third)
         self.assertEqual((first, second, third), (0, 10, 13))
 
+    def test_admission_recovers_concurrency_after_clean_completions(self):
+        elapsed = 0.0
+
+        def wait(timeout):
+            nonlocal elapsed
+            elapsed += timeout
+
+        admission = screen.ProviderAdmission(8)
+        with patch.object(screen.time, 'perf_counter', side_effect=lambda: elapsed), \
+             patch.object(admission.condition, 'wait', side_effect=wait):
+            first = admission.enter()
+            admission.leave(first, retry_after=2)
+            self.assertEqual(admission.workers, 4)
+            # Clean completions after cooldown recover concurrency additively back to max_workers.
+            for _ in range(40):
+                admitted = admission.enter()
+                admission.leave(admitted)
+            self.assertEqual(admission.workers, 8)
+            # Soft headerless 429 steps down gently and still recovers.
+            admitted = admission.enter()
+            admission.leave(admitted, retry_after=0.5, soft_rate_limit=True)
+            self.assertEqual(admission.workers, 6)
+            for _ in range(20):
+                admitted = admission.enter()
+                admission.leave(admitted)
+            self.assertEqual(admission.workers, 8)
+
+    def test_mixed_rate_limit_bursts_apply_the_hard_cap_in_either_order(self):
+        for first_soft in (True, False):
+            with self.subTest(first_soft=first_soft), patch.object(screen.time, 'perf_counter', return_value=1):
+                admission = screen.ProviderAdmission(8)
+                first, second = admission.enter(), admission.enter()
+                admission.leave(first, retry_after=1, soft_rate_limit=first_soft)
+                self.assertEqual(admission.workers, 6 if first_soft else 4)
+                admission.leave(second, retry_after=3, soft_rate_limit=not first_soft)
+                self.assertEqual(admission.workers, 4)
+                self.assertEqual(admission.min_workers, 4)
+                self.assertEqual(admission.resume_at, 4)
+
+    def test_work_admitted_before_cooldown_does_not_count_toward_recovery(self):
+        admission = screen.ProviderAdmission(8)
+        with patch.object(screen.time, 'perf_counter', return_value=1) as clock:
+            admitted = [admission.enter() for _ in range(5)]
+            admission.leave(admitted.pop(), retry_after=2)
+            clock.return_value = 4
+            for started in admitted:
+                admission.leave(started)
+            self.assertEqual(admission.workers, 4)
+            for _ in range(4):
+                admission.leave(admission.enter())
+            self.assertEqual(admission.workers, 5)
+            self.assertEqual(admission.min_workers, 4)
+
+    def test_local_help_does_not_initialize_tls(self):
+        with tempfile.TemporaryDirectory() as folder:
+            env = {**os.environ, 'SSLKEYLOGFILE': str(Path(folder)/'missing'/'keys.log')}
+            result = subprocess.run([sys.executable, '-B', screen.__file__, '--help'], env=env,
+                                    capture_output=True, text=True,
+                                    creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn('--inventory-only', result.stdout)
+
+    def test_proxy_retries_create_fresh_https_requests(self):
+        requests = []
+
+        def urlopen(request, **kwargs):
+            requests.append(request)
+            self.assertEqual(request.type, 'https')
+            self.assertEqual(json.loads(request.data), {'model': 'fixture'})
+            if len(requests) < 3:
+                request.type = 'fixture transport mutation'
+                raise urllib.error.HTTPError(request.full_url, 503, 'unavailable', {}, None)
+            return screen.io.BytesIO(b'{}')
+
+        with patch.dict(os.environ, {'OPENROUTER_API_KEY': 'synthetic'}), \
+             patch.object(screen.urllib.request, 'getproxies', return_value={'https': 'http://proxy.invalid'}), \
+             patch.object(screen.urllib.request, 'urlopen', side_effect=urlopen), \
+             patch.object(screen.time, 'sleep'):
+            screen.api('/fixture', {'model': 'fixture'}, retries=2)
+        self.assertEqual(len({id(request) for request in requests}), 3)
+
+    def test_direct_transport_never_replays_after_headers(self):
+        connection = MagicMock()
+        success = MagicMock(status=200, will_close=False)
+        success.read.return_value = b'{}'
+        success.__enter__.return_value = success
+        truncated = MagicMock(status=200, will_close=False)
+        truncated.read.side_effect = ConnectionResetError('body was interrupted')
+        connection.getresponse.side_effect = [success, truncated]
+        truncated.__enter__.return_value = truncated
+        with patch.dict(os.environ, {'OPENROUTER_API_KEY': 'synthetic'}), \
+             patch.object(screen.urllib.request, 'getproxies', return_value={}), \
+             patch.object(screen.http.client, 'HTTPSConnection', return_value=connection) as connect:
+            screen.close_connections()
+            try:
+                screen.api('/fixture', {}, retries=0)
+                with self.assertRaises(ConnectionResetError):
+                    screen.api('/fixture', {}, retries=0)
+                self.assertEqual(connection.request.call_count, 2)
+                self.assertEqual(connect.call_count, 1)
+                truncated.__exit__.assert_called_once()
+                connection.close.assert_called_once()
+            finally:
+                screen.close_connections()
+
+    def test_direct_transport_preserves_error_status_when_body_cannot_be_read(self):
+        for status in (302, 429, 502, 503, 504):
+            with self.subTest(status=status):
+                connection = MagicMock()
+                headers = {'Retry-After': '3'}
+                response = MagicMock(status=status, reason='fixture', headers=headers, will_close=False)
+                response.__enter__.return_value = response
+                response.read.side_effect = screen.http.client.IncompleteRead(b'partial')
+                connection.getresponse.return_value = response
+                with patch.object(screen.urllib.request, 'getproxies', return_value={}), \
+                     patch.object(screen.http.client, 'HTTPSConnection', return_value=connection):
+                    screen.close_connections()
+                    try:
+                        request = screen.urllib.request.Request('https://example.invalid/', data=b'{}')
+                        with self.assertRaises(urllib.error.HTTPError) as raised:
+                            screen.open_request(request)
+                        self.assertEqual(raised.exception.code, status)
+                        self.assertEqual(raised.exception.headers, headers)
+                        response.__exit__.assert_called_once()
+                        connection.close.assert_called_once()
+                    finally:
+                        screen.close_connections()
+
+    def test_open_request_reuses_keep_alive_and_recovers_before_sending(self):
+        import http.client
+        from email.message import Message
+        from types import SimpleNamespace
+
+        created = []
+
+        class FakeConnection:
+            def __init__(self, host, port=None, timeout=None, context=None):
+                self.host = host
+                self.port = port
+                self.calls = 0
+                self.closed = False
+                created.append(self)
+
+            def request(self, method, path, body=None, headers=None):
+                self.calls += 1
+                if len(created) == 1 and self.calls == 3:
+                    raise http.client.CannotSendRequest('connection cannot send')
+
+            def getresponse(self):
+                headers = Message()
+                if len(created) == 2 and self.calls == 2:
+                    headers['Retry-After'] = '3'
+                    return nullcontext(SimpleNamespace(status=429, reason='Too Many Requests', headers=headers,
+                                                        will_close=False, read=lambda: b'{"error":"rate"}'))
+                return nullcontext(SimpleNamespace(status=200, reason='OK', headers=headers,
+                                                    will_close=False, read=lambda: b'{"ok":true}'))
+
+            def close(self):
+                self.closed = True
+
+        req = screen.urllib.request.Request('https://openrouter.ai/api/alpha/decisions',
+                                            data=b'{}', headers={'Content-Type': 'application/json'})
+        screen.close_connections()
+        try:
+            with patch.object(screen.urllib.request, 'getproxies', return_value={}), \
+                 patch.object(screen.http.client, 'HTTPSConnection', FakeConnection):
+                with screen.open_request(req, timeout=30) as first, screen.open_request(req, timeout=30) as second:
+                    self.assertEqual((json.load(first)['ok'], json.load(second)['ok']), (True, True))
+                self.assertEqual(len(created), 1)
+                with screen.open_request(req, timeout=30) as third:
+                    self.assertTrue(json.load(third)['ok'])
+                self.assertEqual(len(created), 2)
+                self.assertTrue(created[0].closed)
+                with self.assertRaises(urllib.error.HTTPError) as raised:
+                    screen.open_request(req, timeout=30)
+                self.assertEqual((raised.exception.code, raised.exception.headers.get('Retry-After')), (429, '3'))
+                self.assertFalse(created[1].closed)
+            with patch.object(screen.urllib.request, 'getproxies', return_value={'https': 'http://proxy.invalid:8080'}), \
+                 patch.object(screen.urllib.request, 'urlopen', return_value=screen.io.BytesIO(b'{"proxied":true}')) as urlopen:
+                with screen.open_request(req, timeout=30) as proxied:
+                    self.assertTrue(json.load(proxied)['proxied'])
+                self.assertEqual(urlopen.call_count, 1)
+        finally:
+            screen.close_connections()
+
     def test_screen_consent_precedence_and_anonymous_public_default(self):
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)/'project'
@@ -328,7 +513,7 @@ class ScreenChecks(unittest.TestCase):
         from io import BytesIO
         with patch.dict(os.environ, {'OPENROUTER_API_KEY': 'fixture'}), \
              patch.object(screen, 'reserve_free_request') as reserve, \
-             patch.object(screen.urllib.request, 'urlopen', side_effect=[BytesIO(b'{}'), BytesIO(b'{}')]):
+             patch.object(screen, 'open_request', side_effect=[BytesIO(b'{}'), BytesIO(b'{}')]):
             screen.api('/fixture', {'model': 'model:free'}, retries=0)
             screen.api('/fixture', {'model': 'model:paid'}, retries=0)
             self.assertEqual(reserve.call_count, 1)
@@ -337,15 +522,15 @@ class ScreenChecks(unittest.TestCase):
         from io import BytesIO
         response = BytesIO(b'{"model":"fixture"}')
         unavailable = urllib.error.HTTPError('https://example.invalid', 503, 'unavailable', {}, None)
-        with patch.dict(os.environ, {'OPENROUTER_API_KEY': 'synthetic'}), patch.object(screen.urllib.request, 'urlopen', side_effect=[unavailable, response]) as transport, patch.object(screen.time, 'sleep'):
+        with patch.dict(os.environ, {'OPENROUTER_API_KEY': 'synthetic'}), patch.object(screen, 'open_request', side_effect=[unavailable, response]) as transport, patch.object(screen.time, 'sleep'):
             self.assertEqual(screen.api('/fixture', {}, retries=1)['model'], 'fixture')
             self.assertEqual(transport.call_count, 2)
-        for status in [401, 503]:
+        for status in [401, 502, 503, 504]:
             error = urllib.error.HTTPError('https://example.invalid', status, 'failure', {}, None)
-            with patch.dict(os.environ, {'OPENROUTER_API_KEY': 'synthetic'}), patch.object(screen.urllib.request, 'urlopen', side_effect=error) as transport, patch.object(screen.time, 'sleep'):
+            with patch.dict(os.environ, {'OPENROUTER_API_KEY': 'synthetic'}), patch.object(screen, 'open_request', side_effect=error) as transport, patch.object(screen.time, 'sleep'):
                 with self.assertRaisesRegex(RuntimeError, f'HTTP {status}'):
                     screen.api('/fixture', {}, retries=1)
-                self.assertEqual(transport.call_count, 2 if status == 503 else 1)
+                self.assertEqual(transport.call_count, 2 if status in {502, 503, 504} else 1)
 
     def test_rate_limit_honors_retry_after_and_reports_http_time_separately(self):
         from io import BytesIO
@@ -364,7 +549,7 @@ class ScreenChecks(unittest.TestCase):
             elapsed += seconds
 
         with patch.dict(os.environ, {'OPENROUTER_API_KEY': 'synthetic'}), \
-             patch.object(screen.urllib.request, 'urlopen', side_effect=transport), \
+             patch.object(screen, 'open_request', side_effect=transport), \
              patch.object(screen.time, 'sleep', side_effect=sleep), \
              patch.object(screen.time, 'perf_counter', side_effect=lambda: elapsed):
             response = screen.api('/fixture', {}, retries=1)
@@ -373,12 +558,46 @@ class ScreenChecks(unittest.TestCase):
         self.assertEqual(response['provider_request_seconds'], 2)
         self.assertNotIn('model_seconds', response)
 
+    def test_headerless_429_with_admission_uses_soft_backoff_and_recovers(self):
+        from io import BytesIO
+        elapsed = 0.0
+        calls = 0
+
+        def wait(timeout):
+            nonlocal elapsed
+            elapsed += timeout
+
+        def transport(request, **kwargs):
+            nonlocal calls, elapsed
+            calls += 1
+            elapsed += 0.2
+            if calls == 1:
+                raise urllib.error.HTTPError(request.full_url, 429, 'limited', {}, None)
+            return BytesIO(b'{"id":"gen-synthetic","usage":{"cost":0.01}}')
+
+        admission = screen.ProviderAdmission(8)
+        with patch.dict(os.environ, {'OPENROUTER_API_KEY': 'synthetic'}), \
+             patch.object(screen, 'open_request', side_effect=transport), \
+             patch.object(screen, 'soft_rate_limit_delay', return_value=0.5), \
+             patch.object(screen.time, 'perf_counter', side_effect=lambda: elapsed), \
+             patch.object(admission.condition, 'wait', side_effect=wait):
+            response = screen.api('/fixture', {}, retries=2, admission=admission)
+        self.assertEqual(response['rate_limits'], 1)
+        self.assertAlmostEqual(response['queue_seconds'], 0.5)
+        self.assertEqual(admission.workers, 6)
+
     def test_retried_503_cost_gaps_survive_a_later_transport_failure(self):
-        unavailable = urllib.error.HTTPError('https://example.invalid', 503, 'unavailable', {}, None)
-        with patch.dict(os.environ, {'OPENROUTER_API_KEY': 'synthetic'}), patch.object(screen.urllib.request, 'urlopen', side_effect=[unavailable, urllib.error.URLError('synthetic')]), patch.object(screen.time, 'sleep'):
-            with self.assertRaises(urllib.error.URLError) as raised:
-                screen.api('/fixture', {}, retries=1)
-            self.assertEqual(raised.exception.retry503s, 1)
+        for status in (502, 503, 504):
+            with self.subTest(status=status):
+                unavailable = urllib.error.HTTPError('https://example.invalid', status, 'unavailable', {}, None)
+                with patch.dict(os.environ, {'OPENROUTER_API_KEY': 'synthetic'}), \
+                     patch.object(screen, 'open_request', side_effect=[unavailable, urllib.error.URLError('synthetic')]), \
+                     patch.object(screen.time, 'sleep'):
+                    with self.assertRaises(urllib.error.URLError) as raised:
+                        screen.api('/fixture', {}, retries=1)
+                self.assertEqual(raised.exception.retry503s, 1)
+                totals = screen.progress_totals([], [raised.exception.transport])
+                self.assertEqual(totals['unknown_charge_errors'], 2)
 
     def test_inventory_covers_committed_source_only_and_every_character(self):
         with tempfile.TemporaryDirectory() as folder:
