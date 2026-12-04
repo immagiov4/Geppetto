@@ -2,7 +2,7 @@
 
 Source procedures live in `skills/`; root manifests expose the plugin. `install.mjs` reuses plugin skills or generates copies for targets without a plugin, pins package CI gates in the project workflow and protects ownership. `machine.mjs` reconciles shared resources. [Development](development.md) owns refresh and verification commands.
 
-[Specify](../skills/geppetto-spec/SKILL.md) owns the handoff from design to build. On the full path, a fresh session reviews the finished specification and its design inputs for open decisions; when none is available, the author self-reviews and records `spec review pending`. Before handing off to build, each flag is answered in the spec or explicitly decided, and the user decides product scope.
+[Specify](../skills/geppetto-spec/SKILL.md) owns the handoff from design to build. For a localized single-owner fix with no contract or UI change, the local-fix route records owner, invariant and focused proof and hands off to build (with independent review after the fix). On the full path, the author reads the live code in the same planning session, then states what changes across entry points and what callers see when failures or actions overlap. A fresh session reviews the finished full-path spec and its design inputs for open decisions. If none is available, the author self-reviews and records `spec review pending`. Each flag needs a decision before build. The user decides product scope.
 
 | Concern | Source owner under `skills/geppetto-adopt/scripts/` |
 |---|---|

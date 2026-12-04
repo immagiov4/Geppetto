@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.35.0
+
+- Start full specifications by reading the live code in the same planning session. Record what stays true and what changes across every affected entry point.
+- Spell out what callers see when failures overlap and what survives when earlier work finishes after a newer action. Give each change concrete checks before build.
+
 ## 0.34.0
 
 - Add an opt-in background check for missed feedback. Codex and Claude Code can ask for one decision at Stop. Hermes records the result.
