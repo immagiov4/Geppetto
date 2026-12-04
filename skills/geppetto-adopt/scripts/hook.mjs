@@ -1,4 +1,4 @@
-import { screenRunMismatch, screenChoiceReminder, screenSourceStatus } from './screen-config.mjs';
+import { screenCredentialsMismatch, screenRunMismatch, screenChoiceReminder, screenSourceStatus } from './screen-config.mjs';
 import { weeklyReportNotice } from './weekly-report.mjs';
 import { updateNotice } from './update-check.mjs';
 import { captureResources } from './resource-metrics.mjs';
@@ -32,6 +32,7 @@ function sectionFeedback(body, cwd, runCommand) {
 const digest = text => createHash('sha256').update(text).digest('hex');
 const hasTurnDecision = (staged, state) => staged?.epoch === state.epoch ||
   (staged && state.epoch !== state.userEpoch && staged.userEpoch === state.userEpoch);
+const credentialsBlockPath = (path, state) => `${path}.${state.userEpoch}.credentials`;
 const fingerprintLineLength = digest('').length + 1;
 const currentState = state => state && typeof state.turn === 'string' && typeof state.epoch === 'string' && typeof state.worktree === 'string' && typeof state.base === 'string' && typeof state.snapshot === 'string' ? state : null;
 const completesPendingMessage = (state, checkpoint) => state.pendingMessage !== undefined &&
@@ -278,11 +279,13 @@ export async function recordTurn(root, session, turn, input) { return withTurnLo
       (state.harness !== 'hermes' || state.base || run('git', ['rev-parse', '--verify', 'HEAD'], { cwd: root }).status === 0)) {
     const screening = await screenSourceStatus(root, { publicWithoutKey: false });
     if (screening.shareSource && !screening.key) {
+      await claimFile(credentialsBlockPath(path, state));
       throw new UsageError(`requirements.screenRun: Semantic screening is enabled at ${screening.scope} scope, but OPENROUTER_API_KEY is absent in this environment. Stop and ask the user how to supply OPENROUTER_API_KEY or authorize skipping.`);
     }
     const mismatch = screening.shareSource &&
       await screenRunMismatch(root, requirements.screenRun, session, turn, state.turnStartedAt ?? 0);
     if (mismatch) {
+      if (mismatch === screenCredentialsMismatch) await claimFile(credentialsBlockPath(path, state));
       throw new UsageError(`requirements.screenRun: ${mismatch}. Use the matching receipt, or run the semantic screen through requirements-blast-radius with the current --session and --turn.`);
     }
   }
@@ -446,14 +449,16 @@ async function editingEvent(root, state, statePath, event, policy) {
     await logHookEvent(root, { hook: 'turnGate', status: 'block', disposition: 'denied', checks: ['requirements'] }, event);
     return { hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: `Resolve the foundation with the user through $geppetto-spec. Use the Turn record reference to supply the complete ADR, then record it with ${recordCommand(event.session_id, state.turn)}.` } };
   }
-  const strict = event.harness === 'codex' || event.harness === 'antigravity';
-  const override = strict && overrideFor(state, 'edit');
   const needsDecision = policy.checks.length && !hasTurnDecision(staged, state);
+  const credentialsBlocked = needsDecision && await exists(credentialsBlockPath(path, state));
+  const strict = credentialsBlocked || event.harness === 'codex' || event.harness === 'antigravity';
+  const override = strict && overrideFor(state, 'edit');
   const first = needsDecision && !override && await claimFile(`${path}.${state.epoch}.requested`, new Date().toISOString());
   if (needsDecision && !override && (first || strict)) {
     const needed = !staged || state.epoch === 'initial' || state.epoch === state.userEpoch ? policy.checks : policy.checks.filter(check => check.id === 'feedback');
-    await logHookEvent(root, { hook: 'turnGate', status: 'block', disposition: 'denied', retry: !first, checks: needed.map(check => check.id) }, event);
-    return { hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: `${foundationReminder} Before editing, record ${needed.map(check => check.id).join(', ')} with ${recordCommand(event.session_id, state.turn)} from the project root. ${needed.map(({ id, question, skill }) => `${id}: ${question} Apply $${skill} if true; fields: ${decisionFields(id).join(', ')}.`).join(' ')} ${strict ? `To record an explicit override, run ${overrideCommand(event, state, 'edit')} with the real reason. ` : ''}Use the SessionStart schema or Turn record in "${fileURLToPath(new URL('../assets/templates/hooks/README.md', import.meta.url))}".` } };   }
+    await logHookEvent(root, { hook: 'turnGate', status: 'block', disposition: 'denied', retry: !first,
+      checks: needed.map(check => check.id), ...(credentialsBlocked && { reason: 'credentials' }) }, event);
+    return { hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: `${credentialsBlocked ? 'Semantic screening is blocked by OpenRouter credentials. Fix the key or ask the user to authorize skipping. ' : ''}${foundationReminder} Before editing, record ${needed.map(check => check.id).join(', ')} with ${recordCommand(event.session_id, state.turn)} from the project root. ${needed.map(({ id, question, skill }) => `${id}: ${question} Apply $${skill} if true; fields: ${decisionFields(id).join(', ')}.`).join(' ')} ${strict ? `To record an explicit override, run ${overrideCommand(event, state, 'edit')} with the real reason. ` : ''}Use the SessionStart schema or Turn record in "${fileURLToPath(new URL('../assets/templates/hooks/README.md', import.meta.url))}".` } };   }
   if (policy.checks.length) {
     const disposition = override ? 'override' : needsDecision ? 'unchecked' : 'decision';
     await logHookEvent(root, { hook: 'turnGate', status: 'allow', disposition }, event);

@@ -32,6 +32,8 @@ export async function screenSourceStatus(root, { home = userHome(), config, publ
 
 export const screenChoiceReminder = 'Geppetto semantic screening: source sharing is unset. Ask once for the user default and record the answer with screen.py --user --share-source yes|no.';
 
+export const screenCredentialsMismatch = 'credentials failure stage does not qualify';
+
 // Return the first failed condition for a receipt, or null when it applies.
 export async function screenRunMismatch(root, runId, session, turn, started) {
   if (typeof runId !== 'string' || !/^[a-f\d]{32}$/.test(runId)) return 'missing or malformed run ID';
@@ -47,7 +49,7 @@ export async function screenRunMismatch(root, runId, session, turn, started) {
   const git = run('git', ['rev-parse', 'HEAD'], { cwd: root, timeout: 1500 });
   if (git.status !== 0) return 'current HEAD cannot be resolved';
   if (row.revision !== git.stdout.trim()) return 'revision must match the current HEAD';
-  if (row.stage === 'credentials') return 'credentials failure stage does not qualify';
+  if (row.stage === 'credentials') return screenCredentialsMismatch;
   if (['completed', 'partial'].includes(row.status) ||
       (row.status === 'timed-out' && row.reason === 'screen timed out') ||
       (row.status === 'failed' && ['catalog', 'decisions'].includes(row.stage))) return null;

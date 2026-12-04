@@ -74,6 +74,68 @@ class ScreenChecks(unittest.TestCase):
                         self.assertNotIn('fixture-secret', text)
                         self.assertNotIn('Save the report', text)
 
+    def test_cached_scores_do_not_count_as_fresh_provider_successes(self):
+        for status in (401, 403):
+            for outcome in ('failed', 'completed', 'partial'):
+                with self.subTest(status=status, outcome=outcome), tempfile.TemporaryDirectory() as folder:
+                    root = Path(folder)
+                    cache = root/'cache'
+                    request = root/'request.txt'
+                    request.write_text('Save the report', encoding='utf-8')
+                    output = root/'result.json'
+                    screen.git(root, 'init', '-q')
+                    for name in ('cached.py', 'fresh.py', 'rejected.py'):
+                        (root/name).write_text(f'# {name}', encoding='utf-8')
+                    screen.git(root, 'add', '.')
+                    screen.git(root, '-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid',
+                               'commit', '-qm', 'fixture')
+                    _, chunks = screen.inventory(root, 'HEAD', 1000)
+                    response = {'model': 'fixture', 'answers': {
+                        'relevant': {'type': 'noul', 'noul': .8},
+                        'reason': {'type': 'choice', 'choice': 'capability'}}}
+                    cache.mkdir()
+                    with patch.object(screen, 'api', return_value=response):
+                        for chunk in chunks:
+                            if outcome == 'completed' or chunk['path'] == 'cached.py':
+                                screen.score_chunk('decisions', 'fixture', 'Save the report', chunk, cache)
+
+                    def provider(endpoint, payload, **kwargs):
+                        if outcome == 'partial' and payload['state']['file']['path'] == 'fresh.py':
+                            return response
+                        raise RuntimeError(f'OpenRouter HTTP {status}')
+
+                    args = ['--repo', folder, '--request-file', str(request), '--output', str(output),
+                            '--cache', str(cache), '--model', 'fixture', '--session', 'fixture', '--turn', 'active']
+                    with patch.dict(os.environ, {'OPENROUTER_API_KEY': 'fixture-secret'}), \
+                         patch.object(screen, 'share_source', return_value=(True, 'project')), \
+                         patch.object(screen, 'api', side_effect=provider) as api, redirect_stdout(StringIO()):
+                        code = screen.main(args, supervise=False)
+                    result = json.loads(output.read_text(encoding='utf-8'))
+                    receipt = json.loads((root/'.git/geppetto/hook-events.jsonl').read_text(encoding='utf-8'))
+                    self.assertEqual(api.call_count, 0 if outcome == 'completed' else 2)
+                    self.assertEqual(result['cached_chunks'], 3 if outcome == 'completed' else 1)
+                    self.assertEqual(code, 0 if outcome == 'completed' else 1)
+                    self.assertEqual(receipt['status'], outcome)
+                    self.assertEqual(result['complete'], outcome == 'completed')
+                    if outcome == 'failed':
+                        self.assertEqual((result['status'], result['stage']), ('failed', 'credentials'))
+                        self.assertEqual(receipt['stage'], 'credentials')
+                        self.assertIn(f'HTTP {status}', result['reason'])
+
+    def test_anonymous_catalog_http_error_diagnostic_keeps_only_the_status(self):
+        response = urllib.error.HTTPError(screen.CATALOG_ROUTE, 403, 'private reason',
+                                         {'X-Private': 'secret header'}, StringIO('secret body'))
+        with patch.object(screen.urllib.request, 'urlopen', side_effect=response):
+            with self.assertRaisesRegex(RuntimeError, r'^OpenRouter catalog HTTP 403$'):
+                screen.decisions_catalog()
+
+    def test_repository_at_default_home_uses_user_scope(self):
+        with tempfile.TemporaryDirectory() as folder:
+            home = Path(folder)
+            screen.save_json(home/'.geppetto/config.json', {'screen': {'shareSource': True}})
+            with patch.object(Path, 'home', return_value=home):
+                self.assertEqual(screen.share_source(home), (True, 'user'))
+
     def test_revision_timeout_is_an_explicit_context_error_without_a_receipt(self):
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)
@@ -274,6 +336,72 @@ class ScreenChecks(unittest.TestCase):
                 self.assertEqual(stop.called, explicit_limit is not None)
                 self.assertEqual(output['complete'], explicit_limit is None)
                 self.assertEqual(output['budget_seconds'], explicit_limit or 186)
+
+    def test_supervisor_uses_observed_auth_rejection_before_timeout(self):
+        from types import SimpleNamespace
+        for status, uncached in ((401, 0), (403, 0), (403, 1)):
+            with self.subTest(status=status, uncached=uncached), tempfile.TemporaryDirectory() as folder:
+                root = Path(folder)
+                output = root/'result.json'
+                args = SimpleNamespace(repo=folder, turn='active', mode='decisions', timeout_seconds=1,
+                                       output=str(output), _revision='a'*40, _receipt_log=root/'receipt.json')
+                elapsed = 0
+
+                def child(command, **kwargs):
+                    checkpoint = Path(command[command.index('--checkpoint') + 1])
+
+                    def wait(timeout):
+                        nonlocal elapsed
+                        if elapsed == 0:
+                            screen.publish_checkpoint(checkpoint, {
+                                'auth_rejection': f'OpenRouter HTTP {status}', 'uncached_completed': uncached,
+                                'completed_chunks': uncached + 1, 'chunk_count': 3,
+                            })
+                        elapsed += timeout
+                        raise subprocess.TimeoutExpired(command, timeout)
+
+                    return SimpleNamespace(wait=wait, poll=lambda: None)
+
+                with patch.object(screen, 'prepare_receipt'), patch.object(screen, 'stop_worker'), \
+                     patch.object(screen.subprocess, 'Popen', side_effect=child), \
+                     patch.object(screen.time, 'perf_counter', side_effect=lambda: elapsed), \
+                     redirect_stderr(StringIO()), redirect_stdout(StringIO()):
+                    code = screen.supervised_screen(args, [])
+                result = json.loads(output.read_text(encoding='utf-8'))
+                receipt = json.loads(args._receipt_log.read_text(encoding='utf-8'))
+                self.assertEqual(code, 0 if uncached else 1)
+                self.assertEqual(receipt['stage'], 'timeout' if uncached else 'credentials')
+                self.assertEqual(result['status'], 'timed-out' if uncached else 'failed')
+                self.assertEqual(result['screenRun'], receipt['runId'])
+                if not uncached:
+                    self.assertIn(f'HTTP {status}', result['reason'])
+
+    def test_worker_checkpoints_auth_rejection_and_fresh_progress_before_the_next_result(self):
+        from types import SimpleNamespace
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            chunks = [{'path': name, 'offset': 0, 'source': 'fixture'} for name in ('a.py', 'b.py', 'c.py', 'd.py', 'e.py')]
+            args = SimpleNamespace(mode='decisions', model='fixture', workers=1, retries=0, checkpoint=folder)
+            rows = [{'cached': True}], [{'cached': False}], [{'cached': False}]
+            rejection = 'OpenRouter HTTP 403'
+
+            def as_completed(futures):
+                for index, future in enumerate(futures):
+                    if index == 0:
+                        future.set_exception(RuntimeError(rejection))
+                    else:
+                        future.set_result({'cached': index == 1})
+                    yield future
+                    if index < 4:
+                        progress = screen.read_checkpoint(root)
+                        self.assertEqual(progress['auth_rejection'], rejection)
+                        self.assertEqual(progress['uncached_completed'], max(0, index - 1))
+
+            with patch.object(screen.concurrent.futures, 'ThreadPoolExecutor') as executor, \
+                 patch.object(screen.concurrent.futures, 'as_completed', side_effect=as_completed):
+                executor.return_value.__enter__.return_value.submit.side_effect = screen.concurrent.futures.Future
+                executor.return_value.__enter__.return_value.submit.side_effect = lambda *args: screen.concurrent.futures.Future()
+                screen.screen_provider(args, 'Save files', chunks, root, [], [], time.perf_counter(), {})
 
     def test_free_admission_keeps_spacing_when_a_cooldown_ends(self):
         elapsed = 0

@@ -2,7 +2,7 @@
 
 ## 0.35.2
 
-- When project or user settings enable semantic screening, a missing OpenRouter key blocks substantial edits. If OpenRouter rejects the key with HTTP 401 or 403 and no chunks were scored, the screen records a credentials failure. Ask the user to fix the key or approve skipping. Unconfigured public repositories can still proceed without a key.
+- When project or user settings enable semantic screening, a missing OpenRouter key blocks substantial edits. When an authenticated scoring request returns HTTP 401 or 403 and no fresh score is received, the screen records a credentials failure, even with cached scores or an expired time budget. Ask the user to fix the key or approve skipping. An unconfigured repository with a verified public GitHub origin can still proceed without a key.
 - Run semantic screening at the start of substantial changes. The guide now gives a typical time of 25–45 seconds for a repository of about 1,000 files.
 
 ## 0.35.1

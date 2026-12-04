@@ -465,13 +465,14 @@ def public_remote(repo):
 
 
 def share_source(repo, home=None):
-    project = config_choice(repo / '.geppetto/config.json')
-    if project is not None:
-        return project, 'user' if home is not None and repo == home else 'project'
     try:
         home = Path.home() if home is None else home
     except RuntimeError:
         home = None
+    if repo != home:
+        project = config_choice(repo / '.geppetto/config.json')
+        if project is not None:
+            return project, 'project'
     user = config_choice(home / '.geppetto/config.json') if home is not None else None
     if user is not None:
         return user, 'user'
@@ -497,8 +498,16 @@ CATALOG_ROUTE = 'https://openrouter.ai/api/v1/models?endpoints=%2Fapi%2Falpha%2F
 
 
 def decisions_catalog():
-    with urllib.request.urlopen(CATALOG_ROUTE, timeout=15) as response:
-        return json.load(response)['data']
+    try:
+        with urllib.request.urlopen(CATALOG_ROUTE, timeout=15) as response:
+            return json.load(response)['data']
+    except urllib.error.HTTPError as error:
+        error.close()
+        raise CatalogHttpError(f'OpenRouter catalog HTTP {error.code}') from None
+
+
+class CatalogHttpError(RuntimeError):
+    pass
 
 
 class NoPaidDecider(LookupError):
@@ -507,6 +516,15 @@ class NoPaidDecider(LookupError):
 
 class MissingScreenCredentials(RuntimeError):
     pass
+
+
+AUTH_REJECTIONS = {'OpenRouter HTTP 401', 'OpenRouter HTTP 403'}
+
+
+def rejected_key_reason(rejection):
+    status = rejection.removeprefix('OpenRouter ')
+    return (f'OpenRouter rejected OPENROUTER_API_KEY ({status}). '
+            'Stop and ask the user to fix the key or authorize skipping.')
 
 
 def has_paid_pricing(pricing):
@@ -630,7 +648,7 @@ def run(args):
         path = Path(args.output)
         result = json.loads(path.read_text(encoding='utf-8'))
     except Exception as error:
-        reason = str(error) if isinstance(error, (NoPaidDecider, MissingScreenCredentials)) else type(error).__name__
+        reason = str(error) if isinstance(error, (CatalogHttpError, NoPaidDecider, MissingScreenCredentials)) else type(error).__name__
         result = {'complete': False, 'reason': reason,
                   'model_fallback_reason': getattr(args, '_model_fallback_reason', None)}
         status, code = 'failed', 1
@@ -733,14 +751,11 @@ def run_screen(args):
               **progress_totals(rows, errors)}
     if args.mode != 'grep':
         result.update(budget)
-    if not rows:
-        rejection = next((error['error'] for error in errors
-                          if error['error'] in {'OpenRouter HTTP 401', 'OpenRouter HTTP 403'}), None)
+    if not any(not row.get('cached') for row in rows):
+        rejection = next((error['error'] for error in errors if error['error'] in AUTH_REJECTIONS), None)
         if rejection:
             args._stage = 'credentials'
-            status = rejection.removeprefix('OpenRouter ')
-            result['reason'] = (f'OpenRouter rejected OPENROUTER_API_KEY ({status}). '
-                                'Stop and ask the user to fix the key or authorize skipping.')
+            result['reason'] = rejected_key_reason(rejection)
             save_json(output, result)
             return 1
     if not result['complete']:
@@ -786,10 +801,19 @@ def screen_provider(args, request, chunks, cache, rows, errors, start, inventory
               'calibration_chunks_per_second': None, 'observed_chunks_per_second': None}
     checkpoint_path = getattr(args, 'checkpoint', None)
 
-    def checkpoint():
+    successful_requests = 0
+    auth_rejection = None
+    totals = {}
+
+    # Publish credential evidence immediately and keep aggregate scans on the periodic cadence.
+    def checkpoint(refresh_totals=True):
+        nonlocal totals
         if checkpoint_path:
+            if refresh_totals:
+                totals = progress_totals(rows, errors)
             publish_checkpoint(Path(checkpoint_path), {
-                **inventory_fields, **budget, **progress_totals(rows, errors),
+                **inventory_fields, **budget, **totals, 'completed_chunks': len(rows),
+                'auth_rejection': auth_rejection, 'uncached_completed': successful_requests,
                 'model': args.model, 'workers': admission.workers, 'min_workers': admission.min_workers,
             })
 
@@ -804,19 +828,23 @@ def screen_provider(args, request, chunks, cache, rows, errors, start, inventory
     pending.sort(key=lambda chunk: len(chunk['source']), reverse=True)
     scoring_started = time.perf_counter()
     checkpoint_at = scoring_started + CHECKPOINT_INTERVAL_SECONDS
-    successful_requests = 0
     try:
         with concurrent.futures.ThreadPoolExecutor(max_workers=args.workers) as pool:
             futures = {pool.submit(score_chunk, args.mode, args.model, request, chunk,
                                    cache, args.retries, admission): chunk for chunk in pending + cached}
             for completed, future in enumerate(concurrent.futures.as_completed(futures), 1):
                 chunk = futures[future]
+                fresh_row = new_rejection = False
                 try:
                     row = future.result()
                     rows.append(row)
-                    successful_requests += not row.get('cached')
+                    fresh_row = not row.get('cached')
+                    successful_requests += fresh_row
                 except Exception as error:
                     detail = str(error) if isinstance(error, (ValueError, RuntimeError)) else type(error).__name__
+                    new_rejection = auth_rejection is None and detail in AUTH_REJECTIONS
+                    if new_rejection:
+                        auth_rejection = detail
                     errors.append({'path': chunk['path'], 'offset': chunk['offset'], 'error': detail,
                                    'charged_usd': getattr(error, 'charged_usd', None),
                                    **transport_fields(getattr(error, 'transport', {}))})
@@ -836,6 +864,8 @@ def screen_provider(args, request, chunks, cache, rows, errors, start, inventory
                             budget['budget_seconds'] = max(INITIAL_SCREEN_SECONDS, math.ceil(estimate))
                     checkpoint()
                     checkpoint_at = now + CHECKPOINT_INTERVAL_SECONDS
+                elif fresh_row or new_rejection:
+                    checkpoint(refresh_totals=False)
     finally:
         close_connections()
     return {**budget, 'workers': admission.workers, 'min_workers': admission.min_workers}
@@ -910,9 +940,13 @@ def supervised_screen(args, argv):
             else 'The initial wall-clock budget expired before throughput could be measured.')
         progress.pop('finished', None)
         progress.pop('stage', None)
-        receipt = {**progress, 'screenRun': uuid.uuid4().hex, 'complete': False, 'status': 'timed-out',
-                   'reason': 'screen timed out', 'budget_reason': reason, 'revision': args._revision, 'budget_seconds': budget,
-                   'wall_seconds': time.perf_counter() - started}
+        result = {**progress, 'complete': False, 'budget_reason': reason, 'revision': args._revision,
+                  'budget_seconds': budget, 'wall_seconds': time.perf_counter() - started}
+        rejection = progress.get('auth_rejection')
+        if rejection in AUTH_REJECTIONS and progress.get('uncached_completed', 0) == 0:
+            args._stage = 'credentials'
+            return finish_screen(repo, args, 'failed', {**result, 'reason': rejected_key_reason(rejection)}, started, 1)
+        receipt = {**result, 'screenRun': uuid.uuid4().hex, 'status': 'timed-out', 'reason': 'screen timed out'}
         args._stage = 'timeout'
         record_screen(repo, args, receipt['screenRun'], receipt['status'], receipt, started)
         save_json(Path(args.output), receipt)
