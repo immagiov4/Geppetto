@@ -31,7 +31,7 @@ codex = os.path.abspath(args.codex) if os.path.dirname(args.codex) else args.cod
 
 
 def run_bounded(command, cwd, prompt, timeout):
-    # Same lifetime handling as run_call: kill the whole tree and bound the drain on timeout.
+    # Same lifetime handling as run_call: kill the whole tree and bound the drain on timeout or interruption.
     process = runner.ReviewProcesses().start(command, cwd=cwd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                              stderr=subprocess.PIPE, encoding="utf-8", errors="replace",
                                              creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
@@ -41,6 +41,10 @@ def run_bounded(command, cwd, prompt, timeout):
         runner.kill_process_tree(process)
         runner.drain_terminated_process(process)
         raise ValueError(f"Codex did not finish within {timeout} seconds: {command[1:3]}")
+    except BaseException:
+        runner.kill_process_tree(process)
+        runner.drain_terminated_process(process)
+        raise
     return process.returncode, stdout
 
 
