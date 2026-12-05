@@ -201,5 +201,5 @@ test('a Windows trial executes from the checkout through the native sandbox', as
 
 test('the release review contract states the problem, never the planned fix, its check or the trial outcome', () => {
   const full = { ...proposal, evidence: 'Setup repeats per file.', procedure: 'Share one setup.', decisionRule: 'Adopt if setup time drops by 10 ms.' };
-  assert.deepEqual(JSON.parse(reviewContract(full)), { kind: 'experiment', title: 'Reuse test setup', benefit: 'time', evidence: 'Setup repeats per file.' });
+  assert.deepEqual(JSON.parse(reviewContract(full)), { kind: 'experiment', benefit: 'time', evidence: 'Setup repeats per file.' });
 });

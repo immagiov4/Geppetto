@@ -4,7 +4,8 @@
 
 - The SessionStart memory context tells the agent that this is its memory, that pages which may apply to the task are read before other work, global buckets included, and that saving tokens or context never means skipping them. The project instruction template says the same next to "Context is a budget".
 - Code review is blind. The reviewer never receives findings from earlier review rounds, fixes to confirm or suspected spots, and a requested focus names only a broad lens. A later review gets the updated diff and the same contract.
-- The weekly release review receives only the problem the change answers (kind, title, benefit, evidence). The planned procedure, its decision rule and the trial's decision, reason and measurements no longer reach the reviewer.
+- The weekly release review receives only the problem the change answers (kind, benefit, evidence). The title, the planned procedure, its decision rule and the trial's decision, reason and measurements no longer reach the reviewer.
+- Migration: update the plugins (Claude Code, Codex, Antigravity) and reapprove Codex hooks if `install.mjs --check-update` reports them untrusted (`memory-hook.mjs` changed).
 
 ## 0.35.4
 
