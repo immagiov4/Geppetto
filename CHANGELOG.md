@@ -2,8 +2,8 @@
 
 ## 0.35.5
 
-- The SessionStart memory context tells the agent that this is its memory, that pages which may apply to the task are read before other work, global buckets included, and that saving tokens or context never means skipping them. The project instruction template says the same next to "Context is a budget". Improves: relevant memory read before acting under token-saving requests. May worsen: about 320 more bytes of SessionStart context per session, visible as `injectedBytes` in `hook-events.jsonl`.
-- Code review is blind. The reviewer never receives findings from earlier review rounds, fixes to confirm or suspected spots, and a requested focus names only a broad lens. A later review gets the updated diff and the same contract.
+- The SessionStart memory context tells the agent that this is its memory, that pages which may apply to the task are read before other work, global buckets included, and that saving tokens or context never means skipping them. The project instruction template says the same next to "Context is a budget". Intended effect: agents read relevant memory before acting, even under token-saving requests; no test measures this yet. May worsen: about 320 more bytes of SessionStart context per session, visible as `injectedBytes` in `hook-events.jsonl`.
+- Code review is blind. The reviewer never receives findings from earlier review rounds, fixes to confirm or suspected spots, and a requested focus names only a broad lens. A later review gets the updated diff and the same contract. Intended effect: follow-up reviews report defects instead of confirming the coordinator's fixes. May worsen: each round re-examines the whole diff, so review time per round does not shrink (`wall_seconds` in the runner's `metrics.json`).
 - The weekly release review receives the proposal, fixed before the trial, as its contract. The trial's own decision, reason and measurements no longer reach the reviewer.
 - Migration: update the plugins (Claude Code, Codex, Antigravity) and reapprove Codex hooks if `install.mjs --check-update` reports them untrusted (`memory-hook.mjs` changed).
 
