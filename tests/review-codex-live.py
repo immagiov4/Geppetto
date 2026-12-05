@@ -40,7 +40,8 @@ with tempfile.TemporaryDirectory(prefix="review-codex-live-") as folder:
     result = subprocess.run(command, cwd=case, input='Reply with {"ok": true}. Do not use tools.',
                             capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=300,
                             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
-    events = [json.loads(line) for line in result.stdout.splitlines() if line.strip().startswith("{")]
+    # Parse exactly as run_call does: any non-JSON stdout line fails, as it would fail a review.
+    events = [json.loads(line) for line in result.stdout.splitlines() if line.strip()]
     runner.check_completion(result.returncode, events)
     threads = [e.get("thread_id") for e in events if e.get("type") == "thread.started"]
     runner.require(len(threads) == 1, "Independent session not identified")
