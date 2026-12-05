@@ -53,7 +53,9 @@ test('pending user steering gates edits, while an independently observed hook is
   const event={cwd,session_id:'pending',turn_id:'native',transcript_path:transcript};await handleEvent({...event,hook_event_name:'UserPromptSubmit'});
   const decision={requirements:{changes:false},feedback:{applies:false},frustration:{applies:false}};await recordTurn(cwd,event.session_id,event.turn_id,decision);
   await appendFile(transcript,message('Actually, add a new explicit requirement.'));
-  const observation={...event,hook_event_name:'PostToolUse',tool_name:'wait_agent',tool_use_id:'review-arrives-with-user'};assert.deepEqual(await handleEvent(observation),{});
+  const observation={...event,hook_event_name:'PostToolUse',tool_name:'wait_agent',tool_use_id:'review-arrives-with-user'};
+  const context = (await handleEvent(observation)).hookSpecificOutput?.additionalContext;
+  assert.match(context ?? '', /\$receive-work-feedback.*Scope Checkpoint/);
   const observationInput = { key: 'pending-message', session: event.session_id, category: 'workflow', text: 'Recording the turn requires a screen.' };
   const pendingSignal = await recordSignal(cwd, observationInput);
   assert.equal(pendingSignal.source, 'agent');
