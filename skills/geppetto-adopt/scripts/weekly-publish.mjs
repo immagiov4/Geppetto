@@ -53,8 +53,8 @@ export function deliveryCommand(program, args, cwd, timeout = deliveryCommandBud
   return result.stdout.trim();
 }
 
-/** The review stays blind: the proposal states the requirement; the trial's decision and measurements stay out. */
-export const reviewContract = proposal => JSON.stringify(proposal, null, 2);
+/** The review stays blind: it gets the problem the change answers, never the planned fix, its check or the trial outcome. */
+export const reviewContract = ({ kind, title, benefit, evidence }) => JSON.stringify({ kind, title, benefit, evidence }, null, 2);
 
 async function reviewCandidate({ temporary, git, cwd, remote, proposal, runDeadline }) {
   const base = remote.base, head = git(['rev-parse', 'HEAD']);

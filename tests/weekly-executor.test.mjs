@@ -199,9 +199,7 @@ test('a Windows trial executes from the checkout through the native sandbox', as
     [[0, weeklyTree(cwd, proof + '.index')]]);
 });
 
-test('the release review contract carries the proposal, never the trial outcome', () => {
+test('the release review contract states the problem, never the planned fix, its check or the trial outcome', () => {
   const full = { ...proposal, evidence: 'Setup repeats per file.', procedure: 'Share one setup.', decisionRule: 'Adopt if setup time drops by 10 ms.' };
-  const contract = JSON.parse(reviewContract(full));
-  assert.deepEqual(contract, full);
-  assert.doesNotMatch(reviewContract(full), /adopt"|reason|before|after/);
+  assert.deepEqual(JSON.parse(reviewContract(full)), { kind: 'experiment', title: 'Reuse test setup', benefit: 'time', evidence: 'Setup repeats per file.' });
 });
