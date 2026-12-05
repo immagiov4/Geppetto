@@ -23,7 +23,8 @@ import { memorySettings } from './memory-config.mjs';
 import { memoryCatalog } from './memory-index.mjs';
 import { nativeMemoryEvent, handleMemoryEvent } from './memory-hook.mjs';
 import { placeholderReason } from './gate-sections.mjs';
-import { turnPolicy, decisionFields, toolCommand, nativeFileTool, modifyingTool, reviewResult, commandArgs, userTurnDecision } from './turn-checks.mjs';
+import { turnPolicy, decisionFields, toolCommand, nativeFileTool, modifyingTool, modifyingDelegation, reviewDispatch, reviewResult, commandArgs, userTurnDecision } from './turn-checks.mjs';
+import { beginReviewFeedback, checkpointHint, checkpoints, confirmReviewFeedback, feedbackReminder, logReviewFeedback, matchesReviewRead, pendingReviewFeedback, readReviewFeedback, requestReviewFeedback, resetReviewFeedback, resolveReviewFeedback, reviewToolFailed } from './review-feedback.mjs';
 import { isAntigravityEvent, normalizeAntigravityEvent, handleAntigravityEvent } from './antigravity.mjs';
 function sectionFeedback(body, cwd, runCommand) {
   const result = runCommand(process.execPath, [fileURLToPath(new URL('./gate-sections.mjs', import.meta.url)), '--pr', '-'], { cwd, input: body });
@@ -221,7 +222,7 @@ function recordCommand(session, turn, executable = 'node', powerShell = false) {
 const overrideFor = (state, gate) => state.overrides?.epoch === state.epoch && state.overrides[gate];
 const overrideCommand = (event, state, gate) => recordCommand(event.session_id, state.turn)
   .replace('<json>', JSON.stringify({ override: { gate, reason: '<specific reason>' } }));
-function turnDecision(value, checks) {
+function turnDecision(value, checks, reviewRound) {
   if (value.userCorrection !== undefined && typeof value.userCorrection !== 'boolean') throw new UsageError('userCorrection must be boolean.');
   if (value.continuation === true && Object.keys(value).every(key => ['continuation', 'userCorrection'].includes(key))) return value;
   const unknown = Object.keys(value).find(key => key !== 'userCorrection' && !checks.some(check => check.id === key));
@@ -231,9 +232,12 @@ function turnDecision(value, checks) {
     const [flag, ...reasons] = decisionFields(id), section = value[id];
     if (!section || typeof section !== 'object' || Array.isArray(section)) throw new UsageError(`Turn ${id} must be an object.`);
     if (typeof section[flag] !== 'boolean') throw new UsageError(`Turn ${id}.${flag} must be boolean.`);
-    const unknownField = Object.keys(section).find(name => ![flag, ...reasons, ...(id === 'requirements' ? ['foundation', 'screenRun'] : [])].includes(name));
+    const extraFields = id === 'requirements' ? ['foundation', 'screenRun'] : id === 'feedback' ? ['checkpoint'] : [];
+    const unknownField = Object.keys(section).find(name => ![flag, ...reasons, ...extraFields].includes(name));
     if (unknownField !== undefined) throw new UsageError(`Unexpected turn field: ${id}.${unknownField}.`);
     for (const name of reasons) if ((section[flag] || name in section) && (typeof section[name] !== 'string' || /[\r\n]/.test(section[name]) || section[flag] && placeholderReason(section[name]))) throw new UsageError(`Turn ${id}.${name} needs a meaningful one-line reason.`);
+    if (id === 'feedback' && ('checkpoint' in section || section.applies && reviewRound > 1) &&
+        (!section.applies || !checkpoints.includes(section.checkpoint))) throw new UsageError(checkpointHint);
   }
   return value; }
 export async function recordTurn(root, session, turn, input) { return withTurnLock(`${turnStatePath(root, session)}.lock`, async () => {
@@ -273,7 +277,10 @@ export async function recordTurn(root, session, turn, input) { return withTurnLo
   const feedbackOnly = checks.some(check => check.id === 'feedback') && hasTurnDecision(previous, state) &&
     value?.feedback && Object.keys(value).every(key => ['feedback', 'userCorrection'].includes(key));
   if ((renewed || state.epoch === state.userEpoch) && value?.continuation) throw new UsageError('A new user message or renewed feedback requires explicit decisions.');
-  turnDecision(value, feedbackOnly ? checks.filter(check => check.id === 'feedback') : checks);
+  const review = value.feedback ? await readReviewFeedback(root, session, state.base) : null;
+  const pendingReview = await pendingReviewFeedback(root, session, review);
+  const reviewRound = review?.resolved ? review.round : pendingReview?.round;
+  turnDecision(value, feedbackOnly ? checks.filter(check => check.id === 'feedback') : checks, reviewRound);
   const requirements = value.requirements;
   if (requirements?.changes &&
       (state.harness !== 'hermes' || state.base || run('git', ['rev-parse', '--verify', 'HEAD'], { cwd: root }).status === 0)) {
@@ -333,6 +340,9 @@ export async function recordTurn(root, session, turn, input) { return withTurnLo
     value: merged, epoch: state.epoch, userEpoch: state.userEpoch, pendingMessage: state.pendingMessage,
     userDecisionIndex: state.userDecisionIndex ?? 0, decisions, learningOutcome,
   }, { mode: 0o600 });
+  if (pendingReview && await resolveReviewFeedback(root, session, pendingReview, value.feedback)) {
+    await logReviewFeedback(root, { session_id: session, turn_id: turn }, 'feedback-recorded', { ...pendingReview, checkpoint: value.feedback.checkpoint });
+  }
   return merged;
 }); }
 const adrReference = reference => typeof reference === 'string' && /^(?:[\w-]+\/)*adrs?\/[\w-][\w.-]*\.md$/i.test(reference);
@@ -414,6 +424,7 @@ async function recordedFoundation(root, reference, subject) {
 }
 async function editingEvent(root, state, statePath, event, policy) {
   const path = decisionPath(root, event.session_id, state.turn), staged = currentDecision(await jsonFile(path, null));
+  const checkReviewFeedback = policy.checks.some(check => check.id === 'feedback');
   if (event.hook_event_name === 'PostToolUse') {
     const nativeWrite = nativeFileTool(event);
     const worktree = await worktreeFingerprint(root);
@@ -434,15 +445,35 @@ async function editingEvent(root, state, statePath, event, policy) {
       }
       state.worktree = worktree; await atomicJson(statePath, state);
     }
-    if (policy.checks.some(check => check.id === 'feedback') && !(event.tool_error || event.tool_response?.isError || event.tool_response?.is_error || event.tool_input?.run_in_background || event.tool_input?.IsDaemon) && reviewResult(event, policy) && (!event.tool_use_id || await claimFile(`${path}.${digest(event.tool_use_id)}.received`))) {
-      // hook-feedback-reblock: a tool result is evidence within the current user turn.
-      await logHookEvent(root, { hook: 'turnGate', status: 'feedback-result' }, event);
-    } return {};
+    const dispatch = reviewDispatch(event);
+    if (!checkReviewFeedback || !reviewResult(event, policy) || reviewToolFailed(event) ||
+        !dispatch && (event.tool_input?.run_in_background || event.tool_input?.IsDaemon)) return {};
+    let review = await readReviewFeedback(root, event.session_id, state.base);
+    if (dispatch) {
+      review = await beginReviewFeedback(root, event.session_id, state.base, review, event);
+      if (!review) return {};
+    } else if (!matchesReviewRead(event, review) ||
+        event.tool_use_id && !await claimFile(`${path}.${digest(event.tool_use_id)}.received`)) return {};
+    // Generic results preserve the current user decision and never create a new review epoch.
+    const additionalContext = feedbackReminder(review?.round ?? 1, dispatch);
+    await logReviewFeedback(root, event, 'feedback-result', review, additionalContext);
+    return { hookSpecificOutput: { hookEventName: 'PostToolUse', additionalContext } };
   }
-  if (!modifyingTool(event)) return {};
-  const targets = await writeTargets(root, event);
+  const modifying = modifyingTool(event);
+  if (!modifying && !modifyingDelegation(event)) return {};
+  const targets = modifying ? await writeTargets(root, event) : [];
   const localTargets = targets.filter(target => contained(root, target));
   if (targets.length && !localTargets.length) return {};
+  if (checkReviewFeedback) {
+    const review = await readReviewFeedback(root, event.session_id, state.base);
+    if (review?.epoch && await requestReviewFeedback(root, event.session_id, review)) {
+      await logReviewFeedback(root, event, 'feedback-block', review);
+      const schema = hasTurnDecision(staged, state) ? 'Record the feedback decision' : `Record ${policy.checks.map(check => check.id).join(', ')} in the turn decision`;
+      const permissionDecisionReason = `${feedbackReminder(review.round, review.awaitingRecord)} ${schema} with ${recordCommand(event.session_id, state.turn)}. For findings, set feedback.applies to true and supply on and action.`;
+      return { hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason } };
+    }
+  }
+  if (!modifying) return {};
   const foundation = staged?.userEpoch === state.userEpoch ? staged?.value?.requirements?.foundation : undefined;
   const scope = pendingScope(foundation);
   if (foundation && (!scope || !targets.length || localTargets.some(path => scope.some(glob => matchesGlob(relative(root, path).replaceAll('\\', '/'), glob)))) && !await recordedFoundation(root, foundation)) {
@@ -696,7 +727,7 @@ async function verifiedReview(root, base, outcome, directory, session, codexHome
   return { kind: 'review-runner', sessions: threads };
 }
 
-export async function recordReview(root, base, outcome, { session, turn, evidence, reason, codexHome = nativeReviewHome() } = {}) {
+export async function recordReview(root, base, outcome, { session, turn, evidence, reason, codexHome = nativeReviewHome(), onFindings } = {}) {
   const external = ['not-mine', 'pre-existing'].includes(outcome);
   if (!external && !['passed', 'findings'].includes(outcome)) throw new UsageError('Review outcome must be passed, findings, not-mine or pre-existing.');
   base = gitOutput(root, ['rev-parse', '--verify', `${base}^{commit}`]);
@@ -723,7 +754,20 @@ export async function recordReview(root, base, outcome, { session, turn, evidenc
   const record = { hash: current.hash, base, ts: new Date().toISOString(), outcome, evidence: verified,
     provenance: state ? 'active-turn' : 'external' };
   const identity = state ? { harness: state.harness ?? null, sessionId: session, turnId: state.turn, epoch: state.epoch } : {};
-  await appendRecord(root, 'reviews', { ...record, ...identity }); return record;
+  const append = async () => {
+    await appendRecord(root, 'reviews', { ...record, ...identity });
+    const policy = turnPolicy(await jsonFile(resolve(root, '.geppetto/config.json'), {}));
+    const activeSession = state?.base === base && policy.checks.some(check => check.id === 'feedback') ? session : undefined;
+    const round = await confirmReviewFeedback(root, record, activeSession);
+    if (outcome === 'findings') {
+      const reminder = feedbackReminder(round);
+      await logReviewFeedback(root, { session_id: session, turn_id: state?.turn }, 'feedback-findings', { round }, onFindings ? reminder : '');
+      onFindings?.(reminder);
+    } else await logReviewFeedback(root, { session_id: session, turn_id: state?.turn }, 'feedback-passed', { round: 0 });
+  };
+  if (session) await withTurnLock(`${turnStatePath(root, session)}.lock`, append);
+  else await append();
+  return record;
 }
 async function completionEvent(event, reviewArchive, home) {
   const kind = event.hook_event_name;
@@ -780,7 +824,8 @@ async function completionEvent(event, reviewArchive, home) {
     await atomicJson(statePath, state);
   }
   if (event.transcript_path && state.transcript_path !== event.transcript_path) { state.transcript_path = resolve(event.cwd ?? root, event.transcript_path); await atomicJson(statePath, state); }
-  const turnConfig = await jsonFile(resolve(root, '.geppetto/config.json'), {}); if (!hermes && (feedbackEnabled(event) || turnPolicy(turnConfig).checks.length || (state.transcript_path && (event.harness === 'antigravity' || turnConfig.hooks?.learnNudge?.enabled !== false)))) {
+  const turnConfig = await jsonFile(resolve(root, '.geppetto/config.json'), {}), decisionsPolicy = turnPolicy(turnConfig);
+  if (!hermes && (feedbackEnabled(event) || decisionsPolicy.checks.length || (state.transcript_path && (event.harness === 'antigravity' || turnConfig.hooks?.learnNudge?.enabled !== false)))) {
     try { if (checkpointError) throw checkpointError; checkpoint ??= await messageCheckpoint(state.transcript_path, state.promptCursor); }
     catch (error) {
       const reason = error.code ?? 'invalid-transcript';
@@ -827,11 +872,15 @@ async function completionEvent(event, reviewArchive, home) {
       }
     }
   }
+  if (fresh && decisionsPolicy.checks.some(check => check.id === 'feedback') &&
+      (checkpoint?.userMessage || kind === 'UserPromptSubmit' && !state.transcript_path && !event.steering && event.harness !== 'antigravity')) {
+    await resetReviewFeedback(root, event.session_id, state.base);
+  }
   if (kind === 'UserPromptSubmit') {
     await beginFeedback(root, statePath, state, event, checkpoint, previousFeedbackReply).catch(async () => {
       await logHookEvent(root, { hook: 'feedbackClassifier', status: 'failed', reason: 'setup-error', latencyMs: null, costUsd: null }, event).catch(() => {});
     });
-    return hermes ? { turnChecks: hermesTurnPrompt(event, turnPolicy(turnConfig), state) } : {};
+    return hermes ? { turnChecks: hermesTurnPrompt(event, decisionsPolicy, state) } : {};
   }
   const feedbackAtStop = staged => checkFeedback(root, statePath, state, event, staged,
     overrideFor(state, 'stop'), recordCommand(event.session_id, state.turn)).catch(async () => {
@@ -848,7 +897,7 @@ async function completionEvent(event, reviewArchive, home) {
     const learning = await learningGate(root, state, statePath, event, staged, home);
     if (learning.decision) return learning;
   }
-  if (['PreToolUse', 'PostToolUse'].includes(kind)) return editingEvent(root, state, statePath, event, turnPolicy(turnConfig));
+  if (['PreToolUse', 'PostToolUse'].includes(kind)) return editingEvent(root, state, statePath, event, decisionsPolicy);
   if (kind !== 'Stop') return {};
   if (policy.enabled === false) {
     const staged = currentDecision(await jsonFile(decisionPath(root, event.session_id, state.turn), null));
@@ -948,10 +997,11 @@ async function dispatch(event, { runCommand = run, now = Date.now, home, codexHo
   }
   if (review.hookSpecificOutput?.permissionDecision === 'deny') return review;
   const learning = review.decision === 'block' ? {} : await learningEvent({ ...event, review_blocked }, now, { runCommand }); const native = await nativeMemoryEvent(event, { home }); if (event.hook_event_name === 'UserPromptSubmit') return {};
-  if (native.hookSpecificOutput) {
-    if (learning.hookSpecificOutput) native.hookSpecificOutput.additionalContext += `\n${learning.hookSpecificOutput.additionalContext}`;
-    return native;   }
-  if (['PostToolUse', 'Stop'].includes(event.hook_event_name)) return review.decision ? review : learning;
+  if (event.hook_event_name === 'PostToolUse') {
+    const additionalContext = [review, native, learning].map(result => result.hookSpecificOutput?.additionalContext).filter(Boolean).join('\n');
+    return additionalContext ? { hookSpecificOutput: { hookEventName: 'PostToolUse', additionalContext } } : {};
+  }
+  if (event.hook_event_name === 'Stop') return review.decision ? review : learning;
   if (typeof event.tool_name !== 'string' || !event.tool_input) throw new UsageError('Hook input needs tool_name and tool_input');
   const input = event.tool_input, eventName = event.hook_event_name ?? 'PreToolUse'; const command = toolCommand(event); const cwd = resolve(input.cwd ?? input.workdir ?? event.cwd ?? '.');
   if (/\bgh\s+pr\s+create\b/.test(command)) {
@@ -1053,6 +1103,9 @@ export const main = async args => {
     console.log(JSON.stringify(await recordTurn(await projectRoot('.'), opts['--session'], opts['--turn'], value))); return 0;
   }
   if (!opts['--record-review'] || !opts['--base'] || !opts['--outcome'] || opts._.length) throw new UsageError('Usage: hook.mjs --record-review --base <ref> --outcome <passed|findings|not-mine|pre-existing> --evidence <review-output-directory> or --reason <reason>');
-  console.log(JSON.stringify(await recordReview(await projectRoot('.'), opts['--base'], opts['--outcome'], { session: opts['--session'], turn: opts['--turn'], evidence: opts['--evidence'], reason: opts['--reason'] }))); return 0;
+  const review = await recordReview(await projectRoot('.'), opts['--base'], opts['--outcome'], {
+    session: opts['--session'], turn: opts['--turn'], evidence: opts['--evidence'], reason: opts['--reason'], onFindings: console.error,
+  });
+  console.log(JSON.stringify(review)); return 0;
 };
 if (isMain(import.meta.url)) await cli(main);

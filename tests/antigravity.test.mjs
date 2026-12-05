@@ -40,8 +40,9 @@ test('Antigravity root manifests and template follow native plugin and hook cont
     assert.equal(hooks.geppetto[flatEvent].length, 1);
   }
   assert.equal(Array.isArray(hooks.geppetto.PreToolUse), true, 'PreToolUse is a grouped matcher array');
-  assert.equal(hooks.geppetto.PreToolUse[0].matcher, 'edit_file|write_file');
-  assert.equal(new RegExp(hooks.geppetto.PreToolUse[0].matcher).test('edit_file'), true);
+  for (const name of ['edit_file', 'write_file', 'mcp__t3_code__delegate_task']) {
+    assert.equal(new RegExp(hooks.geppetto.PreToolUse[0].matcher).test(name), true);
+  }
   assert.equal(new RegExp(hooks.geppetto.PreToolUse[0].matcher).test('run_command'), false);
   assert.equal(hooks.geppetto.PreToolUse[0].hooks.length, 1);
   assert.equal(Array.isArray(hooks.geppetto.PostToolUse), true, 'PostToolUse is a grouped matcher array');
@@ -49,7 +50,7 @@ test('Antigravity root manifests and template follow native plugin and hook cont
   assert.equal(new RegExp(hooks.geppetto.PostToolUse[0].matcher).test('run_command'), true);
   assert.equal(hooks.geppetto.PostToolUse[0].hooks.length, 1);
   assert.ok(template.geppetto, 'Template hooks.json defines named geppetto hook');
-  assert.equal(template.geppetto.PreToolUse[0].matcher, 'edit_file|write_file');
+  assert.equal(template.geppetto.PreToolUse[0].matcher, hooks.geppetto.PreToolUse[0].matcher);
   assert.equal(template.geppetto.PostToolUse[0].matcher, '.*');
 
   const cmd = hooks.geppetto.PreToolUse[0].hooks[0].command;
@@ -268,8 +269,33 @@ test('Antigravity PostToolUse logs reads, skips untimed commands, observes revie
     hookEventName: 'PostToolUse', conversationId: sid, transcriptPath: transcript,
     toolCall: { id: 'gh1', name: 'run_command', args: { CommandLine: 'gh pr view --comments' } },
   }, { home });
+  const review = agHook(cwd, { hookEventName: 'PreInvocation', conversationId: sid, transcriptPath: transcript, invocationNum: 4 }, { home });
+  assert.match(JSON.parse(review.stdout).injectSteps?.[0]?.systemMessage?.systemMessage ?? '', /\$receive-work-feedback/);
   const events = get(cwd, '.git/geppetto/hook-events.jsonl').trim().split('\n').map(JSON.parse);
   assert.equal(events.filter(e => e.hook === 'turnGate' && e.status === 'feedback-result').length, 1);
+});
+
+test('Antigravity delivers queued review context and retains the one-shot gate on a notification wake', t => {
+  const cwd = fixture(t), home = fixture(t);
+  initRepo(cwd);
+  put(cwd, '.geppetto/config.json', { ...config(), hooks: { learnNudge: { enabled: false } } });
+  const transcript = resolve(fixture(t), 'transcript.jsonl');
+  put(cwd, transcript, JSON.stringify({ type: 'USER_INPUT', source: 'USER_EXPLICIT', content: 'Fix the hook' }) + '\n');
+  const send = (hookEventName, fields = {}) => {
+    const result = agHook(cwd, { hookEventName, conversationId: 'delegated-review', transcriptPath: transcript, ...fields }, { home });
+    assert.equal(result.status, 0, result.stderr);
+    return JSON.parse(result.stdout);
+  };
+  const call = (id, role) => ({ toolCall: { id, name: 'mcp__t3_code__delegate_task', args: { role, mode: 'async' } } });
+  send('PreInvocation');
+  assert.deepEqual(send('PostToolUse', call('review', 'review')), {});
+  assert.deepEqual(send('Stop'), {});
+  appendFileSync(transcript, JSON.stringify({ type: 'user', entrypoint: 't3-code', promptSource: 'sdk',
+    message: { role: 'user', content: '[T3 Code: the reviewer finished, not the user.]\n\nOne finding.' } }) + '\n');
+  const wake = send('PreInvocation');
+  assert.match(wake.injectSteps?.[0]?.systemMessage?.systemMessage ?? '', /Scope Checkpoint/);
+  assert.match(send('PreToolUse', call('fix', 'implementation')).reason ?? '', /Scope Checkpoint/);
+  assert.deepEqual(send('PreToolUse', call('retry', 'review')), { decision: 'allow' });
 });
 
 test('Antigravity transcript detects new USER_EXPLICIT USER_INPUT and ignores SYSTEM_MESSAGE', t => {

@@ -134,12 +134,47 @@ test('a reviewed clean diff cannot hide a source file replaced by a directory or
 test('delegate findings recorded by CLI satisfy the gate through small fixes and clear a prior block', async t => {
   const { cwd, send, nativeHome } = project(t); await send('UserPromptSubmit'); put(cwd, 'app.mjs', lines(80));
   const blocked = await send('Stop'); assert.match(blocked.reason, /--record-review.*--outcome/);
-  assert.equal(invokeReview(t, cwd, 'findings', 'gate', 'one', nativeHome).status, 0);
+  const recorded = invokeReview(t, cwd, 'findings', 'gate', 'one', nativeHome);
+  assert.equal(recorded.status, 0);
+  assert.equal(JSON.parse(recorded.stdout).outcome, 'findings');
+  assert.match(recorded.stderr, /\$receive-work-feedback.*Scope Checkpoint/);
   put(cwd, 'app.mjs', lines(85)); assert.deepEqual(await send('Stop'), {});
   assert.equal(get(cwd, projectDataPath(cwd, 'hook-events.jsonl')).trim().split('\n').map(JSON.parse).filter(row => row.hook === 'reviewGate').at(-1).status, 'below-threshold');
   put(cwd, 'app.mjs', lines(120));
   await send('UserPromptSubmit', { turn_id: 'next' }); put(cwd, 'app.mjs', lines(160));
   assert.equal((await send('Stop', { turn_id: 'next' })).decision, 'block');
+});
+
+test('recorded findings share the delegated round and a verified pass resets the streak', async t => {
+  const { cwd, send, review } = project(t);
+  await send('UserPromptSubmit'); put(cwd, 'app.mjs', lines(41));
+  const launch = id => send('PostToolUse', { tool_name: 'mcp__t3_code__delegate_task', tool_input: { role: 'review', mode: 'async' }, tool_use_id: id });
+  const edit = () => send('PreToolUse', { tool_name: 'Edit', tool_input: { file_path: 'app.mjs' } });
+  const feedback = { applies: true, on: 'Review found a defect.', action: 'Confirmed the defect.' };
+  await launch('first');
+  await review('findings');
+  assert.match((await edit()).hookSpecificOutput?.permissionDecisionReason ?? '', /Scope Checkpoint/);
+  await recordTurn(cwd, 'gate', 'one', { feedback });
+  const roundTwo = await launch('second');
+  assert.match(roundTwo.hookSpecificOutput?.additionalContext ?? '', /#2/);
+  await review('passed');
+  assert.deepEqual(await edit(), {});
+  const restarted = (await launch('third')).hookSpecificOutput?.additionalContext ?? '';
+  assert.match(restarted, /Scope Checkpoint/);
+  assert.doesNotMatch(restarted, /#\d+/);
+});
+
+test('worktree review records contribute to a new session and an unscoped pass clears its pending gate', async t => {
+  const { cwd, send, nativeHome } = project(t);
+  put(cwd, 'app.mjs', lines(41));
+  for (const outcome of ['findings', 'findings']) {
+    await recordReview(cwd, 'HEAD', outcome, { evidence: reviewFixture(t, cwd, outcome, 'HEAD', nativeHome), codexHome: nativeHome });
+  }
+  await send('UserPromptSubmit');
+  const launch = await send('PostToolUse', { tool_name: 'mcp__t3_code__delegate_task', tool_input: { role: 'review' }, tool_use_id: 'next-review' });
+  assert.match(launch.hookSpecificOutput?.additionalContext ?? '', /#3/);
+  await recordReview(cwd, 'HEAD', 'passed', { evidence: reviewFixture(t, cwd, 'passed', 'HEAD', nativeHome), codexHome: nativeHome });
+  assert.deepEqual(await send('PreToolUse', { tool_name: 'Edit', tool_input: { file_path: 'app.mjs' } }), {});
 });
 
 test('a review assertion with no review evidence cannot clear a blocked Stop', async t => {

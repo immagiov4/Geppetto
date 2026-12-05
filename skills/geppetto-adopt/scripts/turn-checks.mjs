@@ -3,7 +3,8 @@ import { readFileSync } from 'node:fs';
 export const defaultTurnChecks = JSON.parse(readFileSync(new URL('./turn-checks.json', import.meta.url), 'utf8'));
 const legacyRearmTools = new Map([
   ['^(Bash|exec_command|shell_command|shell)$', '^(Bash|exec_command|shell_command|shell|run_command)$'],
-  ['^(wait_agent|Task|Agent|task_result)$', '^(wait_agent|Task|Agent|task_result|invoke_subagent)$'],
+  ['^(wait_agent|Task|Agent|task_result)$', '^(wait_agent|Task|Agent|task_result|invoke_subagent|task_status|t3_thread_read)$'],
+  ['^(wait_agent|Task|Agent|task_result|invoke_subagent)$', '^(wait_agent|Task|Agent|task_result|invoke_subagent|task_status|t3_thread_read)$'],
 ]);
 const upgradeRearm = rules => Array.isArray(rules)
   ? rules.map(rule => rule && typeof rule.tool === 'string' && legacyRearmTools.has(rule.tool)
@@ -28,6 +29,10 @@ export const decisionFields = id => ({ requirements: ['changes', 'what'], feedba
 export const userTurnDecision = row => row?.decisions?.[0]?.decision ?? row;
 export const toolName = event => typeof event.tool_name === 'string' ? event.tool_name.split(/[.:/]/).at(-1) : '';
 export const toolCommand = event => typeof event.tool_input === 'string' ? event.tool_input : event.tool_input?.command ?? event.tool_input?.cmd ?? event.tool_input?.CommandLine ?? '';
+export const delegationTool = event => toolName(event).replace(/^mcp__.+__/, '');
+export const reviewDispatch = event => delegationTool(event) === 'delegate_task' && event.tool_input?.role === 'review';
+export const modifyingDelegation = event => delegationTool(event) === 'delegate_task' &&
+  [undefined, 'implementation', 'review'].includes(event.tool_input?.role);
 const nativeFileWriter = /^(write|edit|multiedit|apply_patch|(?:mcp__\w+__)?(?:write_file|write_text_file|append_file|edit_file|patch_file|create_file|delete_file|move_file))$/i;
 const shellTool = /^(bash|exec_command|shell_command|shell|run_command)$/i;
 const fileCommands = /^(?:set-content|add-content|clear-content|out-file|new-item|remove-item|move-item|copy-item|rename-item|rm|rmdir|mkdir|mv|cp|touch|tee|truncate|del|erase|ren)$/i;
@@ -66,11 +71,12 @@ function writesFromShell(command) {
   }
   return false;
 }
-export const reviewResult = (event, policy) => commandSegments(toolCommand(event)).some(command => {
+export const reviewResult = (event, policy) => reviewDispatch(event) || commandSegments(toolCommand(event)).some(command => {
   const { executable, positional, flags } = commandArgs(command);
   if (words(command).some(token => ['--help', '-h'].includes(token))) return false;
   return policy.rearmOn.some(rule => {
-    if (!new RegExp(rule.tool).test(toolName(event))) return false;
+    const name = delegationTool(event);
+    if (!new RegExp(rule.tool).test(['task_status', 't3_thread_read'].includes(name) ? name : toolName(event))) return false;
     if (!rule.gh && !rule.script) return !rule.command || new RegExp(rule.command).test(command);
     if (rule.script) return /^(python(?:3)?|py)$/.test(executable) && !flags.has('-c') && !flags.has('-m') && new RegExp(rule.script).test(positional[0] ?? '');
     const subcommand = rule.gh.split(' ');
