@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.35.5
+
+- The SessionStart memory context tells the agent that this is its memory, that pages which may apply to the task are read before other work, global buckets included, and that saving tokens or context never means skipping them. The project instruction template says the same next to "Context is a budget".
+
 ## 0.35.4
 
 - Review runner: pass the approval policy as `-c approval_policy="never"`. codex-cli 0.174.0 ignored the top-level `-a never` for `exec`, so every review stopped with "Effective approval policy differs" after its first model call. The refusal now names the effective policy, and `tests/review-codex-live.py` checks the runner's exact command against the installed CLI.
