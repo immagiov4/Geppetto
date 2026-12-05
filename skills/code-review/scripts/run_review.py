@@ -1218,7 +1218,8 @@ def effective_context(thread_id, model, effort):
                 record = json.loads(line)
                 if record.get("type") == "turn_context":
                     payload = record["payload"]
-                    require(payload.get("approval_policy") == "never", "Effective approval policy differs")
+                    require(payload.get("approval_policy") == "never",
+                            f"Effective approval policy differs: {payload.get('approval_policy')!r} instead of 'never'")
                     contexts.append({"model": payload.get("model"),
                                      "effort": payload.get("effort", payload.get("reasoning_effort")),
                                      "sandbox": payload.get("sandbox_policy")})
@@ -1305,6 +1306,15 @@ def failure_message(error):
     return str(error) or type(error).__name__
 
 
+def codex_command(args, schema_path, response_path):
+    # codex-cli 0.174.0 ignores a top-level `-a never` for exec; the config key takes effect.
+    return [args.codex, "--no-daemon", "-c", 'approval_policy="never"',
+            "-c", 'windows.sandbox="unelevated"', "-c", f"review_model={json.dumps(args.model)}",
+            "-c", f"model_reasoning_effort={json.dumps(args.effort)}", "exec", "--ignore-user-config", "-m", args.model,
+            "--sandbox", "read-only", "--skip-git-repo-check", "--json",
+            "--output-schema", str(schema_path), "-o", str(response_path), "-"]
+
+
 def run_call(args, frozen, label, prompt, schema_path, metrics):
     seal = args.seal if hasattr(args, "seal") else material_seal(frozen)
     prompt += f"\nReview material SHA-256: {seal}\nReview stage: {label}\n"
@@ -1314,11 +1324,7 @@ def run_call(args, frozen, label, prompt, schema_path, metrics):
     prompt += f"\nBudget: up to {getattr(args, 'tool_budget', 24)} effective tool calls and {args.timeout_seconds:g} seconds per session. Tool count is an instructed limit.\n"
     (args.output / f"{label}.prompt.txt").write_bytes(prompt.encode("utf-8"))
     response_path = args.output / f"{label}.json"
-    command = [args.codex, "--no-daemon", "-a", "never",
-               "-c", 'windows.sandbox="unelevated"', "-c", f"review_model={json.dumps(args.model)}",
-               "-c", f"model_reasoning_effort={json.dumps(args.effort)}", "exec", "--ignore-user-config", "-m", args.model,
-               "--sandbox", "read-only", "--skip-git-repo-check", "--json",
-               "--output-schema", str(schema_path), "-o", str(response_path), "-"]
+    command = codex_command(args, schema_path, response_path)
     started = time.monotonic()
     record = {"stage": label, "requested_model": args.model, "requested_effort": args.effort,
               "started_at": time.time(), "status": "running",
@@ -2048,8 +2054,10 @@ def selfcheck():
             def __init__(self, command, **kwargs):
                 commands.append(command)
                 thread = f"session-{len(commands)}"
+                # codex-cli 0.174.0 ignores a top-level -a before exec; only the config key applies.
+                policy = "never" if 'approval_policy="never"' in command else "on-request"
                 context = {"type": "turn_context", "payload": {"model": model, "effort": "medium",
-                           "approval_policy": "never", "sandbox_policy": {"type": "read-only"}}}
+                           "approval_policy": policy, "sandbox_policy": {"type": "read-only"}}}
                 (sessions / f"{thread}.jsonl").write_text(json.dumps(context) + "\n", encoding="utf-8")
                 Path(command[command.index("-o") + 1]).write_text("{}", encoding="utf-8")
                 self.thread = thread

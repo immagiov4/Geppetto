@@ -51,7 +51,7 @@ The default model is `gpt-6.2-sol`. Use `--model <model>` to select the authoriz
 - `--strategy questions` runs question generation and investigation. `--strategy generic` runs two independent searches. Both run serially and use a separate confirmation session when candidates exist.
 - `--tool-budget` defaults to 16 instructed calls per session for lenses and 24 for the other strategies. `--timeout-seconds` enforces the process deadline for each session; size it generously (for example, 600–900 seconds, or higher on large diffs and `ultra`) so it catches stalled processes rather than aborting a nearly finished stage and discarding prior stage work.
 
-`--ignore-user-config` keeps overrides within the run and reuses existing authentication. `--sandbox read-only` and `-a never` regulate reviewer tools. Instructions restrict reads to the case; read-only protection prevents writes but permits external reads. The coordinator checks transcripts for actual scope.
+`--ignore-user-config` keeps overrides within the run and reuses existing authentication. `--sandbox read-only` and `-c approval_policy="never"` regulate reviewer tools; codex-cli 0.174.0 ignores a top-level `-a never` for `exec`. Instructions restrict reads to the case; read-only protection prevents writes but permits external reads. The coordinator checks transcripts for actual scope.
 
 ## Assess evidence
 
