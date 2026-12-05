@@ -3,6 +3,7 @@
 ## 0.35.5
 
 - The SessionStart memory context tells the agent that this is its memory, that pages which may apply to the task are read before other work, global buckets included, and that saving tokens or context never means skipping them. The project instruction template says the same next to "Context is a budget".
+- Code review is blind. The reviewer never receives earlier findings, fixes to confirm or suspected spots, and a requested focus names only a broad lens. A later review gets the updated diff and the same contract.
 
 ## 0.35.4
 
