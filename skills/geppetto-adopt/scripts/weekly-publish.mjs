@@ -53,7 +53,10 @@ export function deliveryCommand(program, args, cwd, timeout = deliveryCommandBud
   return result.stdout.trim();
 }
 
-async function reviewCandidate({ temporary, git, cwd, remote, proposal, result, runDeadline }) {
+/** The proposal, fixed before the trial, is the authoritative brief. The trial's own decision, reason and measurements stay out: they are the implementer's claims. */
+export const reviewContract = proposal => JSON.stringify(proposal, null, 2);
+
+async function reviewCandidate({ temporary, git, cwd, remote, proposal, runDeadline }) {
   const base = remote.base, head = git(['rev-parse', 'HEAD']);
   const review = resolve(temporary, 'review');
   for (const [side, rev] of [['before', base], ['after', head]]) {
@@ -64,7 +67,7 @@ async function reviewCandidate({ temporary, git, cwd, remote, proposal, result, 
   }
   const changed = git(['diff', '--name-only', '--no-renames', '-z', base, head]).split('\0').filter(Boolean);
   git(['diff', '--binary', '--no-ext-diff', `--output=${resolve(review, 'diff.patch')}`, base, head]);
-  await writeFile(resolve(review, 'contract.md'), JSON.stringify({ ...proposal, trial: result }, null, 2));
+  await writeFile(resolve(review, 'contract.md'), reviewContract(proposal));
   await atomicJson(resolve(review, 'manifest.json'), { base, head, changed_files: changed });
   const evidence = resolve(temporary, 'review-output');
   const runner = fileURLToPath(new URL('../../code-review/scripts/run_review.py', import.meta.url));

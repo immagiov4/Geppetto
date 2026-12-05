@@ -54,7 +54,7 @@ export async function nativeMemoryEvent(event, { home = userHome() } = {}) {
 async function sessionContext(memory) {
   const catalog = await memoryCatalog(memory);
   const global = catalog.filter(bucket => bucket.scope === 'global'); const project = catalog.filter(bucket => bucket.scope !== 'global');
-  const parts = [`Memories live here: ${memory.localPath} (${memory.repo}). Read and update them through $geppetto-memory.`, 'Global buckets:', ...global.map(bucket => `${bucket.name} — ${bucket.description}`), 'Project buckets:', ...project.map(bucket => `${bucket.name} — ${bucket.description}`)];
+  const parts = [`Memories live here: ${memory.localPath} (${memory.repo}). This is your memory: read and update it through $geppetto-memory. Before other work, read the indexes and pages that may apply to the task, global buckets included. Saving tokens or context never means skipping these reads: pages are short and may hold the maintainer's preferences and decisions for this task; judge their applicability as $geppetto-memory describes.`, 'Global buckets:', ...global.map(bucket => `${bucket.name} — ${bucket.description}`), 'Project buckets:', ...project.map(bucket => `${bucket.name} — ${bucket.description}`)];
   for (const bucket of memory.buckets) {
     let index;
     try { index = await memoryIndex(memory, bucket); }

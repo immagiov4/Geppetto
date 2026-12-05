@@ -4,7 +4,7 @@ import { resolve } from 'node:path';
 import { test } from 'node:test';
 import { fixture, get, git, put } from './helpers.mjs';
 import { executeWeeklyProposal } from '../skills/geppetto-adopt/scripts/weekly-executor.mjs';
-import { resumeWeeklyDelivery } from '../skills/geppetto-adopt/scripts/weekly-publish.mjs';
+import { resumeWeeklyDelivery, reviewContract } from '../skills/geppetto-adopt/scripts/weekly-publish.mjs';
 import { saveWeeklyDecision, verifyWeeklyShell, weeklyShell, weeklyTree } from '../skills/geppetto-adopt/scripts/weekly-trial.mjs';
 
 const proposal = { title: 'Reuse test setup', kind: 'experiment', benefit: 'time', minimumImprovement: 10, estimatedMs: 2000, marginMs: 20_000 };
@@ -197,4 +197,9 @@ test('a Windows trial executes from the checkout through the native sandbox', as
   assert.ok(Buffer.from(call.args.at(-1), 'base64').toString('utf16le').includes('try {\n' + command + '\n'));
   assert.deepEqual(JSON.parse(get(cwd, proof)).map(({ exit, tree }) => [exit, tree]),
     [[0, weeklyTree(cwd, proof + '.index')]]);
+});
+
+test('the release review contract is the proposal, never the trial outcome', () => {
+  const full = { ...proposal, evidence: 'Setup repeats per file.', procedure: 'Share one setup.', decisionRule: 'Adopt if setup drops by 10 ms and the suite keeps passing.' };
+  assert.deepEqual(JSON.parse(reviewContract(full)), full);
 });

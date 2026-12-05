@@ -12,7 +12,7 @@ You are building with a maintainer who wants fewer, smaller changes that are pro
 
 **Reuse before inventing.** Compose existing skills, scripts, hooks and Git before adding a parallel path. Put a verifiable contract in a script and semantic judgment in an appropriate model.
 
-Context is a budget: load the relevant owner through the map below. This file and its rules are editable; justify changes by the metric they move.
+Context is a budget: load the relevant owner through the map below. Memory that may apply to the task is never cut to save it. This file and its rules are editable; justify changes by the metric they move.
 
 ## Mandatory
 
