@@ -23,7 +23,7 @@ import { memorySettings } from './memory-config.mjs';
 import { memoryCatalog } from './memory-index.mjs';
 import { nativeMemoryEvent, handleMemoryEvent } from './memory-hook.mjs';
 import { placeholderReason } from './gate-sections.mjs';
-import { turnPolicy, decisionFields, toolCommand, nativeFileTool, modifyingTool, modifyingDelegation, reviewDispatch, reviewResult, commandArgs, userTurnDecision } from './turn-checks.mjs';
+import { turnPolicy, decisionFields, toolCommand, nativeFileTool, implementationDelegate, modifyingTool, reviewDispatch, reviewResult, commandArgs, userTurnDecision } from './turn-checks.mjs';
 import { beginReviewFeedback, checkpointHint, checkpoints, confirmReviewFeedback, feedbackReminder, logReviewFeedback, matchesReviewRead, pendingReviewFeedback, readReviewFeedback, requestReviewFeedback, resetReviewFeedback, resolveReviewFeedback, reviewToolFailed } from './review-feedback.mjs';
 import { isAntigravityEvent, normalizeAntigravityEvent, handleAntigravityEvent } from './antigravity.mjs';
 function sectionFeedback(body, cwd, runCommand) {
@@ -206,11 +206,21 @@ async function sessionStart(event, options) {
   const policy = turnPolicy(await jsonFile(resolve(root, '.geppetto/config.json'), {})); if (!policy.checks.length) return memory;
   await ignoreLocalFiles(root, ['/hook-state/']); await mkdir(resolve(root, '.geppetto/hook-state'), { recursive: true });
   if (!await claimFile(`${turnStatePath(root, event.session_id)}.startup`)) return memory;
-  const schema = Object.fromEntries(policy.checks.map(({ id }) => [id, { [decisionFields(id)[0]]: false }])); const text = `Before the first repository file edit after each user message, record decisions from the project root: ${recordCommand(event.session_id)} (active turn resolved automatically; --record-turn - reads JSON stdin). Edit-free turns need no record unless frustration applies. Close frustration in this turn: edit the owning rule, then use --record-turn with {"learning":{"outcome":"lesson","path":"AGENTS.md","reason":"<concrete prevention>"}}. Other outcomes: covered with existing rule path, one-off with reason, blocked with inaccessible owner path/reason and key. Installed plugin owners belong in the project instruction file instead. Plain steering needs no outcome.\nMinimal schema: ${JSON.stringify(schema)}.\n${policy.checks.map(({ id, question, skill }) => `${id}: ${question} If true, apply $${skill}; supply meaningful one-line ${decisionFields(id).slice(1).join(' and ')}.`).join('\n')}\n${foundationReminder} Judge incoming work before editing. Review and tool results preserve the current turn decision. Set optional userCorrection to true only if this user message corrects the preceding work, false otherwise; this calibrates audit without text heuristics. For a pure continuation use {"continuation":true}. A new user message still needs evaluation. Review is filled by the gate.`;
+  const schema = Object.fromEntries(policy.checks.map(({ id }) => [id, { [decisionFields(id)[0]]: false }]));
+  const text = `Before the first repository edit or implementation delegation after each user message, record decisions from the project root: ${recordCommand(event.session_id)} (active turn resolved automatically; --record-turn - reads JSON stdin). Read-only turns need no record unless frustration applies. Close frustration in this turn: edit the owning rule, then use --record-turn with {"learning":{"outcome":"lesson","path":"AGENTS.md","reason":"<concrete prevention>"}}. Other outcomes: covered with existing rule path, one-off with reason, blocked with inaccessible owner path/reason and key. Installed plugin owners belong in the project instruction file instead. Plain steering needs no outcome.
+Minimal schema: ${JSON.stringify(schema)}.
+${policy.checks.map(turnCheckPrompt).join('\n')}
+${foundationReminder} Review and tool results preserve the current turn decision. Set optional userCorrection to true only if this user message corrects the preceding work, false otherwise; this calibrates audit without text heuristics. For a pure continuation use {"continuation":true}. A new user message still needs evaluation. Review is filled by the gate.`;
   try { await logHookEvent(root, { hook: 'turnContext', status: 'injected', injectedBytes: Buffer.byteLength(text), modelCalls: 0 }, event); }
   catch (error) { await unlink(`${turnStatePath(root, event.session_id)}.startup`); throw error; }
   return { hookSpecificOutput: { hookEventName: 'SessionStart', additionalContext: [memory.hookSpecificOutput?.additionalContext, text].filter(Boolean).join('\n') } }; }
 const foundationReminder = 'Resolve foundations.documentation for documentation design and foundations.observability for new or changed behaviour through $geppetto-spec. For every new or changed foundation, apply $geppetto-spec and set requirements.foundation to pending until the user decision is recorded. Then supply its foundations.<key> or project-relative Markdown decision record in an adr/ directory. For substantial work with no foundation, set requirements.foundation to false. For behaviour changes, name the affected metrics and expected budgets.';
+function turnCheckPrompt({ id, question, skill }) {
+  const screening = id === 'requirements'
+    ? ' Run the semantic screen through Step 0 ($requirements-blast-radius) when project or user settings enable source sharing, or for an unconfigured verified public GitHub origin with a key. Attach the current session, turn, worktree and HEAD receipt as requirements.screenRun. If explicit source sharing requires a missing key or scoring reports a credential failure, stop and ask how to restore credentials or get authorization to skip.'
+    : '';
+  return `${id}: ${question} If true, open and follow $${skill} before recording. Supply meaningful one-line ${decisionFields(id).slice(1).join(' and ')}.${screening}`;
+}
 function recordCommand(session, turn, executable = 'node', powerShell = false) {
   const normalize = path => process.platform === 'win32' ? path.replaceAll('\\', '/') : path;
   const script = normalize(fileURLToPath(import.meta.url));
@@ -293,7 +303,7 @@ export async function recordTurn(root, session, turn, input) { return withTurnLo
       await screenRunMismatch(root, requirements.screenRun, session, turn, state.turnStartedAt ?? 0);
     if (mismatch) {
       if (mismatch === screenCredentialsMismatch) await claimFile(credentialsBlockPath(path, state));
-      throw new UsageError(`requirements.screenRun: ${mismatch}. Use the matching receipt, or run the semantic screen through requirements-blast-radius with the current --session and --turn.`);
+      throw new UsageError(`requirements.screenRun: ${mismatch}. Use the matching receipt, or run the semantic screen from geppetto-spec Step 0 through requirements-blast-radius with the current --session and --turn.`);
     }
   }
   const foundation = requirements?.foundation;
@@ -460,8 +470,10 @@ async function editingEvent(root, state, statePath, event, policy) {
     return { hookSpecificOutput: { hookEventName: 'PostToolUse', additionalContext } };
   }
   const modifying = modifyingTool(event);
-  if (!modifying && !modifyingDelegation(event)) return {};
-  const targets = modifying ? await writeTargets(root, event) : [];
+  if (!modifying && !reviewDispatch(event)) return {};
+  const delegated = implementationDelegate(event);
+  const operation = delegated ? { operation: 'delegate' } : {};
+  const targets = modifying && !delegated ? await writeTargets(root, event) : [];
   const localTargets = targets.filter(target => contained(root, target));
   if (targets.length && !localTargets.length) return {};
   if (checkReviewFeedback) {
@@ -477,7 +489,7 @@ async function editingEvent(root, state, statePath, event, policy) {
   const foundation = staged?.userEpoch === state.userEpoch ? staged?.value?.requirements?.foundation : undefined;
   const scope = pendingScope(foundation);
   if (foundation && (!scope || !targets.length || localTargets.some(path => scope.some(glob => matchesGlob(relative(root, path).replaceAll('\\', '/'), glob)))) && !await recordedFoundation(root, foundation)) {
-    await logHookEvent(root, { hook: 'turnGate', status: 'block', disposition: 'denied', checks: ['requirements'] }, event);
+    await logHookEvent(root, { hook: 'turnGate', status: 'block', disposition: 'denied', checks: ['requirements'], ...operation }, event);
     return { hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: `Resolve the foundation with the user through $geppetto-spec. Use the Turn record reference to supply the complete ADR, then record it with ${recordCommand(event.session_id, state.turn)}.` } };
   }
   const needsDecision = policy.checks.length && !hasTurnDecision(staged, state);
@@ -485,16 +497,18 @@ async function editingEvent(root, state, statePath, event, policy) {
   const strict = credentialsBlocked || event.harness === 'codex' || event.harness === 'antigravity';
   const override = strict && overrideFor(state, 'edit');
   const first = needsDecision && !override && await claimFile(`${path}.${state.epoch}.requested`, new Date().toISOString());
-  if (needsDecision && !override && (first || strict)) {
+  const repeatBlock = credentialsBlocked || (strict && !delegated);
+  if (needsDecision && !override && (first || repeatBlock)) {
     const needed = !staged || state.epoch === 'initial' || state.epoch === state.userEpoch ? policy.checks : policy.checks.filter(check => check.id === 'feedback');
     await logHookEvent(root, { hook: 'turnGate', status: 'block', disposition: 'denied', retry: !first,
-      checks: needed.map(check => check.id), ...(credentialsBlocked && { reason: 'credentials' }) }, event);
-    return { hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: `${credentialsBlocked ? 'Semantic screening is blocked by OpenRouter credentials. Fix the key or ask the user to authorize skipping. ' : ''}${foundationReminder} Before editing, record ${needed.map(check => check.id).join(', ')} with ${recordCommand(event.session_id, state.turn)} from the project root. ${needed.map(({ id, question, skill }) => `${id}: ${question} Apply $${skill} if true; fields: ${decisionFields(id).join(', ')}.`).join(' ')} ${strict ? `To record an explicit override, run ${overrideCommand(event, state, 'edit')} with the real reason. ` : ''}Use the SessionStart schema or Turn record in "${fileURLToPath(new URL('../assets/templates/hooks/README.md', import.meta.url))}".` } };   }
+      checks: needed.map(check => check.id), ...operation, ...(credentialsBlocked && { reason: 'credentials' }) }, event);
+    return { hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: `${credentialsBlocked ? 'Semantic screening is blocked by OpenRouter credentials. Fix the key or ask the user to authorize skipping. ' : ''}${foundationReminder} Before ${delegated ? 'delegating implementation' : 'editing'}, record ${needed.map(check => check.id).join(', ')} with ${recordCommand(event.session_id, state.turn)} from the project root. ${needed.map(turnCheckPrompt).join(' ')} ${repeatBlock ? `To record an explicit override, run ${overrideCommand(event, state, 'edit')} with the real reason. ` : ''}Use the SessionStart schema or Turn record in "${fileURLToPath(new URL('../assets/templates/hooks/README.md', import.meta.url))}".` } };   }
   if (policy.checks.length) {
     const disposition = override ? 'override' : needsDecision ? 'unchecked' : 'decision';
-    await logHookEvent(root, { hook: 'turnGate', status: 'allow', disposition }, event);
+    await logHookEvent(root, { hook: 'turnGate', status: 'allow', disposition, ...operation }, event);
   }
-  await claimFile(`${path}.edited`); return {};
+  if (!delegated) await claimFile(`${path}.edited`);
+  return {};
 }
 const nativeReviewHome = () => process.env.CODEX_HOME || resolve(userHome(), '.codex');
 const reviewPolicy = async root => ({ ...reviewGateDefaults, ...(await jsonFile(resolve(root, '.geppetto/config.json'), {})).hooks?.reviewGate });

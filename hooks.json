@@ -16,7 +16,7 @@
     ],
     "PreToolUse": [
       {
-        "matcher": "edit_file|write_file|delegate_task",
+        "matcher": "edit_file|write_file|(?:^|[.:/]|__)delegate_task$",
         "hooks": [
           {
             "type": "command",
