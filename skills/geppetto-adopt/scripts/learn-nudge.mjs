@@ -5,7 +5,7 @@ import { appendFile, mkdir, readFile, unlink } from 'node:fs/promises';
 import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createHash, randomUUID } from 'node:crypto';
-import { exists, jsonFile, ignoreLocalFiles, learnNudgeDefaults, projectRoot, claimFile } from './common.mjs';
+import { atomicJson, exists, jsonFile, ignoreLocalFiles, learnNudgeDefaults, projectRoot, claimFile } from './common.mjs';
 import { logHookEvent } from './hook-events.mjs';
 import { eligibleSignals, learningPolicy, localRecords } from './signal.mjs';
 export const learningFields = ['outcome', 'path', 'reason', 'key'];
@@ -81,13 +81,37 @@ export async function learningEvent(event, now, { runCommand } = {}) {
       ? Math.min(earliestCall.at, records[lastPrompt].at)
       : earliestCall.at)
     : null;
-  const elapsedMs = startAt !== null ? now() - startAt : 0; const qualified = config.enabled && (unique.length >= config.minToolCalls || elapsedMs >= config.minDurationMs); const signals = projectConfig.hooks?.signalLearning?.enabled !== false && (await eligibleSignals(root)).length > 0;
-  const assessed = kind === 'PostToolUse' && config.enabled && !active.messageError && decision?.epoch === active.epoch && decision?.userEpoch === active.userEpoch && (decision?.userDecisionIndex ?? 0) === (active.userDecisionIndex ?? 0) && (decision?.value.feedback?.applies === true || decision?.value.frustration?.applies === true);
-  if (!qualified && !signals && !assessed) return metricOnly(); const turn = messageTurn || unique[0]?.turn || records[lastPrompt]?.id || unique[0]?.id || 'signals'; const keys = (await eligibleSignals(root)).map(row => row.key); const turnHash = createHash('sha256').update(turn + JSON.stringify(keys)).digest('hex'); const fired = resolve(state, `fired-${turnHash}`);
+  const elapsedMs = startAt !== null ? now() - startAt : 0;
+  const qualified = config.enabled && (unique.length >= config.minToolCalls || elapsedMs >= config.minDurationMs);
+  const current = config.enabled && decision && !active.messageError && decision.epoch === active.epoch &&
+    decision.userEpoch === active.userEpoch && (decision.userDecisionIndex ?? 0) === (active.userDecisionIndex ?? 0);
+  const correction = current && (decision.value.userCorrection === true || decision.value.frustration?.applies === true);
+  const assessed = correction || current && decision.value.feedback?.applies === true;
+  const offersSignals = projectConfig.hooks?.signalLearning?.enabled !== false;
+  if (!qualified && !assessed && (!offersSignals || !(await eligibleSignals(root)).length)) return metricOnly();
+  const turn = messageTurn || unique[0]?.turn || records[lastPrompt]?.id || unique[0]?.id || 'signals';
+  const lastNudge = resolve(state, 'last-nudge.json');
   await mkdir(state, { recursive: true }); await ignoreLocalFiles(root, ['/hook-state/']);
-  if (!await claimFile(fired)) return metricOnly();
-  const entry = { hook: 'learnNudge', event: kind, session, turn, ts: new Date(now()).toISOString(), toolCalls: unique.length, elapsedMs, modelCalls: 0, costUsd: 0 };
-  try { await logHookEvent(root, entry, event); }
-  catch (error) { await unlink(fired); throw error; }
+  const keys = await withTurnLock(`${lastNudge}.lock`, async () => {
+    const open = (await eligibleSignals(root)).map(row => row.key);
+    if (!qualified && !assessed && (!offersSignals || !open.length)) return null;
+    const keySet = JSON.stringify(open);
+    const last = await jsonFile(lastNudge, null);
+    if (last?.keySet === keySet && !correction) return null;
+    const turnHash = createHash('sha256').update(turn + keySet).digest('hex');
+    const fired = resolve(state, `fired-${turnHash}`);
+    if (!await claimFile(fired)) return null;
+    const entry = { hook: 'learnNudge', event: kind, session, turn, ts: new Date(now()).toISOString(),
+      toolCalls: unique.length, elapsedMs, modelCalls: 0, costUsd: 0 };
+    try {
+      await logHookEvent(root, entry, event);
+      await atomicJson(lastNudge, { keySet }, { mode: 0o600 });
+    } catch (error) {
+      await unlink(fired);
+      throw error;
+    }
+    return open;
+  });
+  if (!keys) return metricOnly();
   const categories = learningPolicy(projectConfig).categories;
   return { hookSpecificOutput: { hookEventName: kind, additionalContext: `${reminder ? reminder + '\n' : ''}Use $geppetto-learn in this working turn. Close eligible signals with hook.mjs --record-turn and a learning object. Accepted fields: ${learningFields.map(field => 'learning.' + field).join(', ')}. Supply reason and set outcome to lesson with the changed owner path, covered with the existing rule path, one-off, or blocked with the inaccessible owner path. Supply key to close an offered signal or record blocked. Open keys: ${JSON.stringify(keys)}. Reuse one or open a short slug; record once per session with node "${fileURLToPath(new URL('./signal.mjs', import.meta.url)).replaceAll('\\', '/')}" "<lesson>" --key <key> --session ${JSON.stringify(event.session_id)}${event.turn_id || active.turn ? ` --turn ${JSON.stringify(event.turn_id || active.turn)}` : ''} --category <id>. Assign one primary category per episode in configured order: ${categories.map(row => row.id).join(' > ')}; secondary effects go in --attributes <json-object>. other requires --evidence. User feedback/frustration provenance comes from the turn record. Keep this check internal and continue the task.` } }; }

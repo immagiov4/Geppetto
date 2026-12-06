@@ -23,11 +23,11 @@ async function waitFor(probe) {
   assert.fail('Feedback worker did not report the expected event.');
 }
 
-function setup(t, harness = 'codex', extra = {}) {
+function setup(t, harness = 'codex', extra = {}, classifierSetting = { enabled: true }) {
   const cwd = fixture(t, { maxRetries: 10, retryDelay: 100 });
   const local = fixture(t, { maxRetries: 10, retryDelay: 100 });
   git(cwd, ['init', '-q']);
-  put(cwd, '.geppetto/config.json', { ...config(), hooks: { reviewGate: { enabled: false }, learnNudge: { enabled: false } } });
+  put(cwd, '.geppetto/config.json', { ...config(), hooks: { reviewGate: { enabled: false }, learnNudge: { enabled: false }, feedbackClassifier: classifierSetting ?? undefined } });
   git(cwd, ['add', '.']);
   const baseline = git(cwd, ['-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', 'commit', '-qm', 'baseline']);
   assert.equal(baseline.status, 0, baseline.stderr);
@@ -49,7 +49,7 @@ function setup(t, harness = 'codex', extra = {}) {
     + "  return Response.json({ model: 'liquid/d1.3-ultra-20261130', answers: { label: { type: 'choice', choice: label }, reason: { type: 'choice', choice: 'prior_omission' } }, usage: { cost: 0.00002 } });\n"
     + "};\n");
   const env = {
-    GEPPETTO_FEEDBACK_CLASSIFIER: '1', OPENROUTER_API_KEY: 'synthetic-only',
+    OPENROUTER_API_KEY: 'synthetic-only',
     NODE_OPTIONS: '--import=' + pathToFileURL(preload).href, TEST_FEEDBACK_REQUESTS: requests,
     TEST_FEEDBACK_RELEASE: resolve(local, 'release'), ...extra,
   };
@@ -120,11 +120,17 @@ test('Stop does not wait for a pending classifier or reuse its late verdict', as
   assert.equal(f.send('Stop', { stop_hook_active: true }).decision, undefined);
 });
 
-test('missing permission, key, timeout and invalid responses never block', async t => {
-  const off = setup(t, 'codex', { GEPPETTO_FEEDBACK_CLASSIFIER: '' });
-  off.send('UserPromptSubmit', { prompt: correction });
-  assert.equal(off.send('Stop').decision, undefined);
-  assert.equal(existsSync(off.requests), false);
+test('the legacy environment flag alone cannot activate the classifier', t => {
+  for (const setting of [null, { enabled: false }]) {
+    const off = setup(t, 'codex', { GEPPETTO_FEEDBACK_CLASSIFIER: '1', OPENROUTER_API_KEY: '' }, setting);
+    off.send('UserPromptSubmit', { prompt: correction });
+    assert.equal(off.send('Stop').decision, undefined);
+    assert.equal(existsSync(off.requests), false);
+    assert.ok(!off.journal().some(event => event.hook === 'feedbackClassifier' || event.hook === 'feedbackStop'));
+  }
+});
+
+test('missing key, timeout and invalid responses never block', async t => {
   const noKey = setup(t, 'codex', { OPENROUTER_API_KEY: '' });
   noKey.send('UserPromptSubmit', { prompt: correction });
   assert.equal(noKey.send('Stop').decision, undefined);
@@ -165,7 +171,7 @@ test('Codex does not upload notifications or marked pasted content', async t => 
 
 test('Claude checks the review requirement before a classifier block', async t => {
   const f = setup(t, 'claude');
-  put(f.cwd, '.geppetto/config.json', { ...config(), hooks: { reviewGate: { enabled: true, threshold: 1 }, learnNudge: { enabled: false } } });
+  put(f.cwd, '.geppetto/config.json', { ...config(), hooks: { reviewGate: { enabled: true, threshold: 1 }, learnNudge: { enabled: false }, feedbackClassifier: { enabled: true } } });
   git(f.cwd, ['add', '.']);
   git(f.cwd, ['-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', 'commit', '-qm', 'enable review']);
   f.row(correction);

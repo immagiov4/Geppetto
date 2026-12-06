@@ -476,12 +476,16 @@ async function editingEvent(root, state, statePath, event, policy) {
   const targets = modifying && !delegated ? await writeTargets(root, event) : [];
   const localTargets = targets.filter(target => contained(root, target));
   if (targets.length && !localTargets.length) return {};
+  const needsDecision = policy.checks.length > 0 && !hasTurnDecision(staged, state);
+  const requested = `${path}.${state.epoch}.requested`;
   if (checkReviewFeedback) {
     const review = await readReviewFeedback(root, event.session_id, state.base);
     if (review?.epoch && await requestReviewFeedback(root, event.session_id, review)) {
+      if (modifying && needsDecision) await claimFile(requested, new Date().toISOString());
       await logReviewFeedback(root, event, 'feedback-block', review);
-      const schema = hasTurnDecision(staged, state) ? 'Record the feedback decision' : `Record ${policy.checks.map(check => check.id).join(', ')} in the turn decision`;
-      const permissionDecisionReason = `${feedbackReminder(review.round, review.awaitingRecord)} ${schema} with ${recordCommand(event.session_id, state.turn)}. For findings, set feedback.applies to true and supply on and action.`;
+      const schema = needsDecision ? `Record ${policy.checks.map(check => check.id).join(', ')} in the turn decision` : 'Record the feedback decision';
+      const checks = needsDecision ? ` ${policy.checks.map(turnCheckPrompt).join(' ')}` : '';
+      const permissionDecisionReason = `${feedbackReminder(review.round, review.awaitingRecord)} ${schema} with ${recordCommand(event.session_id, state.turn)}. For findings, set feedback.applies to true and supply on and action.${checks}`;
       return { hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason } };
     }
   }
@@ -492,11 +496,10 @@ async function editingEvent(root, state, statePath, event, policy) {
     await logHookEvent(root, { hook: 'turnGate', status: 'block', disposition: 'denied', checks: ['requirements'], ...operation }, event);
     return { hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: `Resolve the foundation with the user through $geppetto-spec. Use the Turn record reference to supply the complete ADR, then record it with ${recordCommand(event.session_id, state.turn)}.` } };
   }
-  const needsDecision = policy.checks.length && !hasTurnDecision(staged, state);
   const credentialsBlocked = needsDecision && await exists(credentialsBlockPath(path, state));
   const strict = credentialsBlocked || event.harness === 'codex' || event.harness === 'antigravity';
   const override = strict && overrideFor(state, 'edit');
-  const first = needsDecision && !override && await claimFile(`${path}.${state.epoch}.requested`, new Date().toISOString());
+  const first = needsDecision && !override && await claimFile(requested, new Date().toISOString());
   const repeatBlock = credentialsBlocked || (strict && !delegated);
   if (needsDecision && !override && (first || repeatBlock)) {
     const needed = !staged || state.epoch === 'initial' || state.epoch === state.userEpoch ? policy.checks : policy.checks.filter(check => check.id === 'feedback');
@@ -789,7 +792,9 @@ async function completionEvent(event, reviewArchive, home, checkMemory) {
   const hermes = event.harness === 'hermes';
   const root = await projectRoot(event.cwd ?? '.');
   if (!hermes && !await exists(resolve(root, '.geppetto/config.json'))) return {};
-  const policy = await reviewPolicy(root);
+  const turnConfig = await jsonFile(resolve(root, '.geppetto/config.json'), {});
+  const classifyFeedback = feedbackEnabled(event, turnConfig);
+  const policy = { ...reviewGateDefaults, ...turnConfig.hooks?.reviewGate };
   const gitProject = run('git', ['rev-parse', '--verify', 'HEAD'], { cwd: root }).status === 0;
   if (!gitProject && !hermes) return {};
   if (!Number.isSafeInteger(policy.threshold) || policy.threshold <= 0 || ![policy.docGlobs, policy.testGlobs].every(globs => Array.isArray(globs) && globs.every(glob => typeof glob === 'string'))) throw new UsageError('Invalid hooks.reviewGate threshold or globs.');
@@ -800,7 +805,7 @@ async function completionEvent(event, reviewArchive, home, checkMemory) {
   let state = currentState(await jsonFile(statePath, null)), fresh = false, resumedTurn = false, checkpoint, checkpointError;
   let previousFeedbackReply = state?.feedbackReply;
   const lateStop = kind === 'Stop' && state?.turn !== event.turn_id &&
-    (hermes || (state && event.turn_id && event.harness === 'codex' && feedbackEnabled(event)));
+    (hermes || (state && event.turn_id && event.harness === 'codex' && classifyFeedback));
   if (lateStop) {
     statePath = turnStatePath(root, event.session_id, event.turn_id);
     state = currentState(await readTurnState(root, event.session_id, event.turn_id));
@@ -838,8 +843,8 @@ async function completionEvent(event, reviewArchive, home, checkMemory) {
     await atomicJson(statePath, state);
   }
   if (event.transcript_path && state.transcript_path !== event.transcript_path) { state.transcript_path = resolve(event.cwd ?? root, event.transcript_path); await atomicJson(statePath, state); }
-  const turnConfig = await jsonFile(resolve(root, '.geppetto/config.json'), {}), decisionsPolicy = turnPolicy(turnConfig);
-  if (!hermes && (feedbackEnabled(event) || decisionsPolicy.checks.length || (state.transcript_path && (event.harness === 'antigravity' || turnConfig.hooks?.learnNudge?.enabled !== false)))) {
+  const decisionsPolicy = turnPolicy(turnConfig);
+  if (!hermes && (classifyFeedback || decisionsPolicy.checks.length || (state.transcript_path && (event.harness === 'antigravity' || turnConfig.hooks?.learnNudge?.enabled !== false)))) {
     try { if (checkpointError) throw checkpointError; checkpoint ??= await messageCheckpoint(state.transcript_path, state.promptCursor); }
     catch (error) {
       const reason = error.code ?? 'invalid-transcript';
@@ -850,7 +855,7 @@ async function completionEvent(event, reviewArchive, home, checkMemory) {
       }
     }
     if (checkpoint) {
-      const feedbackChanged = feedbackEnabled(event) && observeFeedback(state, checkpoint);
+      const feedbackChanged = classifyFeedback && observeFeedback(state, checkpoint);
       if (resumedTurn) await logHookEvent(root, { hook: 'turnGate', status: 'resumed', bytesRead: checkpoint.bytesRead, modelCalls: 0 }, event);
       if (checkpoint.userMessage && state.initialMessagePending) {
         state.initialMessagePending = false;
@@ -891,12 +896,12 @@ async function completionEvent(event, reviewArchive, home, checkMemory) {
     await resetReviewFeedback(root, event.session_id, state.base);
   }
   if (kind === 'UserPromptSubmit') {
-    await beginFeedback(root, statePath, state, event, checkpoint, previousFeedbackReply).catch(async () => {
+    if (classifyFeedback) await beginFeedback(root, statePath, state, event, checkpoint, previousFeedbackReply).catch(async () => {
       await logHookEvent(root, { hook: 'feedbackClassifier', status: 'failed', reason: 'setup-error', latencyMs: null, costUsd: null }, event).catch(() => {});
     });
     return hermes ? { turnChecks: hermesTurnPrompt(event, decisionsPolicy, state) } : {};
   }
-  const feedbackAtStop = staged => checkFeedback(root, statePath, state, event, staged,
+  const feedbackAtStop = staged => !classifyFeedback ? {} : checkFeedback(root, statePath, state, event, staged,
     overrideFor(state, 'stop'), recordCommand(event.session_id, state.turn)).catch(async () => {
       await logHookEvent(root, { hook: 'feedbackStop', status: 'error', reason: 'state-error' }, event).catch(() => {});
       return {};
@@ -916,7 +921,7 @@ async function completionEvent(event, reviewArchive, home, checkMemory) {
   if (policy.enabled === false) {
     const staged = currentDecision(await jsonFile(decisionPath(root, event.session_id, state.turn), null));
     const feedback = await feedbackAtStop(staged);
-    if (feedbackEnabled(event) && state.feedbackJob && !feedback.decision && !(await checkMemory()).decision) await persistTurn(root, state, event, { status: 'not-enforced' }, staged);
+    if (classifyFeedback && state.feedbackJob && !feedback.decision && !(await checkMemory()).decision) await persistTurn(root, state, event, { status: 'not-enforced' }, staged);
     return feedback;
   }
   const reviews = await localRecords(root, 'reviews', { currentWorktree: true });

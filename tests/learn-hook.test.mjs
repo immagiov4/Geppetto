@@ -7,7 +7,7 @@ import { createHash } from 'node:crypto';
 import { fixture, put, get, git, config, invoke } from './helpers.mjs';
 import { handleEvent } from '../skills/geppetto-adopt/scripts/hook.mjs';
 
-test('every long turn receives internal learning context after a tool and Stop stays silent', async t => {
+test('long turns share one reminder for an unchanged key set and Stop stays silent', async t => {
   const cwd = fixture(t); git(cwd, ['init', '-q']);
   put(cwd, '.geppetto/config.json', { ...config(), hooks: { learnNudge: { enabled: true, benchmark: null, minToolCalls: 2, minDurationMs: 1000 } } });
   const send = (name, session, now, extra = {}) => handleEvent({ hook_event_name: name, session_id: session, cwd, tool_name: 'Read', tool_input: { path: 'notes' }, ...extra }, { now: () => now });
@@ -30,7 +30,7 @@ test('every long turn receives internal learning context after a tool and Stop s
   assert.deepEqual(await send('PostToolUse', 'first', 750), {}, 'only duplicate reminders in this turn are suppressed');
   assert.deepEqual(await send('Stop', 'first', 800), {});
   await send('UserPromptSubmit', 'first', 900); await send('PreToolUse', 'first', 1000); await send('PreToolUse', 'first', 1100);
-  assert.ok((await send('PostToolUse', 'first', 1200)).hookSpecificOutput.additionalContext, 'a later long turn in the same session remains eligible');
+  assert.deepEqual(await send('PostToolUse', 'first', 1200), {}, 'a later long turn with the same keys stays silent');
   assert.deepEqual(await send('Stop', 'first', 1200), {});
   await send('UserPromptSubmit', 'second', 0); await send('PreToolUse', 'second', 5000);
   assert.deepEqual(await send('PostToolUse', 'second', 5500, { stop_hook_active: true }), {});
@@ -39,24 +39,25 @@ test('every long turn receives internal learning context after a tool and Stop s
   assert.deepEqual(await send('Stop', 'second', 7000), {});
   const logs = get(cwd, projectDataPath(cwd, 'hook-events.jsonl')).trim().split('\n').map(JSON.parse);
   const nudges = logs.filter(row => row.hook === 'learnNudge');
-  assert.equal(nudges.length, 3); assert.equal(nudges[0].toolCalls, 2); assert.equal(nudges[0].elapsedMs, 300); assert.equal(nudges[2].toolCalls, 1); assert.equal(nudges[2].elapsedMs, 1000);
-  assert.notEqual(nudges[0].turn, nudges[1].turn);
+  assert.equal(nudges.length, 2); assert.equal(nudges[0].toolCalls, 2); assert.equal(nudges[0].elapsedMs, 300); assert.equal(nudges[1].toolCalls, 1); assert.equal(nudges[1].elapsedMs, 1000);
+  assert.notEqual(nudges[0].session, nudges[1].session);
   assert.equal(nudges[0].hook, 'learnNudge'); assert.equal(nudges[0].modelCalls, 0); assert.equal(nudges[0].costUsd, 0);
   assert.equal(nudges[0].event, 'PostToolUse');
   assert.equal(git(cwd, ['check-ignore', '.geppetto/hook-events.jsonl']).status, 0);
 });
 
-test('native turn IDs remain eligible without prompt events and old session markers impose no limit', async t => {
+test('native turn IDs share the cap without prompt events and old session markers do not suppress the first reminder', async t => {
   const cwd = fixture(t); put(cwd, '.geppetto/config.json', { ...config(), hooks: { learnNudge: { minToolCalls: 1 } } });
   const session_id = 'legacy'; const sessionHash = createHash('sha256').update(session_id).digest('hex');
   put(cwd, `.geppetto/hook-state/${sessionHash}/fired`, '');
   for (const turn_id of ['first', 'second']) {
     const event = { cwd, session_id, turn_id, tool_use_id: `call-${turn_id}`, tool_name: 'Read', tool_input: {} };
     await handleEvent({ ...event, hook_event_name: 'PreToolUse' });
-    assert.ok((await handleEvent({ ...event, hook_event_name: 'PostToolUse' })).hookSpecificOutput.additionalContext);
+    const result = await handleEvent({ ...event, hook_event_name: 'PostToolUse' });
+    assert.equal(Boolean(result.hookSpecificOutput?.additionalContext), turn_id === 'first');
     assert.deepEqual(await handleEvent({ ...event, hook_event_name: 'PostToolUse' }), {});
   }
-  assert.deepEqual(get(cwd, projectDataPath(cwd, 'hook-events.jsonl')).trim().split('\n').map(line => JSON.parse(line).turn), ['first', 'second']);
+  assert.deepEqual(get(cwd, projectDataPath(cwd, 'hook-events.jsonl')).trim().split('\n').map(line => JSON.parse(line).turn), ['first']);
 });
 
 test('learning defaults remain enabled and parallel tool completions deliver only one internal reminder', async t => {
@@ -144,6 +145,7 @@ import { appendFile } from 'node:fs/promises';
 const userMessage = text => JSON.stringify({ type: 'response_item', payload: { role: 'user', content: [{ type: 'input_text', text }] } }) + '\n';
 const noFeedback = { requirements: { changes: false }, feedback: { applies: false }, frustration: { applies: false } };
 const positiveFeedback = { ...noFeedback, feedback: { applies: true, on: 'A draft was lost.', action: 'Preserve the latest draft.' } };
+const correction = { ...positiveFeedback, userCorrection: true };
 const positiveFrustration = { ...noFeedback, frustration: { applies: true, cause: 'Repeated loss of a draft.', prevention: 'Preserve the latest draft.' } };
 
 async function decisionFixture(t, learnNudge = {}, { cwd, session = 'decision' } = {}) {
@@ -171,7 +173,7 @@ test('current feedback and frustration trigger one reminder on tool completion, 
     assert.deepEqual(await send('PostToolUse'), {}); if (value.frustration.applies) await recordTurn(cwd, event.session_id, event.turn_id, { learning: { outcome: 'one-off', reason: 'This fixture checks reminder delivery only.' } }); assert.deepEqual(await send('Stop'), {});
   }
   const { cwd, event, send } = await decisionFixture(t, {}, { cwd: sharedProject });
-  await recordTurn(cwd, event.session_id, event.turn_id, positiveFeedback);
+  await recordTurn(cwd, event.session_id, event.turn_id, correction);
   assert.deepEqual(await send('Stop'), {}, 'tool-free Stop remains silent');
   await send('PreToolUse'); assert.deepEqual(await send('Stop'), {});
 });
@@ -187,11 +189,13 @@ test('ordinary, stale and foreign decisions stay silent; new prompt may remind a
   await recordTurn(cwd, event.session_id, event.turn_id, noFeedback); assert.deepEqual(await send('PostToolUse'), {});
   await appendFile(transcript, userMessage('Correction three')); await send('PreToolUse');
   await recordTurn(cwd, event.session_id, event.turn_id, positiveFeedback);
+  assert.deepEqual(await send('PostToolUse'), {}, 'feedback alone does not lift the session cap');
+  await recordTurn(cwd, event.session_id, event.turn_id, correction);
   assert.match((await send('PostToolUse')).hookSpecificOutput?.additionalContext ?? '', /\$geppetto-learn/);
   const child = { turn_id: 'child' }; await send('UserPromptSubmit', child);
   await recordTurn(cwd, event.session_id, 'child', noFeedback); await send('PreToolUse', child);
   assert.deepEqual(await send('PostToolUse', child), {}, 'parent decision cannot qualify child');
-  await recordTurn(cwd, event.session_id, 'child', positiveFeedback);
+  await recordTurn(cwd, event.session_id, 'child', positiveFrustration);
   assert.match((await send('PostToolUse', child)).hookSpecificOutput?.additionalContext ?? '', /\$geppetto-learn/);
   assert.deepEqual(await send('PostToolUse'), {}, 'returning parent keeps its own fired marker');
 });

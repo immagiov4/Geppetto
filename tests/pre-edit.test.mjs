@@ -290,7 +290,9 @@ test('async delegated review survives a wakeup and asks once across edits and de
   assert.deepEqual(await send('PreToolUse', t3Tool('task_status', { taskId: 'one' }, { turn_id: 'wake' })), {});
   assert.deepEqual(await send('PostToolUse', review), {}, 'replayed delivery stays quiet');
   const retry = t3Tool('delegate_task', { role: 'implementation' }, { turn_id: 'wake' });
-  assert.ok(denied(await send('PreToolUse', retry)));
+  const blocked = await send('PreToolUse', retry);
+  assert.ok(denied(blocked));
+  assert.match(blocked.hookSpecificOutput.permissionDecisionReason, /Scope Checkpoint.*\$geppetto-spec.*requirements\.screenRun/);
   assert.deepEqual(await send('PreToolUse', { ...retry, tool_input: {} }), {});
   assert.equal(record({ ...decision, feedback }, 'session', 'wake').status, 0, 'round one keeps the old schema');
   assert.deepEqual(await edit({ turn_id: 'wake' }), {});
