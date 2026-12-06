@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.36.0
+
+- Review results remind the agent to run the Scope Checkpoint. A delegated review or a recorded finding asks for one decision before a local edit, delegated fix or repeat review. Starting with round two, the feedback record names the chosen checkpoint. This aims to reduce repeat reviews of the same defects. It can add one pause per round and extra context, both visible in `hook-events.jsonl`.
+
 ## 0.35.5
 
 - The SessionStart memory context tells the agent that this is its memory, that pages which may apply to the task are read before other work, global buckets included, and that saving tokens or context never means skipping them. The project instruction template says the same next to "Context is a budget". Intended effect: agents read relevant memory before acting, even under token-saving requests; no test measures this yet. May worsen: about 320 more bytes of SessionStart context per session, visible as `injectedBytes` in `hook-events.jsonl`.

@@ -16,7 +16,7 @@ Source procedures live in `skills/`; root manifests expose the plugin. `install.
 | OS maintenance attachment and subscription CLI execution | `maintenance.mjs` |
 | Memory consolidation from revision scan to local fast-forward | `memory-maintenance.mjs`, `memory-scan.mjs`, `memory-ops.mjs`, `memory-runner.mjs` |
 | Machine health, repair evidence and session notices | `health.mjs`, `heal.mjs`, `local-lock.mjs` |
-| PR feedback, pre-edit decisions and completion review | `hook.mjs`, `turn-checks.mjs` |
+| PR feedback, pre-edit decisions and completion review | `hook.mjs`, `turn-checks.mjs`, `review-feedback.mjs` |
 | Hermes semantic turn entry and completion | `assets/templates/hooks/hermes/`, `hook.mjs` |
 | Antigravity hook contract adapter and context delivery | `antigravity.mjs` |
 | Learning activity and in-turn reminders | `learn-nudge.mjs` |

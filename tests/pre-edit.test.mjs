@@ -227,11 +227,105 @@ test('review results are observable once and preserve the current decision', asy
   assert.equal(feedbackObserved(cwd), false);
   assert.deepEqual(await edit(), {});
   const event = { tool_name: 'Bash', tool_input: { command: 'gh pr view --repo=o/r --comments=true 12; echo --help' }, tool_use_id: 'review-result' };
-  await send('PostToolUse', event); assert.deepEqual(await edit(), {});
-  await send('PostToolUse', event); assert.deepEqual(await edit(), {}); await send('Stop');
+  const context = (await send('PostToolUse', event)).hookSpecificOutput?.additionalContext;
+  assert.match(context ?? '', /\$receive-work-feedback.*Scope Checkpoint.*Architecture Stop/);
+  assert.deepEqual(await edit(), {});
+  assert.deepEqual(await send('PostToolUse', event), {});
+  assert.deepEqual(await edit(), {}); await send('Stop');
   assert.equal(rows()[0].decisions.length, 1);
   const events = get(cwd, projectDataPath(cwd, 'hook-events.jsonl')).trim().split('\n').map(JSON.parse);
-  assert.equal(events.filter(row => row.status === 'feedback-result').length, 1);
+  const results = events.filter(row => row.status === 'feedback-result');
+  assert.equal(results.length, 1);
+  assert.equal(results[0].injectedBytes, Buffer.byteLength(context));
+  assert.equal(results[0].modelCalls, 0);
+});
+
+const t3Tool = (name, tool_input, fields = {}) => ({ tool_name: `mcp__t3_code__${name}`, tool_input, ...fields });
+const launchReview = (id, fields = {}) => t3Tool('delegate_task', { role: 'review', mode: 'async', run_in_background: true }, {
+  tool_use_id: id, tool_response: { taskId: id, childThreadId: `child-${id}` }, ...fields,
+});
+const feedback = { applies: true, on: 'Review found a missing transition.', action: 'Confirmed the failed transition at its owner.' };
+
+test('async delegated review survives a wakeup and asks once across edits and delegated follow-ups', async t => {
+  const { cwd, send, edit, record } = project(t);
+  const transcript = resolve(fixture(t), 'transcript.jsonl');
+  put(cwd, transcript, JSON.stringify({ type: 'user', message: { role: 'user', content: 'Fix the hook' } }) + '\n');
+  await send('UserPromptSubmit', { transcript_path: transcript });
+  assert.equal(record(decision).status, 0);
+  const review = launchReview('one');
+  assert.deepEqual(await send('PreToolUse', review), {});
+  assert.match((await send('PostToolUse', review)).hookSpecificOutput?.additionalContext ?? '', /\$receive-work-feedback/);
+  put(cwd, transcript, get(cwd, transcript) + JSON.stringify({ type: 'user', entrypoint: 't3-code', promptSource: 'sdk',
+    message: { role: 'user', content: '[T3 Code: the reviewer finished, not the user.]\n\nOne finding.' } }) + '\n');
+  await send('UserPromptSubmit', { turn_id: 'wake', transcript_path: transcript });
+  assert.deepEqual(await send('PreToolUse', t3Tool('delegate_task', { role: 'research' }, { turn_id: 'wake' })), {});
+  assert.deepEqual(await send('PreToolUse', t3Tool('task_status', { taskId: 'one' }, { turn_id: 'wake' })), {});
+  assert.deepEqual(await send('PostToolUse', review), {}, 'replayed delivery stays quiet');
+  const retry = t3Tool('delegate_task', { role: 'implementation' }, { turn_id: 'wake' });
+  assert.ok(denied(await send('PreToolUse', retry)));
+  assert.deepEqual(await send('PreToolUse', { ...retry, tool_input: {} }), {});
+  assert.equal(record({ ...decision, feedback }, 'session', 'wake').status, 0, 'round one keeps the old schema');
+  assert.deepEqual(await edit({ turn_id: 'wake' }), {});
+});
+
+test('round two rejects a missing or invalid checkpoint and a genuine new unit resets the streak', async t => {
+  const { cwd, send, edit, record } = project(t);
+  await send('UserPromptSubmit'); assert.equal(record(decision).status, 0);
+  await send('PostToolUse', launchReview('one'));
+  assert.ok(denied(await send('PreToolUse', t3Tool('delegate_task', {}))));
+  assert.equal(record({ feedback }).status, 0);
+
+  const context = (await send('PostToolUse', launchReview('two'))).hookSpecificOutput?.additionalContext ?? '';
+  assert.match(context, /#2.*Scope Checkpoint.*Architecture Stop/);
+  const result = t3Tool('task_status', { taskId: 'two' }, { tool_use_id: 'result-two', tool_response: { workState: 'result_available', latestTerminalStatus: 'completed' } });
+  assert.match((await send('PostToolUse', result)).hookSpecificOutput?.additionalContext ?? '', /#2/);
+  const thread = t3Tool('t3_thread_read', { threadId: 'child-two' }, { tool_use_id: 'thread-two' });
+  assert.match((await send('PostToolUse', thread)).hookSpecificOutput?.additionalContext ?? '', /#2/);
+  const attempts = await Promise.all([edit(), send('PreToolUse', t3Tool('delegate_task', { role: 'review' }))]);
+  const block = attempts.filter(denied);
+  assert.equal(block.length, 1);
+  assert.match(block[0].hookSpecificOutput.permissionDecisionReason, /#2.*local.*contract-gap.*architecture-stop.*unsupported/);
+  assert.match(record({ feedback }).stderr, /feedback\.checkpoint/);
+  assert.equal(record({ feedback: { ...feedback, checkpoint: 'bogus' } }).status, 2);
+  assert.equal(record({ feedback: { ...feedback, checkpoint: 'architecture-stop' } }).status, 0);
+  assert.equal(record({ feedback }).status, 2, 'a later write cannot erase the required checkpoint');
+  assert.deepEqual(await edit(), {});
+  const events = get(cwd, projectDataPath(cwd, 'hook-events.jsonl')).trim().split('\n').map(JSON.parse);
+  assert.ok(events.some(row => row.round === 2 && row.escalated === true && row.checkpoint === 'architecture-stop' && row.injectedBytes === 0));
+  await send('UserPromptSubmit', { turn_id: 'next', prompt: 'Start a separate task' });
+  assert.equal(record(decision, 'session', 'next').status, 0);
+  const next = await send('PostToolUse', { ...launchReview('three'), turn_id: 'next' });
+  assert.match(next.hookSpecificOutput?.additionalContext ?? '', /Scope Checkpoint/);
+  assert.doesNotMatch(next.hookSpecificOutput.additionalContext, /#\d+/);
+});
+
+test('unrelated, failed and polling delegation calls do not start a review epoch', async t => {
+  const { send, edit, record } = project(t);
+  await send('UserPromptSubmit'); assert.equal(record(decision).status, 0);
+  for (const event of [t3Tool('delegate_task', { role: 'research' }),
+    launchReview('failed', { tool_error: 'Dispatch failed' }),
+    t3Tool('task_status', { taskId: 'unrelated' }, { tool_response: { workState: 'working' } }),
+    t3Tool('t3_thread_read', { threadId: 'unrelated' })]) {
+    assert.deepEqual(await send('PostToolUse', event), {});
+    assert.deepEqual(await edit(), {});
+  }
+});
+
+test('one tool result can deliver review, native memory and learning context together', async t => {
+  const bucketMemory = fixture(t);
+  const { cwd, send } = project(t, {
+    memory: { repo: bucketMemory, localPath: bucketMemory },
+    hooks: { learnNudge: { minToolCalls: 1 } },
+    turnChecks: { rearmOn: [{ tool: '^Write$' }] },
+  });
+  const memory = fixture(t);
+  put(cwd, '.claude/settings.json', { autoMemoryDirectory: memory });
+  const event = { tool_name: 'Write', tool_input: { file_path: resolve(memory, 'lesson.md') }, tool_use_id: 'context' };
+  await send('UserPromptSubmit');
+  await send('PreToolUse', event);
+  const result = await send('PostToolUse', event);
+  const context = result.hookSpecificOutput?.additionalContext ?? '';
+  assert.match(context, /\$receive-work-feedback[^\n]*\nYou saved to native memory\.[^\n]*\n.*\$geppetto-learn/);
 });
 test('custom result matching replaces defaults and preserves a continuation decision', async t => {
   const { cwd, send, edit, record } = project(t, { turnChecks: { rearmOn: [{ tool: '^Read$', command: '^review\\.json$' }] } });

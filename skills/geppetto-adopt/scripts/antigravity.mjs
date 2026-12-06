@@ -129,7 +129,7 @@ export async function handleAntigravityEvent(normalized, options, runCore) {
       const freshTurn = !agState || !agState.active || (!normalized.transcript_path && normalized.invocation_num === 0);
       const steering = !freshTurn && Boolean(checkpoint?.userMessage);
       if (freshTurn) {
-        await drainPendingContext(root, sessionId);
+        if (checkpoint?.userMessage || !(checkpoint?.notification || turnState?.notificationWake)) await drainPendingContext(root, sessionId);
         await runCore({ ...normalized, hook_event_name: 'UserPromptSubmit' }, options);
         const nextTurn = await readTurnState(root, sessionId);
         await writeSessionState(root, sessionId, {
