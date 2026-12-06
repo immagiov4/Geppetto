@@ -21,7 +21,7 @@ import { redact, localRecords, signalArchive, resolveSignals, redactValue, learn
 import { learningEvent, learningFields } from './learn-nudge.mjs';
 import { memorySettings } from './memory-config.mjs';
 import { memoryCatalog } from './memory-index.mjs';
-import { nativeMemoryEvent, handleMemoryEvent } from './memory-hook.mjs';
+import { nativeMemoryEvent, handleMemoryEvent, memorySyncGate } from './memory-hook.mjs';
 import { placeholderReason } from './gate-sections.mjs';
 import { turnPolicy, decisionFields, toolCommand, nativeFileTool, implementationDelegate, modifyingTool, reviewDispatch, reviewResult, commandArgs, userTurnDecision } from './turn-checks.mjs';
 import { beginReviewFeedback, checkpointHint, checkpoints, confirmReviewFeedback, feedbackReminder, logReviewFeedback, matchesReviewRead, pendingReviewFeedback, readReviewFeedback, requestReviewFeedback, resetReviewFeedback, resolveReviewFeedback, reviewToolFailed } from './review-feedback.mjs';
@@ -783,7 +783,7 @@ export async function recordReview(root, base, outcome, { session, turn, evidenc
   else await append();
   return record;
 }
-async function completionEvent(event, reviewArchive, home) {
+async function completionEvent(event, reviewArchive, home, checkMemory) {
   const kind = event.hook_event_name;
   if (process.env.GEPPETTO_LEARNING_CHILD === '1' || !event.session_id || !['UserPromptSubmit', 'PreToolUse', 'PostToolUse', 'Stop'].includes(kind)) return {};
   const hermes = event.harness === 'hermes';
@@ -916,7 +916,7 @@ async function completionEvent(event, reviewArchive, home) {
   if (policy.enabled === false) {
     const staged = currentDecision(await jsonFile(decisionPath(root, event.session_id, state.turn), null));
     const feedback = await feedbackAtStop(staged);
-    if (feedbackEnabled(event) && state.feedbackJob && !feedback.decision) await persistTurn(root, state, event, { status: 'not-enforced' }, staged);
+    if (feedbackEnabled(event) && state.feedbackJob && !feedback.decision && !(await checkMemory()).decision) await persistTurn(root, state, event, { status: 'not-enforced' }, staged);
     return feedback;
   }
   const reviews = await localRecords(root, 'reviews', { currentWorktree: true });
@@ -955,7 +955,7 @@ async function completionEvent(event, reviewArchive, home) {
   if (status === 'block' && !block) status = 'second-stop';
   await logHookEvent(root, { hook: 'reviewGate', status, disposition: block ? (first ? 'denied' : 'retry-denied') : status === 'second-stop' ? 'unresolved' : status, retry, lines, sinceReview, hash: current.hash }, event);
   const feedback = block ? {} : await feedbackAtStop(staged);
-  if (!block && !feedback.decision) await persistTurn(root, state, event, { status, lines, sinceReview, hash: current.hash }, staged);
+  if (!block && !feedback.decision && !(await checkMemory()).decision) await persistTurn(root, state, event, { status, lines, sinceReview, hash: current.hash }, staged);
   let review_blocked = false; try { review_blocked = !['reviewed', 'below-threshold', 'external-change'].includes(status) && (await readFile(blockPath, 'utf8')) === 'block'; } catch (error) { if (error.code !== 'ENOENT') throw error; }
   return { ...(block ? { decision: 'block', reason: [...reasons, ...(strict ? [`For an explicit override, run ${overrideCommand(event, state, 'stop')} with the real reason.`] : [])].join('\n') } : feedback), review_blocked }; }); }
 async function persistTurn(root, state, event, review, staged) {
@@ -1004,15 +1004,23 @@ async function dispatch(event, { runCommand = run, now = Date.now, home, codexHo
     const additionalContext = [result.hookSpecificOutput?.additionalContext, extra].filter(Boolean).join('\n');
     return { ...result, hookSpecificOutput: { ...result.hookSpecificOutput, hookEventName: 'SessionStart', additionalContext } };
   }
-  const { review_blocked, ...review } = await completionEvent(event, resolve(codexHome), home);
+  let memoryCheck;
+  const checkMemory = () => memoryCheck ??= memorySyncGate(event, { home, runCommand });
+  const { review_blocked, ...review } = await completionEvent(event, resolve(codexHome), home, checkMemory);
   if (!learningChild) {
     await logReads(event, { home });
     if (event.hook_event_name === 'Stop' && event.session_id && !event.stop_hook_active) await captureResources(event, { home, runCommand });
   }
   if (review.hookSpecificOutput?.permissionDecision === 'deny') return review;
-  const learning = review.decision === 'block' ? {} : await learningEvent({ ...event, review_blocked }, now, { runCommand }); const native = await nativeMemoryEvent(event, { home }); if (event.hook_event_name === 'UserPromptSubmit') return {};
+  const memorySync = await checkMemory();
+  if (event.hook_event_name === 'Stop' && memorySync.decision) {
+    return { ...memorySync, reason: [review.reason, memorySync.reason].filter(Boolean).join('\n\n') };
+  }
+  const learning = review.decision === 'block' ? {} : await learningEvent({ ...event, review_blocked }, now, { runCommand });
+  const native = await nativeMemoryEvent(event, { home });
+  if (event.hook_event_name === 'UserPromptSubmit') return {};
   if (event.hook_event_name === 'PostToolUse') {
-    const additionalContext = [review, native, learning].map(result => result.hookSpecificOutput?.additionalContext).filter(Boolean).join('\n');
+    const additionalContext = [review, memorySync, native, learning].map(result => result.hookSpecificOutput?.additionalContext).filter(Boolean).join('\n');
     return additionalContext ? { hookSpecificOutput: { hookEventName: 'PostToolUse', additionalContext } } : {};
   }
   if (event.hook_event_name === 'Stop') return review.decision ? review : learning;
