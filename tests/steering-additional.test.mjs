@@ -110,7 +110,7 @@ test('resuming a parent turn after a child preserves its human assessment', asyn
 });
 
 
-test('a qualifying user steering episode receives its own internal learning reminder', async t => {
+test('a recorded correction during steering receives one reminder with unchanged signal keys', async t => {
   for (const withNativeId of [true,false]) {
   const { cwd, transcript, event, submit }=setup(t);if(!withNativeId)delete event.turn_id;
   put(cwd,'.geppetto/config.json',{...config(),hooks:{signalLearning:{enabled:false},learnNudge:{enabled:true,minToolCalls:1,minDurationMs:100000}}});
@@ -119,7 +119,7 @@ test('a qualifying user steering episode receives its own internal learning remi
   await handleEvent({...read,hook_event_name:'PreToolUse',tool_use_id:'first'});
   assert.match((await handleEvent({...read,hook_event_name:'PostToolUse',tool_use_id:'first'})).hookSpecificOutput?.additionalContext??'',/geppetto-learn/);
   await appendFile(transcript,message('You changed an agreed behavior.'));await handleEvent({...read,hook_event_name:'PreToolUse',tool_use_id:'steering'});
-  await recordTurn(cwd,event.session_id,event.turn_id,{...decision,feedback:{applies:true,on:'Changed behavior.',action:'Restore the agreement.'}});
+  await recordTurn(cwd,event.session_id,event.turn_id,{...decision,userCorrection:true,feedback:{applies:true,on:'Changed behavior.',action:'Restore the agreement.'}});
   assert.match((await handleEvent({...read,hook_event_name:'PostToolUse',tool_use_id:'steering'})).hookSpecificOutput?.additionalContext??'',/geppetto-learn/);
   assert.deepEqual(await handleEvent({...read,hook_event_name:'PostToolUse',tool_use_id:'steering'}),{});
   }
