@@ -1,5 +1,5 @@
 import { rmSync, mkdirSync } from 'node:fs';
-import { resolve } from 'node:path';
+import { relative, resolve } from 'node:path';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { fixture, put, get, git, invoke, config } from './helpers.mjs';
@@ -124,6 +124,15 @@ test('a Git-ignored file cannot be the lesson owner', async t => {
   const first = await send('Stop'); assert.equal(first.decision, 'block'); assert.match(first.reason, /ignored by Git/);
 });
 
+function commitMemoryLesson(memory, path) {
+  const name = relative(memory, path);
+  const result = git(memory, ['add', '--', name]);
+  assert.equal(result.status, 0, result.stderr);
+  const commit = git(memory, ['-c', 'user.name=Test', '-c', 'user.email=test@example.invalid',
+    'commit', '-qm', 'Save the fixture lesson', '-m', 'Memory-Event: save', '--only', '--', name]);
+  assert.equal(commit.status, 0, commit.stderr);
+}
+
 test('a configured memory bucket can own a lesson and unchanged external owners still need evidence', async t => {
   const { cwd, record } = await setup(t);
   const memory = fixture(t);
@@ -141,6 +150,7 @@ test('a configured memory bucket can own a lesson and unchanged external owners 
   assert.equal(result.status, 0, result.stderr);
   assert.match((await send('Stop')).reason, /did not change/);
   put(memory, 'buckets/workflow/notes.md', 'Existing rule.\nCheck the actual saved file.\n');
+  commitMemoryLesson(memory, path);
   assert.notEqual((await send('Stop')).decision, 'block');
   assert.equal(record({ learning: { ...learning, outcome: 'covered', path: resolve(fixture(t), 'outside.md') } }).status, 2);
 });
@@ -163,7 +173,10 @@ test('lessons can use linked and global memory buckets and reject unrelated proj
     const learning = { outcome: 'lesson', path, reason: 'The memory bucket owns the shared procedure.' };
     const record = invoke('hook.mjs', ['--record-turn', JSON.stringify({ learning }), '--session', bucket, '--turn', 'turn'], { cwd });
     assert.equal(record.status, allowed ? 0 : 2, bucket + ': ' + record.stderr);
-    if (allowed) assert.deepEqual(await send('Stop'), {});
+    if (allowed) {
+      commitMemoryLesson(memory, path);
+      assert.deepEqual(await send('Stop'), {});
+    }
   }
 });
 
