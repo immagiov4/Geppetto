@@ -40,16 +40,16 @@ test('Antigravity root manifests and template follow native plugin and hook cont
     assert.equal(hooks.geppetto[flatEvent].length, 1);
   }
   assert.equal(Array.isArray(hooks.geppetto.PreToolUse), true, 'PreToolUse is a grouped matcher array');
-  assert.equal(hooks.geppetto.PreToolUse[0].matcher, 'edit_file|write_file');
-  assert.equal(new RegExp(hooks.geppetto.PreToolUse[0].matcher).test('edit_file'), true);
-  assert.equal(new RegExp(hooks.geppetto.PreToolUse[0].matcher).test('run_command'), false);
+  const preToolMatcher = new RegExp(hooks.geppetto.PreToolUse[0].matcher);
+  for (const tool of ['edit_file', 'write_file', 'delegate_task', 't3-code.delegate_task']) assert.match(tool, preToolMatcher);
+  assert.doesNotMatch('run_command', preToolMatcher);
   assert.equal(hooks.geppetto.PreToolUse[0].hooks.length, 1);
   assert.equal(Array.isArray(hooks.geppetto.PostToolUse), true, 'PostToolUse is a grouped matcher array');
   assert.equal(hooks.geppetto.PostToolUse[0].matcher, '.*');
   assert.equal(new RegExp(hooks.geppetto.PostToolUse[0].matcher).test('run_command'), true);
   assert.equal(hooks.geppetto.PostToolUse[0].hooks.length, 1);
   assert.ok(template.geppetto, 'Template hooks.json defines named geppetto hook');
-  assert.equal(template.geppetto.PreToolUse[0].matcher, 'edit_file|write_file');
+  assert.equal(template.geppetto.PreToolUse[0].matcher, hooks.geppetto.PreToolUse[0].matcher);
   assert.equal(template.geppetto.PostToolUse[0].matcher, '.*');
 
   const cmd = hooks.geppetto.PreToolUse[0].hooks[0].command;
@@ -92,6 +92,24 @@ test('Antigravity SessionStart injects memory index and turn schema via injectSt
   const events = get(cwd, '.git/geppetto/hook-events.jsonl').trim().split('\n').map(JSON.parse);
   assert.ok(events.some(e => e.hook === 'memory' && e.harness === 'antigravity' && e.sessionId === 'ag-session-1'));
   assert.ok(events.some(e => e.hook === 'turnContext' && e.harness === 'antigravity' && e.sessionId === 'ag-session-1'));
+});
+
+test('Antigravity translates the first implementation delegation to deny and a retry to allow', t => {
+  const cwd = fixture(t);
+  initRepo(cwd, { '.geppetto/config.json': config() });
+  const delegate = role => {
+    const result = agHook(cwd, {
+      hookEventName: 'PreToolUse', conversationId: 'ag-delegate-gate',
+      toolCall: { name: 't3-code.delegate_task', args: { role, isolation: 'worktree' } },
+    });
+    assert.equal(result.status, 0, result.stderr);
+    return JSON.parse(result.stdout);
+  };
+  assert.deepEqual(delegate('research'), { decision: 'allow' });
+  const denied = delegate('implementation');
+  assert.equal(denied.decision, 'deny');
+  assert.match(denied.reason, /--record-turn/);
+  assert.deepEqual(delegate('implementation'), { decision: 'allow' });
 });
 
 test('Antigravity PreToolUse gates edits with deny, returns explicit allow on pass, and delivers advisory context via PreInvocation', t => {

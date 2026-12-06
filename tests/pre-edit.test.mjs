@@ -174,6 +174,34 @@ test('native file writes gate, while shell reads and recording commands remain a
   for (const command of ['node hook.mjs --record-turn - --session session', 'echo "x > y"', 'rg "Set-Content" .', 'rg "writeFileSync" .', 'gh run view 42 2>&1']) assert.deepEqual(await send('PreToolUse', { tool_name: 'Bash', tool_input: { command } }), {});
 });
 
+test('implementation delegation requests a decision once per epoch and accepts the recorded decision', async t => {
+  const { cwd, send, record } = project(t);
+  const delegate = (turn_id, tool_name, role) => send('PreToolUse', {
+    turn_id, tool_name, tool_input: { isolation: 'worktree', ...(role !== undefined && { role }) },
+  });
+  for (const [turn, tool, role] of [
+    ['explicit', 'mcp__t3_code_direct__delegate_task', 'implementation'],
+    ['implicit', 'mcp__t3_code__delegate_task', undefined],
+    ['general', 't3-code.delegate_task', 'general'],
+  ]) {
+    await send('UserPromptSubmit', { turn_id: turn });
+    for (const readOnlyRole of ['research', 'review']) {
+      assert.deepEqual(await delegate(turn, tool, readOnlyRole), {});
+    }
+    const attempt = () => delegate(turn, tool, role);
+    const deniedOnce = await attempt();
+    assert.ok(denied(deniedOnce), tool);
+    assert.match(deniedOnce.hookSpecificOutput.permissionDecisionReason, /--record-turn/);
+    assert.deepEqual(await attempt(), {});
+    const recorded = record(decision, 'session', turn);
+    assert.equal(recorded.status, 0, recorded.stderr);
+    assert.deepEqual(await attempt(), {});
+  }
+  const events = get(cwd, projectDataPath(cwd, 'hook-events.jsonl')).trim().split('\n').map(JSON.parse);
+  assert.deepEqual(events.filter(row => row.hook === 'turnGate' && row.operation === 'delegate')
+    .map(row => row.disposition), Array.from({ length: 3 }, () => ['denied', 'unchecked', 'decision']).flat());
+});
+
 test('recognized shell writes require a turn decision even next to reads and compliance commands', async t => {
   const { send, record } = project(t);
   await send('UserPromptSubmit');
@@ -323,6 +351,12 @@ test('a scoped pending foundation blocks its own paths and permits a known unrel
   assert.ok(denied(await edit({ tool_name: 'move_file', tool_input: { source: 'README.md', destination: 'src/records/readme.md' } })));
   assert.ok(denied(await edit({ tool_input: { file_path: 'src/records/store.mjs' } })));
   assert.ok(denied(await edit({ tool_name: 'apply_patch', tool_input: {} })));
+  const delegation = { tool_name: 'delegate_task', tool_input: { role: 'implementation', isolation: 'worktree' } };
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const result = await send('PreToolUse', delegation);
+    assert.ok(denied(result));
+    assert.match(result.hookSpecificOutput.permissionDecisionReason, /Resolve the foundation/);
+  }
   put(cwd, 'src/records/store.mjs', 'export const records = [];');
   await send('PostToolUse', { tool_name: 'exec_command', tool_input: { command: 'opaque tool' } });
   const rows = get(cwd, projectDataPath(cwd, 'hook-events.jsonl')).trim().split('\n').map(JSON.parse);

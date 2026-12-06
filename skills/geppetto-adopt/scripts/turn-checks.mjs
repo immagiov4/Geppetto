@@ -9,9 +9,13 @@ const upgradeRearm = rules => Array.isArray(rules)
   ? rules.map(rule => rule && typeof rule.tool === 'string' && legacyRearmTools.has(rule.tool)
     ? { ...rule, tool: legacyRearmTools.get(rule.tool) } : rule)
   : rules;
+const upgradeChecks = checks => Array.isArray(checks)
+  ? checks.map(check => check?.id === 'requirements' && check.skill === 'requirements-blast-radius'
+    ? { ...check, skill: 'geppetto-spec' } : check)
+  : checks;
 export const turnPolicy = ({ turnChecks }) => {
   const policy = { ...defaultTurnChecks, ...(Array.isArray(turnChecks) ? { checks: turnChecks } : turnChecks) };
-  return { ...policy, rearmOn: upgradeRearm(policy.rearmOn) };
+  return { ...policy, checks: upgradeChecks(policy.checks), rearmOn: upgradeRearm(policy.rearmOn) };
 };
 export function validateTurnPolicy(config) {
   const supplied = config.turnChecks, policy = turnPolicy(config);
@@ -32,7 +36,9 @@ const nativeFileWriter = /^(write|edit|multiedit|apply_patch|(?:mcp__\w+__)?(?:w
 const shellTool = /^(bash|exec_command|shell_command|shell|run_command)$/i;
 const fileCommands = /^(?:set-content|add-content|clear-content|out-file|new-item|remove-item|move-item|copy-item|rename-item|rm|rmdir|mkdir|mv|cp|touch|tee|truncate|del|erase|ren)$/i;
 export const nativeFileTool = event => nativeFileWriter.test(toolName(event));
-export const modifyingTool = event => nativeFileTool(event) ||
+export const implementationDelegate = event => /^(?:mcp__[\w-]+__)?delegate_task$/i.test(toolName(event)) &&
+  [undefined, 'general', 'implementation'].includes(event.tool_input?.role);
+export const modifyingTool = event => nativeFileTool(event) || implementationDelegate(event) ||
   (shellTool.test(toolName(event)) && commandSegments(toolCommand(event)).some(writesFromShell));
 const words = command => (command.match(/(?:[^\s"']+|"(?:\\.|[^"\\])*"|'[^']*')+/g) ?? []).map(word => word.replace(/"((?:\\.|[^"\\])*)"|'([^']*)'/g, (_, double, single) => double === undefined ? single : double.replace(/\\(["\\])/g, '$1')));
 const valueFlags = new Set(['-C', '--git-dir', '--work-tree', '--prefix', '--cwd', '--registry', '--dir', '--repo', '-R', '--hostname', '--header', '-H', '--method', '-X', '--jq', '-q', '--template', '-t', '--field', '-F', '--raw-field', '-f', '--input', '--cache', '--preview', '-p', '--json', '--limit', '-L', '--branch', '-b', '--commit', '-c', '--job', '-j', '--body-file', '--body', '--record-turn', '--session', '--turn', '--match-head-commit', '--subject', '--author-email']);
