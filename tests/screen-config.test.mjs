@@ -7,6 +7,7 @@ import { appendRecord } from '../skills/geppetto-adopt/scripts/common.mjs';
 import { handleEvent, recordTurn } from '../skills/geppetto-adopt/scripts/hook.mjs';
 import { readTurnState } from '../skills/geppetto-adopt/scripts/turn-messages.mjs';
 import { screenRunMismatch, screenSourceStatus } from '../skills/geppetto-adopt/scripts/screen-config.mjs';
+import { defaultTurnChecks } from '../skills/geppetto-adopt/scripts/turn-checks.mjs';
 import { config, fixture, get, git, invoke, put, repo, restoreEnv } from './helpers.mjs';
 
 test('the project override wins and an unconfigured public origin is checked anonymously', async t => {
@@ -73,12 +74,33 @@ for (const [scope, harness] of [['project', 'codex'], ['user', 'codex'], ['publi
   });
 }
 
-test('an eligible substantial turn requires a provider screen event for the current turn', async t => {
+test('the requirements gate prompts for the full spec with default and legacy policies', async t => {
+  const legacy = { id: 'requirements', question: 'Does this change requirements?', skill: 'requirements-blast-radius' };
+  for (const turnChecks of [undefined, [legacy], { checks: [legacy] }]) {
+    const cwd = fixture(t), home = fixture(t);
+    for (const args of [['init', '-q'], ['config', 'user.name', 'Fixture'], ['config', 'user.email', 'fixture@example.invalid']]) git(cwd, args);
+    put(cwd, '.geppetto/config.json', { ...config(), memory: { choice: 'none' }, turnChecks,
+      hooks: { reviewGate: { enabled: false } }, screen: { shareSource: false } });
+    git(cwd, ['add', '.']);
+    git(cwd, ['commit', '-qm', 'fixture']);
+    const event = { cwd, session_id: 'spec-routing', turn_id: 'spec-turn' };
+    const startup = await handleEvent({ ...event, hook_event_name: 'SessionStart' }, { home });
+    const edit = await handleEvent({ ...event, hook_event_name: 'PreToolUse', tool_name: 'Edit', tool_input: {} }, { home });
+    for (const prompt of [startup.hookSpecificOutput.additionalContext, edit.hookSpecificOutput.permissionDecisionReason]) {
+      assert.match(prompt, /requirements: [^\n]*\$geppetto-spec/);
+      assert.match(prompt, /Step 0[^\n]*requirements\.screenRun/);
+    }
+  }
+});
+
+test('an eligible substantial turn with an adopted requirements policy needs a screen receipt for the current turn', async t => {
   const root = fixture(t), saved = { ...process.env };
   t.after(() => restoreEnv(saved));
   process.env.OPENROUTER_API_KEY = 'fixture';
   for (const args of [['init','-q'], ['config','user.name','Fixture'], ['config','user.email','fixture@example.invalid']]) git(root, args);
-  put(root, '.geppetto/config.json', { ...config(), screen: { shareSource: true } });
+  const turnChecks = structuredClone(defaultTurnChecks);
+  turnChecks.checks.find(check => check.id === 'requirements').skill = 'requirements-blast-radius';
+  put(root, '.geppetto/config.json', { ...config(), turnChecks, screen: { shareSource: true } });
   put(root, 'source.mjs', 'export const data = true;');
   git(root, ['add','.']); git(root, ['commit','-qm','fixture']);
   const transcript = resolve(fixture(t), 'claude.jsonl');

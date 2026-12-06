@@ -3,7 +3,7 @@
     {
       "id": "requirements",
       "question": "Does this software product request substantially change behavior or agreed requirements? Also check whether this work introduces or changes a foundation under geppetto-spec. Exclude tiny localized edits, standalone documentary research, prose work and tasks unrelated to product development.",
-      "skill": "requirements-blast-radius"
+      "skill": "geppetto-spec"
     },
     {
       "id": "feedback",
@@ -32,7 +32,7 @@
       "script": "(?:^|[/\\\\])code-review[/\\\\]scripts[/\\\\]run_review\\.py$"
     },
     {
-      "tool": "^(wait_agent|Task|Agent|task_result|invoke_subagent)$"
+      "tool": "^(wait_agent|Task|Agent|task_result|invoke_subagent|task_status|t3_thread_read)$"
     },
     {
       "tool": "^(Bash|exec_command|shell_command|shell|run_command)$",

@@ -174,6 +174,34 @@ test('native file writes gate, while shell reads and recording commands remain a
   for (const command of ['node hook.mjs --record-turn - --session session', 'echo "x > y"', 'rg "Set-Content" .', 'rg "writeFileSync" .', 'gh run view 42 2>&1']) assert.deepEqual(await send('PreToolUse', { tool_name: 'Bash', tool_input: { command } }), {});
 });
 
+test('implementation delegation requests a decision once per epoch and accepts the recorded decision', async t => {
+  const { cwd, send, record } = project(t);
+  const delegate = (turn_id, tool_name, role) => send('PreToolUse', {
+    turn_id, tool_name, tool_input: { isolation: 'worktree', ...(role !== undefined && { role }) },
+  });
+  for (const [turn, tool, role] of [
+    ['explicit', 'mcp__t3_code_direct__delegate_task', 'implementation'],
+    ['implicit', 'mcp__t3_code__delegate_task', undefined],
+    ['general', 't3-code.delegate_task', 'general'],
+  ]) {
+    await send('UserPromptSubmit', { turn_id: turn });
+    for (const readOnlyRole of ['research', 'review']) {
+      assert.deepEqual(await delegate(turn, tool, readOnlyRole), {});
+    }
+    const attempt = () => delegate(turn, tool, role);
+    const deniedOnce = await attempt();
+    assert.ok(denied(deniedOnce), tool);
+    assert.match(deniedOnce.hookSpecificOutput.permissionDecisionReason, /--record-turn/);
+    assert.deepEqual(await attempt(), {});
+    const recorded = record(decision, 'session', turn);
+    assert.equal(recorded.status, 0, recorded.stderr);
+    assert.deepEqual(await attempt(), {});
+  }
+  const events = get(cwd, projectDataPath(cwd, 'hook-events.jsonl')).trim().split('\n').map(JSON.parse);
+  assert.deepEqual(events.filter(row => row.hook === 'turnGate' && row.operation === 'delegate')
+    .map(row => row.disposition), Array.from({ length: 3 }, () => ['denied', 'unchecked', 'decision']).flat());
+});
+
 test('recognized shell writes require a turn decision even next to reads and compliance commands', async t => {
   const { send, record } = project(t);
   await send('UserPromptSubmit');
@@ -213,7 +241,7 @@ test('invalid and duplicate check definitions fail at the configuration boundary
     const { cwd } = project(t, { turnChecks }); const result = invoke('audit.mjs', ['--json'], { cwd }); assert.notEqual(result.status, 0); assert.match(result.stderr, /turnChecks/);
   }
 });
-test('review results are observable once and preserve the current decision', async t => {
+test('review results ask once for feedback and preserve the human decision', async t => {
   for (const [tool_name, command] of [['Bash', 'gh api repos/o/r/pulls/12/comments'], ['exec_command', 'gh api repos/o/r/pulls/12/reviews --paginate'], ['Bash', 'gh pr view 12 --comments'], ['Bash', 'python skills/code-review/scripts/run_review.py --base HEAD'], ['wait_agent', null], ['Bash', 'gh run view 12 --log-failed']]) {
     assert.equal(reviewResult({ tool_name, tool_input: command ? { command } : {} }, defaultReviewPolicy), true, command ?? tool_name);
   }
@@ -227,17 +255,139 @@ test('review results are observable once and preserve the current decision', asy
   assert.equal(feedbackObserved(cwd), false);
   assert.deepEqual(await edit(), {});
   const event = { tool_name: 'Bash', tool_input: { command: 'gh pr view --repo=o/r --comments=true 12; echo --help' }, tool_use_id: 'review-result' };
-  await send('PostToolUse', event); assert.deepEqual(await edit(), {});
-  await send('PostToolUse', event); assert.deepEqual(await edit(), {}); await send('Stop');
-  assert.equal(rows()[0].decisions.length, 1);
+  const context = (await send('PostToolUse', event)).hookSpecificOutput?.additionalContext;
+  assert.match(context ?? '', /\$receive-work-feedback.*Scope Checkpoint.*Architecture Stop/);
+  assert.ok(denied(await edit()));
+  assert.equal(record({ feedback }).status, 0);
+  assert.deepEqual(await send('PostToolUse', event), {});
+  assert.deepEqual(await edit(), {}); await send('Stop');
+  assert.deepEqual(rows()[0].decisions.map(row => row.decision.feedback), [decision.feedback, feedback]);
   const events = get(cwd, projectDataPath(cwd, 'hook-events.jsonl')).trim().split('\n').map(JSON.parse);
-  assert.equal(events.filter(row => row.status === 'feedback-result').length, 1);
+  const results = events.filter(row => row.status === 'feedback-result');
+  assert.equal(results.length, 1);
+  assert.equal(results[0].injectedBytes, Buffer.byteLength(context));
+  assert.equal(results[0].modelCalls, 0);
 });
-test('custom result matching replaces defaults and preserves a continuation decision', async t => {
+
+const t3Tool = (name, tool_input, fields = {}) => ({ tool_name: `mcp__t3_code__${name}`, tool_input, ...fields });
+const launchReview = (id, fields = {}) => t3Tool('delegate_task', { role: 'review', mode: 'async', run_in_background: true }, {
+  tool_use_id: id, tool_response: { taskId: id, childThreadId: `child-${id}` }, ...fields,
+});
+const feedback = { applies: true, on: 'Review found a missing transition.', action: 'Confirmed the failed transition at its owner.' };
+
+test('async delegated review survives a wakeup and asks once across edits and delegated follow-ups', async t => {
+  const { cwd, send, edit, record } = project(t);
+  const transcript = resolve(fixture(t), 'transcript.jsonl');
+  put(cwd, transcript, JSON.stringify({ type: 'user', message: { role: 'user', content: 'Fix the hook' } }) + '\n');
+  await send('UserPromptSubmit', { transcript_path: transcript });
+  assert.equal(record(decision).status, 0);
+  const review = launchReview('one');
+  assert.deepEqual(await send('PreToolUse', review), {});
+  assert.match((await send('PostToolUse', review)).hookSpecificOutput?.additionalContext ?? '', /\$receive-work-feedback/);
+  put(cwd, transcript, get(cwd, transcript) + JSON.stringify({ type: 'user', entrypoint: 't3-code', promptSource: 'sdk',
+    message: { role: 'user', content: '[T3 Code: the reviewer finished, not the user.]\n\nOne finding.' } }) + '\n');
+  await send('UserPromptSubmit', { turn_id: 'wake', transcript_path: transcript });
+  assert.deepEqual(await send('PreToolUse', t3Tool('delegate_task', { role: 'research' }, { turn_id: 'wake' })), {});
+  assert.deepEqual(await send('PreToolUse', t3Tool('task_status', { taskId: 'one' }, { turn_id: 'wake' })), {});
+  assert.deepEqual(await send('PostToolUse', review), {}, 'replayed delivery stays quiet');
+  const retry = t3Tool('delegate_task', { role: 'implementation' }, { turn_id: 'wake' });
+  const blocked = await send('PreToolUse', retry);
+  assert.ok(denied(blocked));
+  assert.match(blocked.hookSpecificOutput.permissionDecisionReason, /Scope Checkpoint.*\$geppetto-spec.*requirements\.screenRun/);
+  assert.deepEqual(await send('PreToolUse', { ...retry, tool_input: {} }), {});
+  assert.equal(record({ ...decision, feedback }, 'session', 'wake').status, 0, 'round one keeps the old schema');
+  assert.deepEqual(await edit({ turn_id: 'wake' }), {});
+});
+
+test('a completed review asks again after the launch was assessed without findings', async t => {
+  const { send, edit, record } = project(t);
+  await send('UserPromptSubmit');
+  assert.equal(record(decision).status, 0);
+  await send('PostToolUse', launchReview('pending'));
+  assert.ok(denied(await edit()));
+  assert.equal(record({ feedback: { applies: false } }).status, 0);
+  assert.deepEqual(await edit(), {});
+
+  const result = t3Tool('task_status', { taskId: 'pending' }, {
+    tool_use_id: 'completed-result', tool_response: { workState: 'result_available', latestTerminalStatus: 'completed' },
+  });
+  const context = (await send('PostToolUse', result)).hookSpecificOutput?.additionalContext ?? '';
+  assert.match(context, /Scope Checkpoint/);
+  assert.doesNotMatch(context, /Review round #2/);
+  assert.ok(denied(await send('PreToolUse', t3Tool('delegate_task', { role: 'implementation' }))));
+  assert.deepEqual(await edit(), {});
+  assert.equal(record({ feedback }).status, 0);
+  assert.deepEqual(await send('PostToolUse', result), {});
+  assert.deepEqual(await edit(), {});
+});
+
+test('round two rejects a missing or invalid checkpoint and a genuine new unit resets the streak', async t => {
+  const { cwd, send, edit, record } = project(t);
+  await send('UserPromptSubmit'); assert.equal(record(decision).status, 0);
+  await send('PostToolUse', launchReview('one'));
+  assert.ok(denied(await send('PreToolUse', t3Tool('delegate_task', {}))));
+  assert.equal(record({ feedback }).status, 0);
+
+  const context = (await send('PostToolUse', launchReview('two'))).hookSpecificOutput?.additionalContext ?? '';
+  assert.match(context, /#2.*Scope Checkpoint.*Architecture Stop/);
+  const result = t3Tool('task_status', { taskId: 'two' }, { tool_use_id: 'result-two', tool_response: { workState: 'result_available', latestTerminalStatus: 'completed' } });
+  assert.match((await send('PostToolUse', result)).hookSpecificOutput?.additionalContext ?? '', /#2/);
+  const thread = t3Tool('t3_thread_read', { threadId: 'child-two' }, { tool_use_id: 'thread-two' });
+  assert.match((await send('PostToolUse', thread)).hookSpecificOutput?.additionalContext ?? '', /#2/);
+  const attempts = await Promise.all([edit(), send('PreToolUse', t3Tool('delegate_task', { role: 'review' }))]);
+  const block = attempts.filter(denied);
+  assert.equal(block.length, 1);
+  assert.match(block[0].hookSpecificOutput.permissionDecisionReason, /#2.*local.*contract-gap.*architecture-stop.*unsupported/);
+  assert.match(record({ feedback }).stderr, /feedback\.checkpoint/);
+  assert.equal(record({ feedback: { ...feedback, checkpoint: 'bogus' } }).status, 2);
+  assert.equal(record({ feedback: { ...feedback, checkpoint: 'architecture-stop' } }).status, 0);
+  assert.equal(record({ feedback }).status, 2, 'a later write cannot erase the required checkpoint');
+  assert.deepEqual(await edit(), {});
+  const events = get(cwd, projectDataPath(cwd, 'hook-events.jsonl')).trim().split('\n').map(JSON.parse);
+  assert.ok(events.some(row => row.round === 2 && row.escalated === true && row.checkpoint === 'architecture-stop' && row.injectedBytes === 0));
+  await send('UserPromptSubmit', { turn_id: 'next', prompt: 'Start a separate task' });
+  assert.equal(record(decision, 'session', 'next').status, 0);
+  const next = await send('PostToolUse', { ...launchReview('three'), turn_id: 'next' });
+  assert.match(next.hookSpecificOutput?.additionalContext ?? '', /Scope Checkpoint/);
+  assert.doesNotMatch(next.hookSpecificOutput.additionalContext, /#\d+/);
+});
+
+test('unrelated, failed and polling delegation calls do not start a review epoch', async t => {
+  const { send, edit, record } = project(t);
+  await send('UserPromptSubmit'); assert.equal(record(decision).status, 0);
+  for (const event of [t3Tool('delegate_task', { role: 'research' }),
+    launchReview('failed', { tool_error: 'Dispatch failed' }),
+    t3Tool('task_status', { taskId: 'unrelated' }, { tool_response: { workState: 'working' } }),
+    t3Tool('t3_thread_read', { threadId: 'unrelated' })]) {
+    assert.deepEqual(await send('PostToolUse', event), {});
+    assert.deepEqual(await edit(), {});
+  }
+});
+
+test('one tool result can deliver review, native memory and learning context together', async t => {
+  const bucketMemory = fixture(t);
+  const { cwd, send } = project(t, {
+    memory: { repo: bucketMemory, localPath: bucketMemory },
+    hooks: { learnNudge: { minToolCalls: 1 } },
+    turnChecks: { rearmOn: [{ tool: '^Write$' }] },
+  });
+  const memory = fixture(t);
+  put(cwd, '.claude/settings.json', { autoMemoryDirectory: memory });
+  const event = { tool_name: 'Write', tool_input: { file_path: resolve(memory, 'lesson.md') }, tool_use_id: 'context' };
+  await send('UserPromptSubmit');
+  await send('PreToolUse', event);
+  const result = await send('PostToolUse', event);
+  const context = result.hookSpecificOutput?.additionalContext ?? '';
+  assert.match(context, /\$receive-work-feedback[^\n]*\nYou saved to native memory\.[^\n]*\n.*\$geppetto-learn/);
+});
+test('custom result matching asks for feedback after a continuation decision', async t => {
   const { cwd, send, edit, record } = project(t, { turnChecks: { rearmOn: [{ tool: '^Read$', command: '^review\\.json$' }] } });
   await send('UserPromptSubmit'); record({ continuation: true });
   await send('PostToolUse', { tool_name: 'Bash', tool_input: { command: 'gh pr view --comments' } }); assert.deepEqual(await edit(), {});
-  await send('PostToolUse', { tool_name: 'Read', tool_input: { command: 'review.json' } }); assert.deepEqual(await edit(), {});
+  await send('PostToolUse', { tool_name: 'Read', tool_input: { command: 'review.json' } });
+  assert.ok(denied(await edit()));
+  assert.equal(record({ feedback: decision.feedback }).status, 0);
+  assert.deepEqual(await edit(), {});
   const events = get(cwd, projectDataPath(cwd, 'hook-events.jsonl')).trim().split('\n').map(JSON.parse);
   assert.equal(events.filter(row => row.status === 'feedback-result').length, 1);
 });
@@ -323,6 +473,12 @@ test('a scoped pending foundation blocks its own paths and permits a known unrel
   assert.ok(denied(await edit({ tool_name: 'move_file', tool_input: { source: 'README.md', destination: 'src/records/readme.md' } })));
   assert.ok(denied(await edit({ tool_input: { file_path: 'src/records/store.mjs' } })));
   assert.ok(denied(await edit({ tool_name: 'apply_patch', tool_input: {} })));
+  const delegation = { tool_name: 'delegate_task', tool_input: { role: 'implementation', isolation: 'worktree' } };
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const result = await send('PreToolUse', delegation);
+    assert.ok(denied(result));
+    assert.match(result.hookSpecificOutput.permissionDecisionReason, /Resolve the foundation/);
+  }
   put(cwd, 'src/records/store.mjs', 'export const records = [];');
   await send('PostToolUse', { tool_name: 'exec_command', tool_input: { command: 'opaque tool' } });
   const rows = get(cwd, projectDataPath(cwd, 'hook-events.jsonl')).trim().split('\n').map(JSON.parse);
@@ -353,11 +509,15 @@ test('hook-feedback-reblock: reads and compliance commands remain available afte
   assert.ok(denied(await edit()));
   assert.equal(record(decision).status, 0);
   for (const [tool_name, tool_input] of [
-    ['Bash', { command: 'gh run view 42 --log-failed' }], ['wait_agent', {}], ['mcp__github__pull_request_read', {}],
+    ['Bash', { command: 'gh run view 42 --log-failed' }], ['wait_agent', {}],
   ]) {
     await send('PostToolUse', { tool_name, tool_input });
-    assert.ok(!denied(await edit()), tool_name);
+    assert.ok(denied(await edit()), tool_name);
+    assert.equal(record({ feedback: decision.feedback }).status, 0);
+    assert.deepEqual(await edit(), {});
   }
+  await send('PostToolUse', { tool_name: 'mcp__github__pull_request_read', tool_input: {} });
+  assert.deepEqual(await edit(), {});
 });
 
 test('external writes bypass the edit gate while mixed patches are gated', async t => {

@@ -40,16 +40,16 @@ test('Antigravity root manifests and template follow native plugin and hook cont
     assert.equal(hooks.geppetto[flatEvent].length, 1);
   }
   assert.equal(Array.isArray(hooks.geppetto.PreToolUse), true, 'PreToolUse is a grouped matcher array');
-  assert.equal(hooks.geppetto.PreToolUse[0].matcher, 'edit_file|write_file');
-  assert.equal(new RegExp(hooks.geppetto.PreToolUse[0].matcher).test('edit_file'), true);
-  assert.equal(new RegExp(hooks.geppetto.PreToolUse[0].matcher).test('run_command'), false);
+  const preToolMatcher = new RegExp(hooks.geppetto.PreToolUse[0].matcher);
+  for (const tool of ['edit_file', 'write_file', 'delegate_task', 't3-code.delegate_task', 'mcp__t3_code__delegate_task']) assert.match(tool, preToolMatcher);
+  assert.doesNotMatch('run_command', preToolMatcher);
   assert.equal(hooks.geppetto.PreToolUse[0].hooks.length, 1);
   assert.equal(Array.isArray(hooks.geppetto.PostToolUse), true, 'PostToolUse is a grouped matcher array');
   assert.equal(hooks.geppetto.PostToolUse[0].matcher, '.*');
   assert.equal(new RegExp(hooks.geppetto.PostToolUse[0].matcher).test('run_command'), true);
   assert.equal(hooks.geppetto.PostToolUse[0].hooks.length, 1);
   assert.ok(template.geppetto, 'Template hooks.json defines named geppetto hook');
-  assert.equal(template.geppetto.PreToolUse[0].matcher, 'edit_file|write_file');
+  assert.equal(template.geppetto.PreToolUse[0].matcher, hooks.geppetto.PreToolUse[0].matcher);
   assert.equal(template.geppetto.PostToolUse[0].matcher, '.*');
 
   const cmd = hooks.geppetto.PreToolUse[0].hooks[0].command;
@@ -92,6 +92,24 @@ test('Antigravity SessionStart injects memory index and turn schema via injectSt
   const events = get(cwd, '.git/geppetto/hook-events.jsonl').trim().split('\n').map(JSON.parse);
   assert.ok(events.some(e => e.hook === 'memory' && e.harness === 'antigravity' && e.sessionId === 'ag-session-1'));
   assert.ok(events.some(e => e.hook === 'turnContext' && e.harness === 'antigravity' && e.sessionId === 'ag-session-1'));
+});
+
+test('Antigravity translates the first implementation delegation to deny and a retry to allow', t => {
+  const cwd = fixture(t);
+  initRepo(cwd, { '.geppetto/config.json': config() });
+  const delegate = role => {
+    const result = agHook(cwd, {
+      hookEventName: 'PreToolUse', conversationId: 'ag-delegate-gate',
+      toolCall: { name: 't3-code.delegate_task', args: { role, isolation: 'worktree' } },
+    });
+    assert.equal(result.status, 0, result.stderr);
+    return JSON.parse(result.stdout);
+  };
+  assert.deepEqual(delegate('research'), { decision: 'allow' });
+  const denied = delegate('implementation');
+  assert.equal(denied.decision, 'deny');
+  assert.match(denied.reason, /--record-turn/);
+  assert.deepEqual(delegate('implementation'), { decision: 'allow' });
 });
 
 test('Antigravity PreToolUse gates edits with deny, returns explicit allow on pass, and delivers advisory context via PreInvocation', t => {
@@ -268,8 +286,75 @@ test('Antigravity PostToolUse logs reads, skips untimed commands, observes revie
     hookEventName: 'PostToolUse', conversationId: sid, transcriptPath: transcript,
     toolCall: { id: 'gh1', name: 'run_command', args: { CommandLine: 'gh pr view --comments' } },
   }, { home });
+  const review = agHook(cwd, { hookEventName: 'PreInvocation', conversationId: sid, transcriptPath: transcript, invocationNum: 4 }, { home });
+  assert.match(JSON.parse(review.stdout).injectSteps?.[0]?.systemMessage?.systemMessage ?? '', /\$receive-work-feedback/);
   const events = get(cwd, '.git/geppetto/hook-events.jsonl').trim().split('\n').map(JSON.parse);
   assert.equal(events.filter(e => e.hook === 'turnGate' && e.status === 'feedback-result').length, 1);
+});
+
+test('Antigravity delivers queued review context and retains the one-shot gate on a notification wake', t => {
+  const cwd = fixture(t), home = fixture(t);
+  initRepo(cwd);
+  put(cwd, '.geppetto/config.json', { ...config(), hooks: { learnNudge: { enabled: false } } });
+  const transcript = resolve(fixture(t), 'transcript.jsonl');
+  put(cwd, transcript, JSON.stringify({ type: 'USER_INPUT', source: 'USER_EXPLICIT', content: 'Fix the hook' }) + '\n');
+  const send = (hookEventName, fields = {}) => {
+    const result = agHook(cwd, { hookEventName, conversationId: 'delegated-review', transcriptPath: transcript, ...fields }, { home });
+    assert.equal(result.status, 0, result.stderr);
+    return JSON.parse(result.stdout);
+  };
+  const call = (id, role) => ({ toolCall: { id, name: 'mcp__t3_code__delegate_task', args: { role, mode: 'async' } } });
+  send('PreInvocation');
+  assert.deepEqual(send('PostToolUse', call('review', 'review')), {});
+  assert.deepEqual(send('Stop'), {});
+  appendFileSync(transcript, JSON.stringify({ type: 'user', entrypoint: 't3-code', promptSource: 'sdk',
+    message: { role: 'user', content: '[T3 Code: the reviewer finished, not the user.]\n\nOne finding.' } }) + '\n');
+  const wake = send('PreInvocation');
+  assert.match(wake.injectSteps?.[0]?.systemMessage?.systemMessage ?? '', /Scope Checkpoint/);
+  const blocked = send('PreToolUse', call('fix', 'implementation'));
+  assert.equal(blocked.decision, 'deny');
+  assert.match(blocked.reason ?? '', /Scope Checkpoint/);
+  assert.deepEqual(send('PreToolUse', call('retry', 'review')), { decision: 'allow' });
+});
+
+test('Antigravity without a transcript resets review feedback only for a new human request', t => {
+  const cwd = fixture(t), home = fixture(t);
+  initRepo(cwd);
+  put(cwd, '.geppetto/config.json', { ...config(), hooks: { learnNudge: { enabled: false } } });
+  const sid = 'review-without-transcript';
+  const send = (hookEventName, fields = {}) => {
+    const result = agHook(cwd, { hookEventName, conversationId: sid, ...fields }, { home });
+    assert.equal(result.status, 0, result.stderr);
+    return JSON.parse(result.stdout);
+  };
+  const record = () => {
+    const result = invoke('hook.mjs', ['--record-turn', JSON.stringify({
+      requirements: { changes: false }, feedback: { applies: false }, frustration: { applies: false },
+    }), '--session', sid], { cwd, home });
+    assert.equal(result.status, 0, result.stderr);
+  };
+  const call = (id, role) => ({ toolCall: { id, name: 'mcp__t3_code__delegate_task', args: { role, mode: 'async' } } });
+  const first = { invocationNum: 0, lastUserInput: 'Fix the hook' };
+  send('PreInvocation', first);
+  record();
+  send('PostToolUse', call('review-one', 'review'));
+  assert.deepEqual(send('Stop'), {});
+
+  const wake = send('PreInvocation', first);
+  assert.match(wake.injectSteps?.[0]?.systemMessage?.systemMessage ?? '', /Scope Checkpoint/);
+  const resumed = send('PreToolUse', call('resumed-review', 'review'));
+  assert.equal(resumed.decision, 'deny');
+  assert.match(resumed.reason, /Scope Checkpoint/);
+  send('PostToolUse', call('resumed-review', 'review'));
+  assert.deepEqual(send('Stop'), {});
+
+  assert.deepEqual(send('PreInvocation', { ...first, lastUserInput: 'Start a separate task' }), {});
+  assert.deepEqual(send('PreToolUse', call('review-two', 'review')), { decision: 'allow' });
+  send('PostToolUse', call('review-two', 'review'));
+  const next = send('PreToolUse', call('next-fix', 'implementation'));
+  assert.equal(next.decision, 'deny');
+  assert.match(next.reason, /Scope Checkpoint/);
+  assert.doesNotMatch(next.reason, /Review round #2/);
 });
 
 test('Antigravity transcript detects new USER_EXPLICIT USER_INPUT and ignores SYSTEM_MESSAGE', t => {
@@ -640,7 +725,7 @@ test('Antigravity steering preserves review baseline, pre-HEAD repo delivers lea
   assert.match(longDelivered.injectSteps?.[0]?.systemMessage?.systemMessage ?? '', /\$geppetto-learn/);
 });
 
-test('Daemon launches are ignored and legacy 0.25.0 result patterns preserve decisions', t => {
+test('Daemon launches are ignored and legacy 0.25.0 result patterns ask for feedback', t => {
   const cwd = fixture(t);
   initRepo(cwd, { 'src/app.js': 'export const x = 1;\n', 'skills/demo/SKILL.md': '---\nname: demo\ndescription: demo\n---\n' });
   // Simulate an untouched 0.25.0 project config whose rearmOn lacks run_command / invoke_subagent.
@@ -679,7 +764,7 @@ test('Daemon launches are ignored and legacy 0.25.0 result patterns preserve dec
   });
   assert.deepEqual(JSON.parse(editRes.stdout), { decision: 'allow' }, 'Daemon launch preserves the decision');
 
-  // A completed review result matches the legacy pattern and preserves the decision.
+  // Completed results match the legacy pattern and each ask once.
   agHook(cwd, {
     hookEventName: 'PostToolUse', conversationId: sid, transcriptPath: transcript,
     toolCall: { id: 'exec-and', name: 'run_command', args: { CommandLine: 'git status && gh pr view --comments' } },
@@ -688,7 +773,7 @@ test('Daemon launches are ignored and legacy 0.25.0 result patterns preserve dec
     hookEventName: 'PreToolUse', conversationId: sid, transcriptPath: transcript,
     toolCall: { id: 'e-after-and', name: 'edit_file', args: { Path: 'src/app.js' } },
   });
-  assert.equal(JSON.parse(editRes.stdout).decision, 'allow');
+  assert.equal(JSON.parse(editRes.stdout).decision, 'deny');
 
   agHook(cwd, {
     hookEventName: 'PostToolUse', conversationId: sid, transcriptPath: transcript,
@@ -698,7 +783,7 @@ test('Daemon launches are ignored and legacy 0.25.0 result patterns preserve dec
     hookEventName: 'PreToolUse', conversationId: sid, transcriptPath: transcript,
     toolCall: { id: 'e-after-sub', name: 'edit_file', args: { Path: 'src/app.js' } },
   });
-  assert.equal(JSON.parse(editRes.stdout).decision, 'allow');
+  assert.equal(JSON.parse(editRes.stdout).decision, 'deny');
   const events = get(cwd, '.git/geppetto/hook-events.jsonl').trim().split('\n').map(JSON.parse);
   assert.equal(events.filter(row => row.status === 'feedback-result').length, 2);
 });

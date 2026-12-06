@@ -120,6 +120,8 @@ whether the reviewer noticed a nearby real problem, but do not invent one to jus
 
 ## Run the scope checkpoint
 
+When Geppetto reports a review round, use the [turn record](../geppetto-adopt/assets/templates/hooks/README.md#turn-record) to report your Scope Checkpoint decision. From round two, include `feedback.checkpoint` when `feedback.applies` is true.
+
 After classifying the current batch, compare the proposed work with the validated contract. Treat
 these as evidence that local fixing must stop:
 

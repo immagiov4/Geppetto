@@ -1,7 +1,6 @@
 """Native Hermes adapter for the upstream Geppetto memory and learn-nudge hooks."""
 import json
 import logging
-import os
 from pathlib import Path
 import subprocess
 import threading
@@ -45,11 +44,22 @@ def _reminder(reason):
             'non inventare provenienza o indipendenza.')
 
 
+def _feedback_enabled():
+    config_path = Path(_SETTINGS['projectRoot']) / '.geppetto' / 'config.json'
+    try:
+        config = json.loads(config_path.read_text(encoding='utf-8-sig'))
+    except FileNotFoundError:
+        return False
+    hooks = config.get('hooks') if isinstance(config, dict) else None
+    classifier = hooks.get('feedbackClassifier') if isinstance(hooks, dict) else None
+    return isinstance(classifier, dict) and classifier.get('enabled') is True
+
+
 def before_turn(session_id='', turn_id='', parent_session_id='', user_message=None, conversation_history=None, **_):
     if not session_id or parent_session_id or session_id in _CHILD_SESSIONS:
         return None
     payload = {'phase': 'begin', 'session_id': session_id, 'turn_id': turn_id}
-    if os.environ.get('GEPPETTO_FEEDBACK_CLASSIFIER') == '1' and isinstance(user_message, str):
+    if isinstance(user_message, str) and _feedback_enabled():
         payload['prompt'] = user_message
         for message in reversed(conversation_history or []):
             if isinstance(message, dict) and message.get('role') == 'assistant' and not message.get('tool_calls'):

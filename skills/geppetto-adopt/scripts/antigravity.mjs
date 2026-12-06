@@ -3,7 +3,7 @@ import { mkdir, unlink } from 'node:fs/promises';
 import { dirname, resolve } from 'node:path';
 import { atomicJson, exists, ignoreLocalFiles, jsonFile, projectRoot, rejectSymlinks } from './common.mjs';
 import { logHookEvent } from './hook-events.mjs';
-import { messageCheckpoint, readTurnState, turnStatePath, withTurnLock } from './turn-messages.mjs';
+import { isT3Notification, messageCheckpoint, promptFingerprint, readTurnState, turnStatePath, withTurnLock } from './turn-messages.mjs';
 
 const digest = text => createHash('sha256').update(text).digest('hex');
 
@@ -126,15 +126,23 @@ export async function handleAntigravityEvent(normalized, options, runCore) {
           checkpoint = null;
         }
       }
-      const freshTurn = !agState || !agState.active || (!normalized.transcript_path && normalized.invocation_num === 0);
+      const firstInvocation = !normalized.transcript_path && normalized.invocation_num === 0;
+      const prompt = normalized.prompt;
+      const fingerprint = firstInvocation && typeof prompt === 'string' && prompt.trim() &&
+        !normalized.stop_hook_active && !isT3Notification(prompt) ? promptFingerprint(prompt) : undefined;
+      const newHumanPrompt = Boolean(fingerprint && fingerprint !== agState?.lastPromptFingerprint);
+      const freshTurn = !agState || !agState.active || firstInvocation;
       const steering = !freshTurn && Boolean(checkpoint?.userMessage);
       if (freshTurn) {
-        await drainPendingContext(root, sessionId);
-        await runCore({ ...normalized, hook_event_name: 'UserPromptSubmit' }, options);
+        const resumedWithoutTranscript = firstInvocation && agState && !newHumanPrompt;
+        if (checkpoint?.userMessage || newHumanPrompt ||
+            !(resumedWithoutTranscript || checkpoint?.notification || turnState?.notificationWake)) await drainPendingContext(root, sessionId);
+        await runCore({ ...normalized, newHumanPrompt, hook_event_name: 'UserPromptSubmit' }, options);
         const nextTurn = await readTurnState(root, sessionId);
         await writeSessionState(root, sessionId, {
           active: true,
           promptCursor: fresherCursor(checkpoint?.cursor ?? agState?.promptCursor, nextTurn?.promptCursor),
+          lastPromptFingerprint: checkpoint?.userFingerprint ?? fingerprint ?? agState?.lastPromptFingerprint,
         });
       } else if (steering) {
         await runCore({ ...normalized, hook_event_name: 'UserPromptSubmit', steering: true }, options);
@@ -142,6 +150,7 @@ export async function handleAntigravityEvent(normalized, options, runCore) {
         await writeSessionState(root, sessionId, {
           active: true,
           promptCursor: fresherCursor(checkpoint.cursor, nextTurn?.promptCursor),
+          lastPromptFingerprint: checkpoint.userFingerprint,
         });
       } else if (checkpoint?.cursor && JSON.stringify(checkpoint.cursor) !== JSON.stringify(agState?.promptCursor)) {
         await writeSessionState(root, sessionId, { active: true, promptCursor: checkpoint.cursor });

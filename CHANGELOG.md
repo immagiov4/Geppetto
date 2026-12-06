@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.36.0
+
+- Review results remind the agent to run the Scope Checkpoint. A review launch, delivered result or recorded finding can each prompt for feedback before an edit, delegated fix or repeat review. Starting with round two, the feedback record names the chosen checkpoint. Prompts and pauses appear in `hook-events.jsonl`.
+- The requirements check opens Geppetto Spec and keeps screening receipts valid under the existing rules. The first implementation delegation without a turn decision asks for one, including through Antigravity.
+- Stop asks once when the turn leaves bucket-memory edits uncommitted or commits unpublished. Native memory writes also get a delivery reminder.
+- Learning reminders skip repeated signal sets across a session, with an exception for a new episode with recorded frustration or correction.
+- Migration: set `hooks.feedbackClassifier.enabled` to `true` in `.geppetto/config.json` to enable the classifier. This replaces `GEPPETTO_FEEDBACK_CLASSIFIER=1`.
+- Update the plugins (Claude Code, Codex, Antigravity) and reapprove Codex hooks if `install.mjs --check-update` reports them untrusted.
+
 ## 0.35.5
 
 - The SessionStart memory context tells the agent that this is its memory, that pages which may apply to the task are read before other work, global buckets included, and that saving tokens or context never means skipping them. The project instruction template says the same next to "Context is a budget". Intended effect: agents read relevant memory before acting, even under token-saving requests; no test measures this yet. May worsen: about 320 more bytes of SessionStart context per session, visible as `injectedBytes` in `hook-events.jsonl`.

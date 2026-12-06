@@ -3,15 +3,20 @@ import { readFileSync } from 'node:fs';
 export const defaultTurnChecks = JSON.parse(readFileSync(new URL('./turn-checks.json', import.meta.url), 'utf8'));
 const legacyRearmTools = new Map([
   ['^(Bash|exec_command|shell_command|shell)$', '^(Bash|exec_command|shell_command|shell|run_command)$'],
-  ['^(wait_agent|Task|Agent|task_result)$', '^(wait_agent|Task|Agent|task_result|invoke_subagent)$'],
+  ['^(wait_agent|Task|Agent|task_result)$', '^(wait_agent|Task|Agent|task_result|invoke_subagent|task_status|t3_thread_read)$'],
+  ['^(wait_agent|Task|Agent|task_result|invoke_subagent)$', '^(wait_agent|Task|Agent|task_result|invoke_subagent|task_status|t3_thread_read)$'],
 ]);
 const upgradeRearm = rules => Array.isArray(rules)
   ? rules.map(rule => rule && typeof rule.tool === 'string' && legacyRearmTools.has(rule.tool)
     ? { ...rule, tool: legacyRearmTools.get(rule.tool) } : rule)
   : rules;
+const upgradeChecks = checks => Array.isArray(checks)
+  ? checks.map(check => check?.id === 'requirements' && check.skill === 'requirements-blast-radius'
+    ? { ...check, skill: 'geppetto-spec' } : check)
+  : checks;
 export const turnPolicy = ({ turnChecks }) => {
   const policy = { ...defaultTurnChecks, ...(Array.isArray(turnChecks) ? { checks: turnChecks } : turnChecks) };
-  return { ...policy, rearmOn: upgradeRearm(policy.rearmOn) };
+  return { ...policy, checks: upgradeChecks(policy.checks), rearmOn: upgradeRearm(policy.rearmOn) };
 };
 export function validateTurnPolicy(config) {
   const supplied = config.turnChecks, policy = turnPolicy(config);
@@ -28,11 +33,16 @@ export const decisionFields = id => ({ requirements: ['changes', 'what'], feedba
 export const userTurnDecision = row => row?.decisions?.[0]?.decision ?? row;
 export const toolName = event => typeof event.tool_name === 'string' ? event.tool_name.split(/[.:/]/).at(-1) : '';
 export const toolCommand = event => typeof event.tool_input === 'string' ? event.tool_input : event.tool_input?.command ?? event.tool_input?.cmd ?? event.tool_input?.CommandLine ?? '';
+export const delegationTool = event => toolName(event).replace(/^mcp__.+__/, '');
+export const reviewDispatch = event => delegationTool(event) === 'delegate_task' && event.tool_input?.role === 'review';
 const nativeFileWriter = /^(write|edit|multiedit|apply_patch|(?:mcp__\w+__)?(?:write_file|write_text_file|append_file|edit_file|patch_file|create_file|delete_file|move_file))$/i;
 const shellTool = /^(bash|exec_command|shell_command|shell|run_command)$/i;
 const fileCommands = /^(?:set-content|add-content|clear-content|out-file|new-item|remove-item|move-item|copy-item|rename-item|rm|rmdir|mkdir|mv|cp|touch|tee|truncate|del|erase|ren)$/i;
 export const nativeFileTool = event => nativeFileWriter.test(toolName(event));
-export const modifyingTool = event => nativeFileTool(event) ||
+// T3 validates role names. Research, design, test and review can start without an implementation decision.
+export const implementationDelegate = event => delegationTool(event) === 'delegate_task' &&
+  [undefined, 'general', 'implementation'].includes(event.tool_input?.role);
+export const modifyingTool = event => nativeFileTool(event) || implementationDelegate(event) ||
   (shellTool.test(toolName(event)) && commandSegments(toolCommand(event)).some(writesFromShell));
 const words = command => (command.match(/(?:[^\s"']+|"(?:\\.|[^"\\])*"|'[^']*')+/g) ?? []).map(word => word.replace(/"((?:\\.|[^"\\])*)"|'([^']*)'/g, (_, double, single) => double === undefined ? single : double.replace(/\\(["\\])/g, '$1')));
 const valueFlags = new Set(['-C', '--git-dir', '--work-tree', '--prefix', '--cwd', '--registry', '--dir', '--repo', '-R', '--hostname', '--header', '-H', '--method', '-X', '--jq', '-q', '--template', '-t', '--field', '-F', '--raw-field', '-f', '--input', '--cache', '--preview', '-p', '--json', '--limit', '-L', '--branch', '-b', '--commit', '-c', '--job', '-j', '--body-file', '--body', '--record-turn', '--session', '--turn', '--match-head-commit', '--subject', '--author-email']);
@@ -66,11 +76,12 @@ function writesFromShell(command) {
   }
   return false;
 }
-export const reviewResult = (event, policy) => commandSegments(toolCommand(event)).some(command => {
+export const reviewResult = (event, policy) => reviewDispatch(event) || commandSegments(toolCommand(event)).some(command => {
   const { executable, positional, flags } = commandArgs(command);
   if (words(command).some(token => ['--help', '-h'].includes(token))) return false;
   return policy.rearmOn.some(rule => {
-    if (!new RegExp(rule.tool).test(toolName(event))) return false;
+    const name = delegationTool(event);
+    if (!new RegExp(rule.tool).test(['task_status', 't3_thread_read'].includes(name) ? name : toolName(event))) return false;
     if (!rule.gh && !rule.script) return !rule.command || new RegExp(rule.command).test(command);
     if (rule.script) return /^(python(?:3)?|py)$/.test(executable) && !flags.has('-c') && !flags.has('-m') && new RegExp(rule.script).test(positional[0] ?? '');
     const subcommand = rule.gh.split(' ');

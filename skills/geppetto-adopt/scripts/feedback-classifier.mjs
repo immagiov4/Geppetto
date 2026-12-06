@@ -37,8 +37,8 @@ const questions = {
   },
 };
 
-export function feedbackEnabled(event) {
-  return process.env.GEPPETTO_FEEDBACK_CLASSIFIER === '1' &&
+export function feedbackEnabled(event, config) {
+  return config.hooks?.feedbackClassifier?.enabled === true &&
     ['codex', 'claude', 'hermes'].includes(event.harness);
 }
 
@@ -68,7 +68,7 @@ function logClassifier(root, event, jobId, result) {
 }
 
 export async function beginFeedback(root, statePath, state, event, checkpoint, previousReply) {
-  if (!feedbackEnabled(event) || (typeof event.prompt !== 'string' && !checkpoint?.notification)) return;
+  if (typeof event.prompt !== 'string' && !checkpoint?.notification) return;
   const prompt = checkpoint?.notification ? '' : submittedPrompt(event);
   const fingerprint = promptFingerprint(prompt);
   const old = state.feedbackJob;
@@ -123,7 +123,7 @@ export function observeFeedback(state, checkpoint) {
 }
 
 export async function checkFeedback(root, statePath, state, event, staged, override, recordCommand) {
-  if (!feedbackEnabled(event) || !process.env.OPENROUTER_API_KEY?.trim() || event.harness === 'hermes' || state.notificationWake) return {};
+  if (!process.env.OPENROUTER_API_KEY?.trim() || state.notificationWake) return {};
   const job = state.feedbackJob;
   if (!job) return {};
   let status;

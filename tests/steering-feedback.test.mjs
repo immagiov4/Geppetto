@@ -42,6 +42,12 @@ test('review feedback and tool-result envelopes do not become user corrections',
   const write={...event,hook_event_name:'PreToolUse',tool_name:'Write',tool_input:{path:resolve(cwd,'app.mjs'),content:'x'}};
   assert.deepEqual(await handleEvent(write),{});
   await handleEvent({...event,hook_event_name:'PostToolUse',tool_name:'wait_agent',tool_use_id:'review-result'});
+  const blocked = (await handleEvent(write)).hookSpecificOutput;
+  assert.equal(blocked?.permissionDecision, 'deny');
+  assert.match(blocked.permissionDecisionReason, /Record the feedback decision/);
+  await recordTurn(cwd, event.session_id, event.turn_id, {
+    feedback: { applies: true, on: 'A reviewer found a source defect.', action: 'Confirmed the defect in the source.' },
+  });
   assert.deepEqual(await handleEvent(write),{});
   const signal=await recordSignal(cwd,{key:'review-finding',session:event.session_id,category:'verification',text:'A reviewer found a source defect.'});assert.equal(signal.source,'agent');
 });
@@ -53,7 +59,9 @@ test('pending user steering gates edits, while an independently observed hook is
   const event={cwd,session_id:'pending',turn_id:'native',transcript_path:transcript};await handleEvent({...event,hook_event_name:'UserPromptSubmit'});
   const decision={requirements:{changes:false},feedback:{applies:false},frustration:{applies:false}};await recordTurn(cwd,event.session_id,event.turn_id,decision);
   await appendFile(transcript,message('Actually, add a new explicit requirement.'));
-  const observation={...event,hook_event_name:'PostToolUse',tool_name:'wait_agent',tool_use_id:'review-arrives-with-user'};assert.deepEqual(await handleEvent(observation),{});
+  const observation={...event,hook_event_name:'PostToolUse',tool_name:'wait_agent',tool_use_id:'review-arrives-with-user'};
+  const context = (await handleEvent(observation)).hookSpecificOutput?.additionalContext;
+  assert.match(context ?? '', /\$receive-work-feedback.*Scope Checkpoint/);
   const observationInput = { key: 'pending-message', session: event.session_id, category: 'workflow', text: 'Recording the turn requires a screen.' };
   const pendingSignal = await recordSignal(cwd, observationInput);
   assert.equal(pendingSignal.source, 'agent');
@@ -61,7 +69,11 @@ test('pending user steering gates edits, while an independently observed hook is
   const hookIssue = await recordSignal(cwd,{key:'hook-feedback-reblock',session:event.session_id,category:'workflow',source:'agent',text:'The tool hook blocked an unrelated read.'});
   assert.equal(hookIssue.source,'agent');
   const write={...event,hook_event_name:'PreToolUse',tool_name:'Write',tool_input:{path:resolve(cwd,'app.mjs'),content:'x'}};
-  const replies=await Promise.all([handleEvent(write),handleEvent(write)]);assert.equal(replies.filter(r=>r.hookSpecificOutput?.permissionDecision==='deny').length,2);assert.match(replies.find(r=>r.hookSpecificOutput)?.hookSpecificOutput.permissionDecisionReason,/record requirements, feedback, frustration/);
+  const replies = await Promise.all([handleEvent(write), handleEvent(write)]);
+  assert.deepEqual(replies.map(result => result.hookSpecificOutput?.permissionDecision), ['deny', 'deny']);
+  for (const result of replies) {
+    assert.match(result.hookSpecificOutput.permissionDecisionReason, /record requirements, feedback, frustration/i);
+  }
   await recordTurn(cwd,event.session_id,event.turn_id,{...decision,requirements:{changes:true,foundation:false,what:'Explicitly requested additional behavior.'}});
   assert.deepEqual(await handleEvent(write),{});
   const signal=await recordSignal(cwd,{key:'requirements-only',session:event.session_id,category:'workflow',text:'An implementation observation, not user feedback.'});assert.equal(signal.source,'agent');
