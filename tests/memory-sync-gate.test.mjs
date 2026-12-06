@@ -37,8 +37,8 @@ function setup(t, { upstream = false, turnId = 'turn-one', adopted = false } = {
   const send = (hook_event_name, extra) => handleEvent({
     cwd, session_id: 'memory-sync-session', turn_id: turnId, hook_event_name, ...extra,
   }, { home });
-  const writeEvent = path => send('PostToolUse', {
-    tool_name: 'Write', tool_input: { file_path: resolve(memory, path) },
+  const writeEvent = (path, tool_name = 'Write') => send('PostToolUse', {
+    tool_name, tool_input: { file_path: resolve(memory, path) },
   });
   const records = () => get(cwd, projectDataPath(cwd, 'hook-events.jsonl')).trim().split('\n').map(JSON.parse)
     .filter(row => row.hook === 'memorySyncGate');
@@ -88,6 +88,27 @@ test('a shell write blocks even when the first event is PreToolUse and a retry i
   assert.deepEqual(records().map(row => row.status), ['second-stop', 'block', 'second-stop']);
 });
 
+test('the first PostToolUse attributes the reported dirty path to the turn', async t => {
+  const { memory, send, writeEvent, records } = setup(t);
+  put(memory, 'pre-existing.md', 'unrelated pre-existing edit');
+  put(memory, 'tracked.md', 'written before the first hook event');
+  assert.match((await writeEvent('tracked.md')).hookSpecificOutput?.additionalContext ?? '', /You edited bucket memory/);
+  const result = await send('Stop');
+  assert.equal(result.decision, 'block');
+  assert.match(result.reason, /tracked\.md/);
+  assert.doesNotMatch(result.reason, /pre-existing\.md/);
+  assert.deepEqual(records().map(row => [row.status, row.dirtyCount]), [['block', 1]]);
+});
+
+test('a namespaced MCP write is reported as a native bucket write', async t => {
+  const { memory, send, writeEvent } = setup(t);
+  await send('UserPromptSubmit');
+  put(memory, 'tracked.md', 'written with a namespaced tool');
+  assert.match((await writeEvent('tracked.md', 'mcp__filesystem__write_file')).hookSpecificOutput?.additionalContext ?? '',
+    /You edited bucket memory/);
+  assert.equal((await send('Stop')).decision, 'block');
+});
+
 test('the gate counts new unpublished commits and clears after a push', async t => {
   const { memory, send, commit, push, records } = setup(t, { upstream: true });
   put(memory, 'before.md', 'earlier pending commit');
@@ -117,6 +138,28 @@ test('a local-only memory repo requires a commit and passes afterwards', async t
   assert.deepEqual(await send('Stop', { stop_hook_active: true }), {});
   assert.deepEqual(records().map(row => row.status), ['block', 'no-remote']);
 });
+
+for (const remote of ['origin', 'publish']) {
+  test(`the gate counts and clears commits on ${remote} without upstream tracking`, async t => {
+    const { memory, send, commit, git, records } = setup(t, { upstream: true });
+    git('branch', '--unset-upstream');
+    if (remote !== 'origin') {
+      git('remote', 'rename', 'origin', remote);
+      git('remote', 'add', 'origin', fixture(t));
+      git('config', 'branch.main.pushRemote', remote);
+    }
+    await send('UserPromptSubmit');
+    put(memory, 'tracked.md', 'current turn without a tracking upstream');
+    commit();
+    if (remote !== 'origin') git('update-ref', 'refs/remotes/origin/main', 'HEAD');
+    const stopped = await send('Stop');
+    assert.equal(stopped.decision, 'block');
+    assert.match(stopped.reason, /1 unpushed commit\b/);
+    git('push', remote, 'main');
+    assert.deepEqual(await send('Stop', { stop_hook_active: true }), {});
+    assert.deepEqual(records().map(row => [row.status, row.unpushedCount]), [['block', 1], ['clean', 0]]);
+  });
+}
 
 test('switching to an existing branch with unpublished commits does not attribute them to the new turn', async t => {
   const { memory, send, commit, records, git } = setup(t, { upstream: true });

@@ -24,7 +24,7 @@ import { memoryCatalog } from './memory-index.mjs';
 import { nativeMemoryEvent, handleMemoryEvent, memorySyncGate } from './memory-hook.mjs';
 import { placeholderReason } from './gate-sections.mjs';
 import { turnPolicy, decisionFields, toolCommand, nativeFileTool, implementationDelegate, modifyingTool, reviewDispatch, reviewResult, commandArgs, userTurnDecision } from './turn-checks.mjs';
-import { beginReviewFeedback, checkpointHint, checkpoints, confirmReviewFeedback, feedbackReminder, logReviewFeedback, matchesReviewRead, pendingReviewFeedback, readReviewFeedback, requestReviewFeedback, resetReviewFeedback, resolveReviewFeedback, reviewToolFailed } from './review-feedback.mjs';
+import { beginReviewFeedback, checkpointHint, checkpoints, confirmReviewFeedback, feedbackReminder, logReviewFeedback, matchesReviewRead, pendingReviewFeedback, readReviewFeedback, receiveReviewFeedback, requestReviewFeedback, resetReviewFeedback, resolveReviewFeedback, reviewToolFailed } from './review-feedback.mjs';
 import { isAntigravityEvent, normalizeAntigravityEvent, handleAntigravityEvent } from './antigravity.mjs';
 function sectionFeedback(body, cwd, runCommand) {
   const result = runCommand(process.execPath, [fileURLToPath(new URL('./gate-sections.mjs', import.meta.url)), '--pr', '-'], { cwd, input: body });
@@ -462,9 +462,13 @@ async function editingEvent(root, state, statePath, event, policy) {
     if (dispatch) {
       review = await beginReviewFeedback(root, event.session_id, state.base, review, event);
       if (!review) return {};
-    } else if (!matchesReviewRead(event, review) ||
-        event.tool_use_id && !await claimFile(`${path}.${digest(event.tool_use_id)}.received`)) return {};
-    // Generic results preserve the current user decision and never create a new review epoch.
+    } else {
+      if (!matchesReviewRead(event, review)) return {};
+      const marker = event.tool_use_id && `${statePath}.${digest(event.tool_use_id)}.review-result`;
+      if (marker && !await claimFile(marker)) return {};
+      try { review = await receiveReviewFeedback(root, event.session_id, state.base, review); }
+      catch (error) { if (marker) await unlink(marker); throw error; }
+    }
     const additionalContext = feedbackReminder(review?.round ?? 1, dispatch);
     await logReviewFeedback(root, event, 'feedback-result', review, additionalContext);
     return { hookSpecificOutput: { hookEventName: 'PostToolUse', additionalContext } };
@@ -824,7 +828,7 @@ async function completionEvent(event, reviewArchive, home, checkMemory) {
     catch (error) { checkpointError = error; }
   }
   if (!state || (event.turn_id ? state.turn !== event.turn_id : kind === 'UserPromptSubmit' && !event.steering &&
-      (!checkpoint || (checkpoint.userMessage && !completesPendingMessage(state, checkpoint))))) {
+      (event.newHumanPrompt || !checkpoint || (checkpoint.userMessage && !completesPendingMessage(state, checkpoint))))) {
     await ignoreLocalFiles(root, ['/turns.jsonl', '/reviews.jsonl', '/hook-state/', '/hook-events.jsonl']);
     if (hermes && kind !== 'UserPromptSubmit') return {};
     const base = gitProject ? gitOutput(root, ['rev-parse', 'HEAD']) : '';
@@ -892,7 +896,8 @@ async function completionEvent(event, reviewArchive, home, checkMemory) {
     }
   }
   if (fresh && decisionsPolicy.checks.some(check => check.id === 'feedback') &&
-      (checkpoint?.userMessage || kind === 'UserPromptSubmit' && !state.transcript_path && !event.steering && event.harness !== 'antigravity')) {
+      (checkpoint?.userMessage || event.newHumanPrompt ||
+        kind === 'UserPromptSubmit' && !state.transcript_path && !event.steering && event.harness !== 'antigravity')) {
     await resetReviewFeedback(root, event.session_id, state.base);
   }
   if (kind === 'UserPromptSubmit') {

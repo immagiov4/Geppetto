@@ -39,6 +39,7 @@ const nativeFileWriter = /^(write|edit|multiedit|apply_patch|(?:mcp__\w+__)?(?:w
 const shellTool = /^(bash|exec_command|shell_command|shell|run_command)$/i;
 const fileCommands = /^(?:set-content|add-content|clear-content|out-file|new-item|remove-item|move-item|copy-item|rename-item|rm|rmdir|mkdir|mv|cp|touch|tee|truncate|del|erase|ren)$/i;
 export const nativeFileTool = event => nativeFileWriter.test(toolName(event));
+// T3 validates role names. Research, design, test and review can start without an implementation decision.
 export const implementationDelegate = event => delegationTool(event) === 'delegate_task' &&
   [undefined, 'general', 'implementation'].includes(event.tool_input?.role);
 export const modifyingTool = event => nativeFileTool(event) || implementationDelegate(event) ||

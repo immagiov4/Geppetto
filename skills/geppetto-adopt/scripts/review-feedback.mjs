@@ -50,7 +50,7 @@ function toolResponse(event) {
   return response?.structuredContent ?? parseResponse(response?.content?.[0]?.text) ?? response ?? {};
 }
 
-/** Routine delegated reads stay advisory and only match the review launched in this session. */
+/** A delegated read matches only the review launched in this session. */
 export function matchesReviewRead(event, feedback) {
   const name = delegationTool(event);
   if (name === 't3_thread_read') return Boolean(feedback?.childThreadId && event.tool_input?.threadId === feedback.childThreadId);
@@ -86,6 +86,16 @@ export async function beginReviewFeedback(root, session, base, current, event) {
     if (marker) await unlink(marker);
     throw error;
   }
+}
+
+export async function receiveReviewFeedback(root, session, base, current) {
+  const history = await reviewHistory(root, base, current?.since, false);
+  const passed = history.last?.outcome === 'passed' && history.last.key !== current?.lastRecord;
+  const feedback = { ...current, base, round: Math.max(1, passed ? 0 : current?.round ?? 0, history.round),
+    lastRecord: history.last?.key ?? current?.lastRecord, epoch: randomUUID(),
+    awaitingRecord: passed || (current?.awaitingRecord ?? true), resolved: false, checkpoint: undefined };
+  await save(root, session, feedback);
+  return feedback;
 }
 
 export async function confirmReviewFeedback(root, record, session) {

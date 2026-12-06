@@ -311,8 +311,50 @@ test('Antigravity delivers queued review context and retains the one-shot gate o
     message: { role: 'user', content: '[T3 Code: the reviewer finished, not the user.]\n\nOne finding.' } }) + '\n');
   const wake = send('PreInvocation');
   assert.match(wake.injectSteps?.[0]?.systemMessage?.systemMessage ?? '', /Scope Checkpoint/);
-  assert.match(send('PreToolUse', call('fix', 'implementation')).reason ?? '', /Scope Checkpoint/);
+  const blocked = send('PreToolUse', call('fix', 'implementation'));
+  assert.equal(blocked.decision, 'deny');
+  assert.match(blocked.reason ?? '', /Scope Checkpoint/);
   assert.deepEqual(send('PreToolUse', call('retry', 'review')), { decision: 'allow' });
+});
+
+test('Antigravity without a transcript resets review feedback only for a new human request', t => {
+  const cwd = fixture(t), home = fixture(t);
+  initRepo(cwd);
+  put(cwd, '.geppetto/config.json', { ...config(), hooks: { learnNudge: { enabled: false } } });
+  const sid = 'review-without-transcript';
+  const send = (hookEventName, fields = {}) => {
+    const result = agHook(cwd, { hookEventName, conversationId: sid, ...fields }, { home });
+    assert.equal(result.status, 0, result.stderr);
+    return JSON.parse(result.stdout);
+  };
+  const record = () => {
+    const result = invoke('hook.mjs', ['--record-turn', JSON.stringify({
+      requirements: { changes: false }, feedback: { applies: false }, frustration: { applies: false },
+    }), '--session', sid], { cwd, home });
+    assert.equal(result.status, 0, result.stderr);
+  };
+  const call = (id, role) => ({ toolCall: { id, name: 'mcp__t3_code__delegate_task', args: { role, mode: 'async' } } });
+  const first = { invocationNum: 0, lastUserInput: 'Fix the hook' };
+  send('PreInvocation', first);
+  record();
+  send('PostToolUse', call('review-one', 'review'));
+  assert.deepEqual(send('Stop'), {});
+
+  const wake = send('PreInvocation', first);
+  assert.match(wake.injectSteps?.[0]?.systemMessage?.systemMessage ?? '', /Scope Checkpoint/);
+  const resumed = send('PreToolUse', call('resumed-review', 'review'));
+  assert.equal(resumed.decision, 'deny');
+  assert.match(resumed.reason, /Scope Checkpoint/);
+  send('PostToolUse', call('resumed-review', 'review'));
+  assert.deepEqual(send('Stop'), {});
+
+  assert.deepEqual(send('PreInvocation', { ...first, lastUserInput: 'Start a separate task' }), {});
+  assert.deepEqual(send('PreToolUse', call('review-two', 'review')), { decision: 'allow' });
+  send('PostToolUse', call('review-two', 'review'));
+  const next = send('PreToolUse', call('next-fix', 'implementation'));
+  assert.equal(next.decision, 'deny');
+  assert.match(next.reason, /Scope Checkpoint/);
+  assert.doesNotMatch(next.reason, /Review round #2/);
 });
 
 test('Antigravity transcript detects new USER_EXPLICIT USER_INPUT and ignores SYSTEM_MESSAGE', t => {
@@ -683,7 +725,7 @@ test('Antigravity steering preserves review baseline, pre-HEAD repo delivers lea
   assert.match(longDelivered.injectSteps?.[0]?.systemMessage?.systemMessage ?? '', /\$geppetto-learn/);
 });
 
-test('Daemon launches are ignored and legacy 0.25.0 result patterns preserve decisions', t => {
+test('Daemon launches are ignored and legacy 0.25.0 result patterns ask for feedback', t => {
   const cwd = fixture(t);
   initRepo(cwd, { 'src/app.js': 'export const x = 1;\n', 'skills/demo/SKILL.md': '---\nname: demo\ndescription: demo\n---\n' });
   // Simulate an untouched 0.25.0 project config whose rearmOn lacks run_command / invoke_subagent.
@@ -722,7 +764,7 @@ test('Daemon launches are ignored and legacy 0.25.0 result patterns preserve dec
   });
   assert.deepEqual(JSON.parse(editRes.stdout), { decision: 'allow' }, 'Daemon launch preserves the decision');
 
-  // A completed review result matches the legacy pattern and preserves the decision.
+  // Completed results match the legacy pattern and each ask once.
   agHook(cwd, {
     hookEventName: 'PostToolUse', conversationId: sid, transcriptPath: transcript,
     toolCall: { id: 'exec-and', name: 'run_command', args: { CommandLine: 'git status && gh pr view --comments' } },
@@ -731,7 +773,7 @@ test('Daemon launches are ignored and legacy 0.25.0 result patterns preserve dec
     hookEventName: 'PreToolUse', conversationId: sid, transcriptPath: transcript,
     toolCall: { id: 'e-after-and', name: 'edit_file', args: { Path: 'src/app.js' } },
   });
-  assert.equal(JSON.parse(editRes.stdout).decision, 'allow');
+  assert.equal(JSON.parse(editRes.stdout).decision, 'deny');
 
   agHook(cwd, {
     hookEventName: 'PostToolUse', conversationId: sid, transcriptPath: transcript,
@@ -741,7 +783,7 @@ test('Daemon launches are ignored and legacy 0.25.0 result patterns preserve dec
     hookEventName: 'PreToolUse', conversationId: sid, transcriptPath: transcript,
     toolCall: { id: 'e-after-sub', name: 'edit_file', args: { Path: 'src/app.js' } },
   });
-  assert.equal(JSON.parse(editRes.stdout).decision, 'allow');
+  assert.equal(JSON.parse(editRes.stdout).decision, 'deny');
   const events = get(cwd, '.git/geppetto/hook-events.jsonl').trim().split('\n').map(JSON.parse);
   assert.equal(events.filter(row => row.status === 'feedback-result').length, 2);
 });

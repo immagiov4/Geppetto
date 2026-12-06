@@ -122,7 +122,7 @@ test('Stop does not wait for a pending classifier or reuse its late verdict', as
 
 test('the legacy environment flag alone cannot activate the classifier', t => {
   for (const setting of [null, { enabled: false }]) {
-    const off = setup(t, 'codex', { GEPPETTO_FEEDBACK_CLASSIFIER: '1', OPENROUTER_API_KEY: '' }, setting);
+    const off = setup(t, 'codex', { GEPPETTO_FEEDBACK_CLASSIFIER: '1' }, setting);
     off.send('UserPromptSubmit', { prompt: correction });
     assert.equal(off.send('Stop').decision, undefined);
     assert.equal(existsSync(off.requests), false);

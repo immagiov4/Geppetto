@@ -12,6 +12,7 @@ export const hookWorkBudgetMs = 25_000;
 const digest = text => createHash('sha256').update(text).digest('hex'); export const decisionPath = (root, session, turn) => resolve(root, '.geppetto/hook-state', `decision-${digest(session)}-${digest(turn)}.json`);
 export const currentDecision = decision => decision && typeof decision.epoch === 'string' && decision.value && Array.isArray(decision.decisions) && decision.decisions.length ? decision : null; export const turnStatePath = (root, session, turn) => resolve(root, '.geppetto/hook-state', `review-turn-${digest(session)}${turn ? '-' + digest(turn) : ''}.json`);
 export const promptFingerprint = text => digest(text.trim().replace(/\r\n/g, '\n'));
+export const isT3Notification = text => /^\[T3 Code: [^\r\n]+, not the user\.\]\r?\n\r?\n/.test(text);
 export async function readTurnState(root, session, turn) {
   const activePath = turnStatePath(root, session);
   await rejectSymlinks(activePath);
@@ -49,7 +50,7 @@ export async function messageCheckpoint(path, cursor) {
       if (record.isMeta === true) continue;
       if (record.promptSource === 'system' ||
           (record.entrypoint === 't3-code' && record.promptSource === 'sdk' && typeof message.content === 'string' &&
-           /^\[T3 Code: [^\r\n]+, not the user\.\]\r?\n\r?\n/.test(message.content))) {
+           isT3Notification(message.content))) {
         notification = true;
         continue;
       }

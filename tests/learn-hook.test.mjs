@@ -1,5 +1,5 @@
 import { projectDataPath } from '../skills/geppetto-adopt/scripts/project-records.mjs';
-import { test } from 'node:test';
+import { before, test } from 'node:test';
 import assert from 'node:assert/strict';
 import { existsSync, mkdirSync, rmdirSync } from 'node:fs';
 import { resolve } from 'node:path';
@@ -7,9 +7,24 @@ import { createHash } from 'node:crypto';
 import { fixture, put, get, git, config, invoke } from './helpers.mjs';
 import { handleEvent } from '../skills/geppetto-adopt/scripts/hook.mjs';
 
+before(t => {
+  const home = fixture(t);
+  const saved = { HOME: process.env.HOME, USERPROFILE: process.env.USERPROFILE };
+  Object.assign(process.env, { HOME: home, USERPROFILE: home });
+  t.after(() => {
+    for (const [key, value] of Object.entries(saved)) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+  });
+});
+
 test('long turns share one reminder for an unchanged key set and Stop stays silent', async t => {
   const cwd = fixture(t); git(cwd, ['init', '-q']);
-  put(cwd, '.geppetto/config.json', { ...config(), hooks: { learnNudge: { enabled: true, benchmark: null, minToolCalls: 2, minDurationMs: 1000 } } });
+  put(cwd, '.geppetto/config.json', { ...config(), hooks: {
+    learnNudge: { enabled: true, benchmark: null, minToolCalls: 2, minDurationMs: 1000 },
+    signalLearning: { minSessions: 1 },
+  } });
   const send = (name, session, now, extra = {}) => handleEvent({ hook_event_name: name, session_id: session, cwd, tool_name: 'Read', tool_input: { path: 'notes' }, ...extra }, { now: () => now });
   await send('UserPromptSubmit', 'first', 0); await send('PreToolUse', 'first', 100);
   assert.deepEqual(await send('PostToolUse', 'first', 200), {});
@@ -37,10 +52,21 @@ test('long turns share one reminder for an unchanged key set and Stop stays sile
   assert.deepEqual(await send('Stop', 'second', 5500), {}, 'wall time starts at the first call');
   assert.ok((await send('PostToolUse', 'second', 6000)).hookSpecificOutput.additionalContext, 'one long command qualifies when it finishes');
   assert.deepEqual(await send('Stop', 'second', 7000), {});
+
+  const signal = invoke('signal.mjs', ['Check the saved result', '--key', 'new-fixture-signal', '--session', 'fixture-source',
+    '--category', 'workflow'], { cwd });
+  assert.equal(signal.status, 0, signal.stderr);
+  await send('UserPromptSubmit', 'first', 1300);
+  await send('PreToolUse', 'first', 1400);
+  await send('PreToolUse', 'first', 1500);
+  const renewed = await send('PostToolUse', 'first', 1600);
+  assert.match(renewed.hookSpecificOutput?.additionalContext ?? '', /Open keys: \["new-fixture-signal"\]/);
+  assert.deepEqual(await send('Stop', 'first', 1700), {});
   const logs = get(cwd, projectDataPath(cwd, 'hook-events.jsonl')).trim().split('\n').map(JSON.parse);
   const nudges = logs.filter(row => row.hook === 'learnNudge');
-  assert.equal(nudges.length, 2); assert.equal(nudges[0].toolCalls, 2); assert.equal(nudges[0].elapsedMs, 300); assert.equal(nudges[1].toolCalls, 1); assert.equal(nudges[1].elapsedMs, 1000);
+  assert.deepEqual(nudges.map(row => [row.toolCalls, row.elapsedMs]), [[2, 300], [1, 1000], [2, 200]]);
   assert.notEqual(nudges[0].session, nudges[1].session);
+  assert.equal(nudges[0].session, nudges[2].session);
   assert.equal(nudges[0].hook, 'learnNudge'); assert.equal(nudges[0].modelCalls, 0); assert.equal(nudges[0].costUsd, 0);
   assert.equal(nudges[0].event, 'PostToolUse');
   assert.equal(git(cwd, ['check-ignore', '.geppetto/hook-events.jsonl']).status, 0);

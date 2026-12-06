@@ -96,3 +96,31 @@ test('Hermes requests positive-only decisions on entry and records direct turns 
     assert.ok(diagnostics.some(row => row.turnId === 'learning-error' && row.hook === 'completion' && row.status === 'error'));
   } finally { rmSync(directory, { recursive: true, force: true }); }
 });
+
+test('Hermes sends prompt text only when classifier configuration explicitly enables it', t => {
+  const directory = mkdtempSync(join(tmpdir(), 'hermes-classifier-'));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  const plugin = join(directory, 'plugin');
+  cpSync('skills/geppetto-adopt/assets/templates/hooks/hermes', plugin, { recursive: true });
+  mkdirSync(join(directory, '.geppetto'));
+  writeFileSync(join(plugin, 'settings.json'), JSON.stringify({ projectRoot: directory }));
+  execFileSync('python', ['-B', '-c', `
+import json, runpy, sys
+from pathlib import Path
+hooks = runpy.run_path(sys.argv[1])
+config = Path(sys.argv[2]) / '.geppetto' / 'config.json'
+observed = []
+def bridge(event):
+    observed.append(event)
+    return {'memory': '', 'turnChecks': '', 'learning': ''}
+before_turn = hooks['before_turn']
+before_turn.__globals__['_run'] = bridge
+for settings in ([], {'hooks': 'invalid'}, {'hooks': {'feedbackClassifier': {'enabled': 1}}}):
+    config.write_text(json.dumps(settings), encoding='utf-8')
+    before_turn(session_id='entry', user_message='synthetic prompt')
+    assert 'prompt' not in observed[-1], observed[-1]
+config.write_text(json.dumps({'hooks': {'feedbackClassifier': {'enabled': True}}}), encoding='utf-8')
+before_turn(session_id='entry', user_message='synthetic prompt')
+assert observed[-1]['prompt'] == 'synthetic prompt'
+`, join(plugin, '__init__.py'), directory], { windowsHide: true });
+});

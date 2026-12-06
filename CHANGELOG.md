@@ -2,10 +2,12 @@
 
 ## 0.36.0
 
-- Review results remind the agent to run the Scope Checkpoint. A delegated review or a recorded finding asks for one decision before a local edit, delegated fix or repeat review. Starting with round two, the feedback record names the chosen checkpoint. This aims to reduce repeat reviews of the same defects. It can add one pause per round and extra context, both visible in `hook-events.jsonl`.
+- Review results remind the agent to run the Scope Checkpoint. A review launch, delivered result or recorded finding can each prompt for feedback before an edit, delegated fix or repeat review. Starting with round two, the feedback record names the chosen checkpoint. Prompts and pauses appear in `hook-events.jsonl`.
 - The requirements check opens Geppetto Spec and keeps screening receipts valid under the existing rules. The first implementation delegation without a turn decision asks for one, including through Antigravity.
 - Stop asks once when the turn leaves bucket-memory edits uncommitted or commits unpublished. Native memory writes also get a delivery reminder.
-- The feedback classifier requires project opt-in. Learning reminders skip repeated signal sets across a session, with an exception for a new episode with recorded frustration or correction.
+- Learning reminders skip repeated signal sets across a session, with an exception for a new episode with recorded frustration or correction.
+- Migration: set `hooks.feedbackClassifier.enabled` to `true` in `.geppetto/config.json` to enable the classifier. This replaces `GEPPETTO_FEEDBACK_CLASSIFIER=1`.
+- Update the plugins (Claude Code, Codex, Antigravity) and reapprove Codex hooks if `install.mjs --check-update` reports them untrusted.
 
 ## 0.35.5
 

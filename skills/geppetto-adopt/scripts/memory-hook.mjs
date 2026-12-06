@@ -8,16 +8,17 @@ import { logHookEvent } from './hook-events.mjs';
 import { redact } from './signal.mjs';
 import { memoryCatalog, memoryIndex } from './memory-index.mjs';
 import { withTurnLock } from './turn-messages.mjs';
+import { toolName } from './turn-checks.mjs';
 
 const digest = text => createHash('sha256').update(text).digest('hex');
 function writtenPaths(event) {
-  const tool = typeof event.tool_name === 'string' ? event.tool_name.split(/[.:/]/).at(-1).toLowerCase() : '';
+  const tool = toolName(event).replace(/^mcp__\w+__/i, '').toLowerCase();
   const input = event.tool_input;
   if (tool === 'apply_patch') {
     const patch = typeof input === 'string' ? input : input?.input ?? input?.patch ?? '';
     return typeof patch === 'string' ? [...patch.matchAll(/^\*\*\* (?:Add File|Update File|Delete File|Move to): (.+)\r?$/gm)].map(match => match[1].trim()) : [];
   }
-  if (!['write', 'edit', 'multiedit', 'write_file', 'edit_file'].includes(tool)) return [];
+  if (!['write', 'edit', 'multiedit', 'write_file', 'write_text_file', 'append_file', 'edit_file'].includes(tool)) return [];
   const edits = Array.isArray(input?.edits) ? input.edits : [];
   return [input?.file_path ?? input?.path ?? input?.Path, ...edits.map(edit => edit?.file_path ?? edit?.path ?? edit?.Path)].filter(path => typeof path === 'string');
 }
@@ -31,6 +32,22 @@ async function fileDigest(file) {
   return hash.digest('hex');
 }
 
+function publishedRevisions(git, branch, trackingRef, trackingRemote) {
+  if (trackingRemote && trackingRemote !== '.') return [`^${trackingRef}`];
+  const remotes = git(['remote']).split(/\r?\n/).filter(Boolean);
+  if (!remotes.length) return [];
+  if (branch === '(detached)') return ['--not', '--remotes', '--not'];
+  const configuredRemote = git(['config', '--default', '', '--get', `branch.${branch}.pushRemote`]) ||
+    git(['config', '--default', '', '--get', 'remote.pushDefault']) ||
+    git(['config', '--default', '', '--get', `branch.${branch}.remote`]);
+  const remote = remotes.includes(configuredRemote) ? configuredRemote
+    : remotes.includes('origin') ? 'origin' : remotes.length === 1 ? remotes[0] : null;
+  if (!remote) return ['--not', '--remotes', '--not'];
+  const ref = `refs/remotes/${remote}/${branch}`;
+  if (git(['for-each-ref', '--format=%(refname)', ref]).split(/\r?\n/).includes(ref)) return [`^${ref}`];
+  return ['--not', `--remotes=${remote}`, '--not'];
+}
+
 async function memorySnapshot(localPath, git, { captureBranchTips = false } = {}) {
   // An absent .git must not make Git inspect an enclosing project instead.
   await lstat(resolve(localPath, '.git'));
@@ -42,11 +59,11 @@ async function memorySnapshot(localPath, git, { captureBranchTips = false } = {}
   const branchRef = `refs/heads/${branch}`;
   const hasUpstream = entries.some(entry => entry.startsWith('# branch.upstream '));
   const branches = captureBranchTips || hasUpstream
-    ? git(['for-each-ref', '--format=%(objectname) %(refname) %(upstream:remotename)',
+    ? git(['for-each-ref', '--format=%(objectname) %(refname) %(upstream) %(upstream:remotename)',
       captureBranchTips ? 'refs/heads' : branchRef]).split(/\r?\n/).filter(Boolean).map(line => line.split(' '))
     : [];
-  const remote = branches.find(([, ref]) => ref === branchRef)?.[2];
-  const upstream = Boolean(remote && remote !== '.');
+  const [, , trackingRef, trackingRemote] = branches.find(([, ref]) => ref === branchRef) ?? [];
+  const published = publishedRevisions(git, branch, trackingRef, trackingRemote);
   const dirty = new Map();
   for (const entry of entries) {
     if (!entry || entry.startsWith('# ')) continue;
@@ -64,7 +81,7 @@ async function memorySnapshot(localPath, git, { captureBranchTips = false } = {}
     dirty.set(path, digest(JSON.stringify([dirty.get(path), metadata, content])));
   }
   return {
-    head: head === '(initial)' ? null : head, upstream, dirty: Object.fromEntries(dirty),
+    head: head === '(initial)' ? null : head, published, dirty: Object.fromEntries(dirty),
     ...(captureBranchTips && { branchTips: branches.map(([oid]) => oid) }),
   };
 }
@@ -91,11 +108,13 @@ async function trackBucketTurn(project, path, localPath, git, event) {
     const prior = newPrompt ? null : await jsonFile(path, null);
     const state = prior?.localPath === localPath ? prior
       : { localPath, turn: event.turn_id ?? randomUUID(), ...await memorySnapshot(localPath, git, { captureBranchTips: true }), touched: [] };
+    // A native write can be the first event, in which case its reported paths are already dirty.
+    if (state !== prior) for (const name of paths) delete state.dirty[name];
     const firstWrite = paths.length && !state.touched.length;
     state.touched = [...new Set([...state.touched, ...paths])];
     if (state !== prior || paths.length) await atomicJson(path, state, { mode: 0o600 });
     if (!firstWrite) return {};
-    const publish = state.upstream ? ' and push' : '';
+    const publish = (state.published?.length || state.upstream) ? ' and push' : '';
     const additionalContext = `You edited bucket memory (${localPath}). Before ending the turn, commit only your own paths with Memory-Event: save|refactor|remove${publish} ($geppetto-memory).`;
     return { hookSpecificOutput: { hookEventName: 'PostToolUse', additionalContext } };
   });
@@ -110,22 +129,22 @@ async function bucketStop(path, localPath, git, event, log) {
   const current = await memorySnapshot(localPath, git);
   const dirty = Object.keys(current.dirty).filter(name => current.dirty[name] !== baseline.dirty[name]);
   let unpushedCount = 0;
-  if (current.upstream && current.head && current.head !== baseline.head) {
+  if (current.published.length && current.head && current.head !== baseline.head) {
     // Exclude commits already reachable from any local branch at turn entry.
     const priorTips = new Set([baseline.head, ...baseline.branchTips].filter(Boolean));
     const input = [...priorTips].map(oid => `^${oid}\n`).join('');
-    unpushedCount = Number(git(['rev-list', '--count', current.head, '^@{u}', '--stdin'], { input }));
+    unpushedCount = Number(git(['rev-list', '--count', current.head, ...current.published, '--stdin'], { input }));
   }
   const pending = dirty.length > 0 || unpushedCount > 0;
   const block = pending && !event.stop_hook_active && await claimFile(`${path}.${digest(baseline.turn)}.blocked`);
-  const status = block ? 'block' : pending ? 'second-stop' : current.upstream ? 'clean' : 'no-remote';
+  const status = block ? 'block' : pending ? 'second-stop' : current.published.length ? 'clean' : 'no-remote';
   await log(status, { dirtyCount: dirty.length, unpushedCount });
   if (!block) return {};
   const changes = [
     dirty.length && `Uncommitted paths: ${dirty.map(name => JSON.stringify(name)).join(', ')}.`,
     unpushedCount && `${unpushedCount} unpushed commit${unpushedCount === 1 ? '' : 's'}.`,
   ].filter(Boolean).join(' ');
-  const publish = current.upstream ? ' and run git push' : '';
+  const publish = current.published.length ? ' and push to the configured remote (git push)' : '';
   return { decision: 'block', reason: `Bucket memory has unfinished work in ${localPath}. ${changes} In that checkout, commit only your own paths with Memory-Event: save|refactor|remove${publish}, following $geppetto-memory step 5.` };
 }
 

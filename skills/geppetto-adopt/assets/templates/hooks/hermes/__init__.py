@@ -50,7 +50,8 @@ def _feedback_enabled():
         config = json.loads(config_path.read_text(encoding='utf-8-sig'))
     except FileNotFoundError:
         return False
-    classifier = (config.get('hooks') or {}).get('feedbackClassifier') or {}
+    hooks = config.get('hooks') if isinstance(config, dict) else None
+    classifier = hooks.get('feedbackClassifier') if isinstance(hooks, dict) else None
     return isinstance(classifier, dict) and classifier.get('enabled') is True
 
 
