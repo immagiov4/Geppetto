@@ -80,10 +80,14 @@ Also accept a finding without a frequent product path when it exposes a material
 privacy, data-loss, corruption, or reliability risk.
 
 Reject the finding when all known triggers require an artificial state the product cannot create,
-contradict current contracts, or have no material consequence. Explain the missing path with code,
-runtime, or contract evidence. "Unlikely" is not enough, and a reviewer's confidence is not proof.
+contradict current contracts, rely on pathological or degenerate inputs with no real product impact,
+or have no material consequence. Also reject speculative or vague findings that hypothesize a failure
+without a concrete trigger or observable consequence. Explain the missing path or lack of material
+impact briefly with code, runtime, or contract evidence. Do not dismiss a real material risk as
+"unlikely", and do not treat a reviewer's confidence or speculation as proof.
 
-Do not add parsers, guards, fallbacks, abstractions, or tests for rejected microcases.
+Do not add parsers, guards, fallbacks, abstractions, or tests "just in case" for rejected or
+speculative microcases.
 
 ## Classify before fixing
 
@@ -95,10 +99,12 @@ One existing invariant is violated inside the PR's intended boundary. Fix the in
 owner. Search the same file, callers, sibling implementations, contracts, and meaningful tests for
 the same pattern. Close the supported problem class, not only the example in the comment.
 
-Bound the class by the authoritative invariant and real execution paths. Do not expand it to every
-format or state that can be imagined. Expand to a sibling only when it has the same invariant, the
-same owning boundary, and a demonstrated supported path. Record the check and stop when any of
-those three conditions is absent.
+Bound the class by the authoritative invariant, real execution paths, and proportionality to the
+validated contract. Do not expand it to every format or state that can be imagined. Expand to a
+sibling only when it has the same invariant, the same owning boundary, and a demonstrated supported
+path. Record the check and stop when any of those three conditions is absent. If closing a comment
+requires a disproportionate test matrix, new abstractions, or rewriting an owner beyond the stated
+outcome, treat it as a scope-checkpoint stop rather than a local fix.
 
 ### Contract gap
 
@@ -115,8 +121,12 @@ cases. Run the architecture stop below before making more fixes.
 
 ### Unsupported finding
 
-No plausible supported path or material risk reaches the report. Reject it with evidence. Check
-whether the reviewer noticed a nearby real problem, but do not invent one to justify a change.
+No plausible supported path or material risk reaches the report, including speculative claims
+without a concrete trigger. Reject it with brief evidence. Check whether the reviewer noticed a
+nearby real problem, but do not invent one to justify a change. A batch dominated by unsupported or
+speculative findings does not lower the evidence bar for remaining items or justify small compromise
+fixes; treat sustained high noise as a signal to stop automatic reviewer re-runs and check with the
+maintainer.
 
 ## Run the scope checkpoint
 
@@ -131,10 +141,16 @@ these as evidence that local fixing must stop:
 - the change now spans modules or user journeys unrelated to the stated outcome;
 - the PR description no longer explains why the touched systems must change;
 - a reviewer asks the implementation to decide product behavior that no approved contract owns;
-- fixing one case predictably creates another exception at the same boundary.
+- fixing one case predictably creates another exception at the same boundary;
+- new findings primarily target defensive code, guards, or tests added in earlier review rounds
+  rather than the original PR contract (feedback-induced churn);
+- repeated review rounds fail to converge—continuing to raise marginal or speculative cases—or
+  review-driven scaffolding and tests grow disproportionately to the validated contract without
+  protecting new real invariants.
 
 Do not use comment count, changed-line count, or elapsed time as the decision rule. Those numbers
-are warning signs. The stop is justified by a change in the kind of solution required.
+are warning signs. The stop is justified by a change in the kind of solution required or by
+non-converging review churn.
 A bounded adjustment to an existing owner already covered by the PR is still a local fix.
 
 ## Apply the architecture stop
@@ -153,7 +169,8 @@ Offer the choices that the evidence supports:
 - redesign the current PR when the shared change is necessary to meet its original contract;
 - restore or narrow the PR to a coherent deliverable, then move the broader work to a separate
   issue and PR;
-- reject the review request when it has no supported path or material risk.
+- reject the review request when it has no supported path or material risk, or stop further review
+  rounds and proceed on the validated contract when remaining findings are low-signal churn.
 
 Ask the maintainer to choose. Do not select a redesign, split work, create an issue, or change a
 product or migration rule by inference. Approval must update the PR contract before an agent
