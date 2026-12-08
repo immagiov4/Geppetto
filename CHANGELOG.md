@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.36.1
+
+- Receive Work Feedback rejects speculative or degenerate findings that lack a concrete trigger or observable impact, keeps fixes and their tests proportionate to the validated contract, and stops review rounds that keep producing churn or no longer converge (#66).
+- Update the plugins (Claude Code, Codex, Antigravity).
+
 ## 0.36.0
 
 - Review results remind the agent to run the Scope Checkpoint. A review launch, delivered result or recorded finding can each prompt for feedback before an edit, delegated fix or repeat review. Starting with round two, the feedback record names the chosen checkpoint. Prompts and pauses appear in `hook-events.jsonl`.
