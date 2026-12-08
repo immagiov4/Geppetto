@@ -2,6 +2,6 @@
 
 ## Version
 
-Bump: yes|no — <why>
+Bump: <yes or no> — <why>
 
 ## Inspectability
