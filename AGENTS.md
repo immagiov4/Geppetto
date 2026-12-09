@@ -58,6 +58,6 @@ Use `node skills/geppetto-adopt/scripts/gate-agents.mjs --file AGENTS.md` after 
 
 ## Decisions
 
-Follow explicit maintainer decisions within the applicable instruction hierarchy. When a decision is missing, identify its concrete consequence and continue independent authorized work while the affected action waits.
+Follow explicit maintainer decisions within the applicable instruction hierarchy. For technical choices within the approved contract, apply a **reversibility tie-breaker**: decide and proceed on reversible, low-blast-radius calls (stating the rollback), and stop for human approval on irreversible risk (user-visible breakage, data loss, meaningful spend, security/access changes, external side effects) or changed product scope/contracts. When a required decision is missing, state its concrete consequence with a recommended default and continue independent authorized work while the affected action waits.
 
 Read `.geppetto/config.json` for adopted project choices and user-level defaults where specified by the owning skill.

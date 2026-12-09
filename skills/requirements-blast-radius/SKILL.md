@@ -51,9 +51,10 @@ Complete when each applicable lifecycle boundary has evidence, its implication a
 Use the heading `Requirements map` so delegated work can recognize the handoff. Keep it short:
 
 - **Outcome:** the user-visible result and steering delta, when applicable.
+- **Non-goals:** behavior, surfaces or edge cases explicitly left unchanged or out of scope.
 - **Surfaces and lifecycle:** requirement → affected surface/owner → `file:line` at the inspected revision → disposition → observable acceptance check. Group rows sharing one requirement.
 - **Technical implications:** decisions the agent can make from existing contracts, with material tradeoffs.
-- **Product questions:** only unresolved scope, policy or preference decisions, with the consequence and a recommended option. State when there are none.
+- **Product questions:** only unresolved scope, policy or preference decisions, framed as 1–3 numbered `(a) recommended vs. (b) alternative` forks with concrete consequences. State when there are none.
 - **Discovery gaps:** uncovered consumers, unavailable evidence or incomplete screen results, and the next useful check.
 
 Mark claims as observed in source, inferred, or runtime-verified according to the evidence. Source inspection establishes requirements and ownership; implementation verification establishes behavior. Continue authorized work independent of unresolved questions; route dependent decisions before implementing them. Update the map when later steering changes the outcome.
