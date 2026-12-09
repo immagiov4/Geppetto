@@ -221,6 +221,67 @@ test('recognized shell writes require a turn decision even next to reads and com
   assert.equal(record(decision).status, 0);
   for (const command of writes) assert.deepEqual(await shell(command), {}, command);
 });
+test('null-device redirections stay read-only while real file redirections still gate', async t => {
+  const { send, record } = project(t);
+  await send('UserPromptSubmit');
+  const shell = command => send('PreToolUse', { tool_name: 'Bash', tool_input: { command } });
+  const reads = [
+    'cat b 2>/dev/null | head',
+    'gh issue view 1 2>/dev/null',
+    'ls >/dev/null 2>&1',
+    'ls 2>> /dev/null',
+    'ls >| /dev/null',
+    'dir 2>NUL',
+    'dir > nul:',
+    'ls 2>"/dev/null"',
+    "ls >'/dev/null'",
+    'dir 2>"NUL"',
+    'Get-Content README.md 2>$null',
+    'Get-Content README.md *> $null',
+    '(Get-Content README.md 2>$null)',
+    '&{Get-Content README.md 2>$null}',
+  ];
+  for (const command of reads) assert.deepEqual(await shell(command), {}, command);
+  const writes = [
+    'cat b 2>/dev/null > out.txt',
+    'cat b > out.txt 2>/dev/null',
+    'cat b 2>/dev/null>out.txt',
+    'echo hi > /dev/null2',
+    'echo hi > /dev/null/out',
+    'echo hi > NUL.txt',
+    'echo hi > $null_backup',
+    "echo hi > '$null'",
+    'echo hi > (Join-Path . out.txt)',
+  ];
+  for (const command of writes) assert.ok(denied(await shell(command)), command);
+  assert.equal(record(decision).status, 0);
+  for (const command of writes) assert.deepEqual(await shell(command), {}, command);
+});
+test('Claude Code PowerShell tool receives the same edit gate and review-result checks as Bash', async t => {
+  const { send, record } = project(t);
+  await send('UserPromptSubmit');
+  const pwsh = command => send('PreToolUse', { tool_name: 'PowerShell', tool_input: { command } });
+  for (const command of ['Get-Content README.md', 'git status', 'Get-Content README.md 2>$null']) {
+    assert.deepEqual(await pwsh(command), {}, command);
+  }
+  const writes = [
+    'Set-Content README.md title',
+    'Set-Content README.md title 2>$null',
+    'Add-Content README.md line',
+    'Out-File README.md',
+    'Remove-Item temp.txt',
+    'echo title > README.md',
+  ];
+  for (const command of writes) assert.ok(denied(await pwsh(command)), command);
+  assert.equal(record(decision).status, 0);
+  for (const command of writes) assert.deepEqual(await pwsh(command), {}, command);
+  assert.equal(reviewResult({ tool_name: 'PowerShell', tool_input: { command: 'gh pr view 12 --comments' } }, defaultReviewPolicy), true);
+  assert.equal(reviewResult({ tool_name: 'PowerShell', tool_input: { command: 'gh run view 12 --log-failed' } }, defaultReviewPolicy), true);
+  for (const legacyTool of ['^(Bash|exec_command|shell_command|shell)$', '^(Bash|exec_command|shell_command|shell|run_command)$']) {
+    const upgraded = turnPolicy({ turnChecks: { rearmOn: [{ tool: legacyTool, gh: 'pr view', flags: ['--comments'] }] } });
+    assert.equal(reviewResult({ tool_name: 'PowerShell', tool_input: { command: 'gh pr view 12 --comments' } }, upgraded), true, legacyTool);
+  }
+});
 test('configuration generates questions, validation and custom skill instructions; empty checks stay quiet', async t => {
   const { cwd, home, send, edit, rows } = project(t, { turnChecks: [{ id: 'privacy', question: 'Does this edit expose private material?', skill: 'privacy-review' }] });
   const originalEnvironment = { ...process.env }; t.after(() => restoreEnv(originalEnvironment));

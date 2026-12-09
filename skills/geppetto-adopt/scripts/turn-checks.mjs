@@ -2,7 +2,8 @@ import { UsageError } from './common.mjs';
 import { readFileSync } from 'node:fs';
 export const defaultTurnChecks = JSON.parse(readFileSync(new URL('./turn-checks.json', import.meta.url), 'utf8'));
 const legacyRearmTools = new Map([
-  ['^(Bash|exec_command|shell_command|shell)$', '^(Bash|exec_command|shell_command|shell|run_command)$'],
+  ['^(Bash|exec_command|shell_command|shell)$', '^(Bash|PowerShell|exec_command|shell_command|shell|run_command)$'],
+  ['^(Bash|exec_command|shell_command|shell|run_command)$', '^(Bash|PowerShell|exec_command|shell_command|shell|run_command)$'],
   ['^(wait_agent|Task|Agent|task_result)$', '^(wait_agent|Task|Agent|task_result|invoke_subagent|task_status|t3_thread_read)$'],
   ['^(wait_agent|Task|Agent|task_result|invoke_subagent)$', '^(wait_agent|Task|Agent|task_result|invoke_subagent|task_status|t3_thread_read)$'],
 ]);
@@ -36,7 +37,7 @@ export const toolCommand = event => typeof event.tool_input === 'string' ? event
 export const delegationTool = event => toolName(event).replace(/^mcp__.+__/, '');
 export const reviewDispatch = event => delegationTool(event) === 'delegate_task' && event.tool_input?.role === 'review';
 const nativeFileWriter = /^(write|edit|multiedit|apply_patch|(?:mcp__\w+__)?(?:write_file|write_text_file|append_file|edit_file|patch_file|create_file|delete_file|move_file))$/i;
-const shellTool = /^(bash|exec_command|shell_command|shell|run_command)$/i;
+const shellTool = /^(bash|powershell|exec_command|shell_command|shell|run_command)$/i;
 const fileCommands = /^(?:set-content|add-content|clear-content|out-file|new-item|remove-item|move-item|copy-item|rename-item|rm|rmdir|mkdir|mv|cp|touch|tee|truncate|del|erase|ren)$/i;
 export const nativeFileTool = event => nativeFileWriter.test(toolName(event));
 // T3 validates role names. Research, design, test and review can start without an implementation decision.
@@ -58,9 +59,16 @@ export function commandArgs(command, { strictPrefix = false, argumentFlags = val
   return { executable, positional, flags };
 }
 export const commandSegments = command => (command.match(/(?:[<>]&[\d-]+|>\||[^"';&|\r\n]|"(?:\\.|[^"\\])*"|'[^']*')+/g) ?? ['']);
+const nullTarget = /^(?:\/dev\/null|nul:?|\$null)$/i;
+const quotedNullTarget = /^(?:\/dev\/null|nul:?)$/i;
 function writesFromShell(command) {
-  const unquoted = command.replace(/"(?:\\.|[^"\\])*"|'[^']*'|\\[<>]/g, 'x');
-  if (/(?:>>|>\|?)(?![>&])\s*[^&\s]/.test(unquoted)) return true;
+  const unquoted = command.replace(/"((?:\\.|[^"\\])*)"|'([^']*)'|\\[<>]/g, (_, double, single) => {
+    const text = double ?? single;
+    return text !== undefined && quotedNullTarget.test(text) ? text : 'x';
+  });
+  for (const [, target] of unquoted.matchAll(/(?:>>|>\|?)(?![>&])\s*([^\s&;|<>)}]+)/g)) {
+    if (!nullTarget.test(target)) return true;
+  }
   const [name, ...args] = words(command), executable = name?.split(/[\\/]/).at(-1)?.replace(/\.exe$/i, '').toLowerCase();
   if (fileCommands.test(executable ?? '')) return !args.some(arg => /^-(?:whatif|help|-help)$/i.test(arg));
   if (executable === 'tee-object') return !args.some(arg => /^-variable$/i.test(arg));
