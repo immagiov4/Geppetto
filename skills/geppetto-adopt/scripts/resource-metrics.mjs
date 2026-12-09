@@ -45,7 +45,7 @@ export async function captureResources(event, { home = userHome(), runCommand = 
   let root = resolve(event.cwd ?? '.');
   try {
     root = await projectRoot(root);
-    if (!await exists(resolve(root, '.git'))) return;
+    if (!await exists(resolve(root, '.git')) || !await exists(resolve(root, '.geppetto/config.json'))) return;
     const path = turnStatePath(root, event.session_id) + '.resources.json';
     if (event.hook_event_name === 'SessionStart') {
       await ignoreLocalFiles(root, ['/hook-state/']);

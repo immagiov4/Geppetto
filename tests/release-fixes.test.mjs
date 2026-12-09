@@ -1,6 +1,7 @@
 import { projectDataPath } from '../skills/geppetto-adopt/scripts/project-records.mjs';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { existsSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { createHash } from 'node:crypto';
 import { fixture, put, get, git, invoke, config, repo, reviewFixture } from './helpers.mjs';
@@ -100,4 +101,26 @@ test('SessionStart keeps the turn command scoped to repositories where the compl
   const root = fixture(t), home = fixture(t);
   put(root, '.geppetto/config.json', { ...config(), memory: { choice: 'none' } });
   assert.deepEqual(await handleEvent({ cwd: root, session_id: 'no-head', hook_event_name: 'SessionStart' }, { home }), {});
+});
+
+test('SessionStart and recordTurn leave non-Geppetto repositories quiet and untouched', async t => {
+  const root = fixture(t), home = fixture(t);
+  for (const args of [['init', '-q'], ['config', 'user.name', 'Fixture'], ['config', 'user.email', 'fixture@example.invalid']]) assert.equal(git(root, args).status, 0);
+  put(root, 'index.html', '<h1>Site</h1>\n');
+  assert.equal(git(root, ['add', '.']).status, 0); assert.equal(git(root, ['commit', '-qm', 'baseline']).status, 0);
+  const start = await handleEvent({ cwd: root, session_id: 'unadopted', hook_event_name: 'SessionStart' }, { home });
+  assert.doesNotMatch(start.hookSpecificOutput?.additionalContext ?? '', /--record-turn/);
+  assert.equal(existsSync(resolve(root, '.geppetto')), false);
+  await assert.rejects(() => recordTurn(root, 'unadopted', undefined, decision), /not adopted/i);
+  assert.equal(existsSync(resolve(root, '.geppetto')), false);
+});
+
+test('recordTurn distinguishes missing session state from turn mismatches and preserves Hermes state', async t => {
+  const root = project(t);
+  await assert.rejects(() => recordTurn(root, 'missing-session', undefined, decision), /No active session state/i);
+  await handleEvent({ cwd: root, session_id: 'active-session', turn_id: 'turn-1', hook_event_name: 'UserPromptSubmit' });
+  await assert.rejects(() => recordTurn(root, 'active-session', 'turn-wrong', decision), /Turn mismatch.*does not match the active session turn/i);
+  const hermesRoot = fixture(t);
+  await handleEvent({ cwd: hermesRoot, session_id: 'hermes-s', turn_id: 'hermes-t1', hook_event_name: 'UserPromptSubmit' }, { harness: 'hermes' });
+  assert.deepEqual(await recordTurn(hermesRoot, 'hermes-s', 'hermes-t1', decision), decision);
 });

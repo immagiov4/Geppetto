@@ -100,6 +100,7 @@ test('directory measurements report a partial result when the budget expires', a
 test('session hooks record resource rows and fail open once on a failed probe', async t => {
   const cwd = fixture(t);
   assert.equal(git(cwd, ['init']).status, 0);
+  put(cwd, '.geppetto/config.json', {});
   const event = { cwd, session_id: 'resources' };
   const runCommand = (command, args) => {
     if (command === 'git') return git(cwd, args);
