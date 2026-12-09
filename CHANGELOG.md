@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.37.1
+
+- Edit gate: ignore output redirections to null devices (`/dev/null`, `NUL`, `NUL:`, `$null`) when classifying read-only shell commands, while continuing to gate real file redirections and null-prefixed filenames (#61).
+- Edit gate and review-result rearming: recognize Claude Code's `PowerShell` tool alongside `Bash` and other shell tools, including upgrading legacy `turnChecks.rearmOn` configs (#62).
+- Update the plugins (Claude Code, Codex, Antigravity) and reapprove Codex hooks if `install.mjs --check-update` reports them untrusted (`turn-checks.mjs` and `turn-checks.json` changed).
+
 ## 0.37.0
 
 - Add pragmatic decision-making and anti-overengineering levers to existing skill owners and the project router template:
