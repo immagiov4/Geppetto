@@ -86,8 +86,9 @@ without a concrete trigger or observable consequence. Explain the missing path o
 impact briefly with code, runtime, or contract evidence. Do not dismiss a real material risk as
 "unlikely", and do not treat a reviewer's confidence or speculation as proof.
 
-Do not add parsers, guards, fallbacks, abstractions, or tests "just in case" for rejected or
-speculative microcases.
+Match severity to real consequence: keep low-blast-radius nits and theoretical hardening out of
+blockers, and only add complexity when the prevented risk justifies it. Do not add parsers, guards,
+fallbacks, abstractions, or tests "just in case" for rejected or speculative microcases.
 
 ## Classify before fixing
 
@@ -164,7 +165,8 @@ review. Report:
 4. the affected owners and behavior;
 5. the smallest viable choices.
 
-Offer the choices that the evidence supports:
+Recommend one default and present the applicable choices from the directions below as numbered
+`(a) recommended vs. (b) alternative` forks (up to 3 per batch when more remain):
 
 - redesign the current PR when the shared change is necessary to meet its original contract;
 - restore or narrow the PR to a coherent deliverable, then move the broader work to a separate

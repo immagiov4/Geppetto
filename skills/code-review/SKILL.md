@@ -71,7 +71,7 @@ When candidates exist, independently check each one against source and contract.
 
 Retain reading limitations even when discovery produces no candidates. The runner preserves prompts, responses, events, usage and source identity. A failed stage or changed material at a wave boundary leaves partial evidence and no final report.
 
-Check each candidate using [receive-work-feedback](../receive-work-feedback/SKILL.md): authoritative requirement, supported path, material consequence and evidence in the change. Reviewer agreement is a clue; code and observations support the decision. A contract ambiguity requires a maintainer decision. The review brief keeps sources read-only.
+Check each candidate using [receive-work-feedback](../receive-work-feedback/SKILL.md): authoritative requirement, supported path, material consequence and evidence in the change. Calibrate severity to concrete consequence and blast radius; exclude style preferences and speculative defensive guards for unsupported states from blockers. Reviewer agreement is a clue; code and observations support the decision. A contract ambiguity requires a maintainer decision. The review brief keeps sources read-only.
 
 To confirm behaviour, run a lightweight reproduction in another copy and compare with the base. Coordinate expensive checks with the repository's gate owner. Distinguish static analysis, executed reproduction and visual verification. When proof remains open, keep the candidate with its limitation.
 

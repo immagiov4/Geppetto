@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.37.0
+
+- Add pragmatic decision-making and anti-overengineering levers to existing skill owners and the project router template:
+  - `geppetto-spec` and `requirements-blast-radius`: explicit `Non-goals`, `physics vs. convention` framing, naming overlapping mechanisms to delete or collapse before adding, and compact `1–3 numbered (a) recommended vs. (b) alternative` decision forks.
+  - `geppetto-reuse-it`: inspect what overlapping half-mechanism or legacy surface can be deleted or collapsed alongside reusing existing primitives.
+  - `geppetto-build`: handle supported paths, stated invariants and `Non-goals` directly; avoid speculative guards, extra config knobs or fallback matrices for unreachable states.
+  - `code-review` and `receive-work-feedback`: calibrate severity to concrete consequence and blast radius without weakening evidence-based verification, and frame architecture-stop choices as `1–3 numbered (a) recommended vs. (b) alternative` forks.
+  - `AGENTS.md` template and project router: add a `reversibility tie-breaker` in `## Decisions` (decide and proceed with a stated rollback on reversible, low-blast-radius technical calls within the approved contract; stop for irreversible risk or changed scope/contracts).
+- Intended effect: fewer defensive guards for unreachable states, fewer inflated low-signal blockers, and faster human steering on open design choices. May worsen: autonomous models over-reaching on product scope if the approved-contract boundary is misread (mitigated by explicit stop criteria in `AGENTS.md` and `receive-work-feedback`).
+- Update the plugins (Claude Code, Codex, Antigravity).
+
 ## 0.36.1
 
 - Receive Work Feedback rejects speculative or degenerate findings that lack a concrete trigger or observable impact, keeps fixes and their tests proportionate to the validated contract, and stops review rounds that keep producing churn or no longer converge (#66).
