@@ -111,8 +111,14 @@ test('SessionStart and recordTurn leave non-Geppetto repositories quiet and unto
   const start = await handleEvent({ cwd: root, session_id: 'unadopted', hook_event_name: 'SessionStart' }, { home });
   assert.doesNotMatch(start.hookSpecificOutput?.additionalContext ?? '', /--record-turn/);
   assert.equal(existsSync(resolve(root, '.geppetto')), false);
+  assert.equal(git(root, ['status', '--porcelain']).stdout, '');
   await assert.rejects(() => recordTurn(root, 'unadopted', undefined, decision), /not adopted/i);
   assert.equal(existsSync(resolve(root, '.geppetto')), false);
+  put(root, '.geppetto/config.json', config());
+  assert.deepEqual(await handleEvent({ cwd: root, session_id: 'unadopted', hook_event_name: 'Stop' }, { home }), {});
+  const eventsPath = projectDataPath(root, 'hook-events.jsonl');
+  const metricErrors = existsSync(eventsPath) ? get(root, eventsPath).trim().split('\n').filter(Boolean).map(JSON.parse).filter(row => row.hook === 'metrics' && row.error) : [];
+  assert.deepEqual(metricErrors, []);
 });
 
 test('recordTurn distinguishes missing session state from turn mismatches and preserves Hermes state', async t => {

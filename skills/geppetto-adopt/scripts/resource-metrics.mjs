@@ -54,7 +54,7 @@ export async function captureResources(event, { home = userHome(), runCommand = 
       return;
     }
     const baseline = await jsonFile(path, null);
-    if (!baseline) throw new Error('Missing SessionStart process snapshot');
+    if (!baseline) return;
     const processes = processDelta(baseline, resourceProbe({ execute: runCommand }), process.pid);
     const volumes = await filesystemProbe('volumes', [root, home, tmpdir()], probeTimeout);
     await appendRecord(root, 'metrics', { kind: 'resource', key: 'stop', host: resourceHost, ts: new Date().toISOString(), sessionId: event.session_id, worktreeCount: worktreePaths(root, runCommand).length, volumes, processes });
