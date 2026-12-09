@@ -45,7 +45,7 @@ export async function captureResources(event, { home = userHome(), runCommand = 
   let root = resolve(event.cwd ?? '.');
   try {
     root = await projectRoot(root);
-    if (!await exists(resolve(root, '.git'))) return;
+    if (!await exists(resolve(root, '.git')) || !await exists(resolve(root, '.geppetto/config.json'))) return;
     const path = turnStatePath(root, event.session_id) + '.resources.json';
     if (event.hook_event_name === 'SessionStart') {
       await ignoreLocalFiles(root, ['/hook-state/']);
@@ -54,7 +54,7 @@ export async function captureResources(event, { home = userHome(), runCommand = 
       return;
     }
     const baseline = await jsonFile(path, null);
-    if (!baseline) throw new Error('Missing SessionStart process snapshot');
+    if (!baseline) return;
     const processes = processDelta(baseline, resourceProbe({ execute: runCommand }), process.pid);
     const volumes = await filesystemProbe('volumes', [root, home, tmpdir()], probeTimeout);
     await appendRecord(root, 'metrics', { kind: 'resource', key: 'stop', host: resourceHost, ts: new Date().toISOString(), sessionId: event.session_id, worktreeCount: worktreePaths(root, runCommand).length, volumes, processes });

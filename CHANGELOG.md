@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.37.2
+
+- `SessionStart` and resource-metrics capture no longer inject turn-recording instructions or create `.geppetto/hook-state/` in repositories that have not adopted Geppetto (missing `.geppetto/config.json`), matching the completion gate's adoption boundary (#73).
+- `--record-turn` now distinguishes non-adopted repositories (without creating `.geppetto/`), missing active session state, and active-turn ID mismatches without exposing private data (#73).
+- Update the plugins (Claude Code, Codex, Antigravity) and reapprove Codex hooks if `install.mjs --check-update` reports them untrusted (`hook.mjs` and `resource-metrics.mjs` changed).
+
 ## 0.37.1
 
 - Edit gate: ignore output redirections to null devices (`/dev/null`, `NUL`, `NUL:`, `$null`) when classifying read-only shell commands, while continuing to gate real file redirections and null-prefixed filenames (#61).

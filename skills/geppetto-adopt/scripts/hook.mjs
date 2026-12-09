@@ -191,18 +191,16 @@ async function sessionStart(event, options) {
     memory = { ...memory, hookSpecificOutput: { ...memory.hookSpecificOutput, hookEventName: 'SessionStart', additionalContext } };
   }
   await compileIntegrations(root, options);
-  if (!hasHead) return memory;
-  if (adopted) {
-    const policy = await reviewPolicy(root);
-    const statePath = turnStatePath(root, event.session_id);
-    if (policy.enabled !== false) await withTurnLock(`${statePath}.lock`, async () => {
-      const path = `${statePath}.startup-review.json`;
-      if (await exists(path)) return;
-      await ignoreLocalFiles(root, ['/hook-state/']);
-      const { snapshot, spans } = await reviewSnapshot(root, 'HEAD', policy, 'dirty');
-      await atomicJson(path, Object.fromEntries(Object.entries(spans ?? {}).map(([name, range]) => [name, digest(snapshot.slice(...range))])));
-    });
-  }
+  if (!adopted || !hasHead) return memory;
+  const reviewGatePolicy = await reviewPolicy(root);
+  const statePath = turnStatePath(root, event.session_id);
+  if (reviewGatePolicy.enabled !== false) await withTurnLock(`${statePath}.lock`, async () => {
+    const path = `${statePath}.startup-review.json`;
+    if (await exists(path)) return;
+    await ignoreLocalFiles(root, ['/hook-state/']);
+    const { snapshot, spans } = await reviewSnapshot(root, 'HEAD', reviewGatePolicy, 'dirty');
+    await atomicJson(path, Object.fromEntries(Object.entries(spans ?? {}).map(([name, range]) => [name, digest(snapshot.slice(...range))])));
+  });
   const policy = turnPolicy(await jsonFile(resolve(root, '.geppetto/config.json'), {})); if (!policy.checks.length) return memory;
   await ignoreLocalFiles(root, ['/hook-state/']); await mkdir(resolve(root, '.geppetto/hook-state'), { recursive: true });
   if (!await claimFile(`${turnStatePath(root, event.session_id)}.startup`)) return memory;
@@ -250,9 +248,21 @@ function turnDecision(value, checks, reviewRound) {
         (!section.applies || !checkpoints.includes(section.checkpoint))) throw new UsageError(checkpointHint);
   }
   return value; }
-export async function recordTurn(root, session, turn, input) { return withTurnLock(`${turnStatePath(root, session)}.lock`, async () => {
-  const state = currentState(await readTurnState(root, session, turn)); turn ??= state?.turn;
-  if (!state || state.turn !== turn) throw new UsageError('No matching active session and turn; use the command supplied by PreToolUse.');
+export async function recordTurn(root, session, turn, input) {
+  const configPath = resolve(root, '.geppetto/config.json');
+  if (!await exists(configPath) && !await exists(turnStatePath(root, session)) && !(turn && await exists(turnStatePath(root, session, turn)))) {
+    throw new UsageError('This project is not adopted by Geppetto (missing .geppetto/config.json); turn recording is not active here.');
+  }
+  return withTurnLock(`${turnStatePath(root, session)}.lock`, async () => {
+  const state = currentState(await readTurnState(root, session, turn));
+  if (!state) {
+    const active = turn ? currentState(await readTurnState(root, session)) : null;
+    if (active) throw new UsageError('Turn mismatch: the requested --turn does not match the active session turn; use the command supplied by PreToolUse.');
+    if (!await exists(configPath)) throw new UsageError('This project is not adopted by Geppetto (missing .geppetto/config.json); turn recording is not active here.');
+    throw new UsageError('No active session state found for this session; trigger a turn hook or use the command supplied by PreToolUse.');
+  }
+  turn ??= state.turn;
+  if (state.turn !== turn) throw new UsageError('Turn mismatch: the requested --turn does not match the active session turn; use the command supplied by PreToolUse.');
   if (!input || typeof input !== 'object' || Array.isArray(input)) throw new UsageError('Turn decision must be an object.');
   const { learning, ...value } = input;
   const hasLearning = Object.hasOwn(input, 'learning');
