@@ -165,8 +165,8 @@ review. Report:
 4. the affected owners and behavior;
 5. the smallest viable choices.
 
-Recommend one default and present the evidence-supported choices as 1–3 numbered
-`(a) recommended vs. (b) alternative` forks:
+Recommend one default and present the applicable choices from the directions below as numbered
+`(a) recommended vs. (b) alternative` forks (up to 3 per batch when more remain):
 
 - redesign the current PR when the shared change is necessary to meet its original contract;
 - restore or narrow the PR to a coherent deliverable, then move the broader work to a separate
