@@ -136,7 +136,10 @@ test('agents plugin updates use the Codex CLI and cache but keep the installer t
   put(cache, 'plugin.json', { version });
   const commands = [];
   await installWeeklyRelease({ home, version, merged, execute: (program, args) => commands.push([program, ...args]) });
-  assert.deepEqual(commands[0], [resolve(home, cli), 'plugin', 'marketplace', 'upgrade', 'geppetto']);
+  assert.deepEqual(commands.slice(0, 2), [
+    [resolve(home, cli), 'plugin', 'marketplace', 'upgrade', 'geppetto'],
+    [resolve(home, cli), 'plugin', 'add', 'geppetto@geppetto'],
+  ]);
   assert.deepEqual(commands.at(-1), [process.execPath, resolve(cache, 'skills/geppetto-adopt/scripts/install.mjs'), '--target', 'agents', '--user', '--plugin-hooks']);
 });
 
