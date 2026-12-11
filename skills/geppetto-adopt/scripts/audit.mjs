@@ -86,6 +86,7 @@ export async function main(args) {
   const report = { project, screen: await screenSourceStatus(project, { config }), dataDirectory: projectDataPath(project, ''), foundations: foundationReport(config), node: { version: process.versions.node, status: Number(process.versions.node.split('.')[0]) >= 22 ? 'present' : 'absent' }, installed: Object.keys((await jsonFile(resolve(project, '.geppetto/install.json'), { installations: {} })).installations), machine, memory: await memoryReport(project), hostLint: await hostLintReport(project, opts['--verify']), learning: { enabled: config.hooks?.signalLearning?.enabled !== false, mode: 'in-turn', action: null } };
   const home = userHome();
   report.opencode = [project !== home && await openCodeStatus(project, false), await openCodeStatus(home, true)].filter(Boolean);
+  if (report.opencode.length === 2) report.opencodeConflict = 'Both scopes register the same OpenCode plugin ID. Keep one installation for this project.';
   const since = opts['--since'] ? Date.parse(opts['--since']) : -Infinity;
   const screeningRuns = (await localRecords(project, 'hook-events')).filter(row =>
     row.hook === 'requirementsScreen' && Date.parse(row.ts) >= since);
@@ -95,6 +96,7 @@ export async function main(args) {
   report.evidence = await learningAudit(project, { since: opts['--since'] });
   if (opts['--verify']) {
     report.verification = await verify(project);
+    if (report.opencodeConflict) report.verification.push({ name: 'opencode-scope', pass: false, reason: report.opencodeConflict });
     for (const entry of report.opencode) report.verification.push({ name: 'opencode-' + entry.scope, pass: !entry.drift.length, reason: entry.drift.join(', ') });
     if (report.memory.status === 'configured') report.verification.push({ name: 'memory-remote-url', pass: report.memory.remote.matchesConfigured, reason: report.memory.remote.matchesConfigured ? undefined : 'Memory fetch/push remote URL does not equal configured memory.repo' });
     if (report.hostLint.check.status !== 'not-verified') report.verification.push({ name: 'host-affected-file-check', pass: report.hostLint.check.status === 'pass', reason: report.hostLint.check.reason });
@@ -104,6 +106,7 @@ export async function main(args) {
     console.log(`Geppetto audit: ${project}\nNode ${report.node.version} (minimum 22)`);
     console.log(`Runtime data: ${report.dataDirectory}`);
     console.log(`Installed: ${report.installed.join(', ') || 'run adoption'}`);
+    if (report.opencodeConflict && !opts['--verify']) console.log(report.opencodeConflict);
     for (const entry of report.opencode) console.log(`OpenCode (${entry.scope}, ${entry.version}): ${entry.status} ${entry.drift.join(', ')}. Activation unverified. Session memory and successful reads only.`);
     console.log(`Hooks: ${Object.keys(machine.hooks ?? {}).join(', ') || 'run adoption'}`);
     console.log(`Memory: ${report.memory.status}`); console.log(`Unset foundations: ${report.foundations.unset.join(', ') || 'none'}`);

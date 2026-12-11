@@ -37,9 +37,12 @@ export async function proposeUpgrade({ project, manifest, target, version, merge
     git(['clone', '--no-local', '--no-checkout', '--depth=1', '--branch', remote.defaultBranch, '--', remote.url, checkout], temporary);
     git(['checkout', '--detach', remote.base]);
     if (!await upgradeEnabled(checkout)) return { acceptance: 'disabled' };
-    const matches = JSON.parse(gh(['pr', 'list', '--head', branch, '--state', 'all', '--json', 'url,state']));
+    const matches = JSON.parse(gh(['pr', 'list', '--head', branch, '--base', remote.defaultBranch, '--state', 'all', '--json', 'url,state,headRefOid,isCrossRepository,baseRefName']));
     if (matches.length > 1) throw new Error('Multiple pull requests own this upgrade.');
-    if (matches.length) return { pr: matches[0].url, acceptance: matches[0].state.toLowerCase() };
+    const [existing] = matches;
+    if (existing && (existing.isCrossRepository || existing.baseRefName !== remote.defaultBranch || !/^[a-f0-9]{40}$/.test(existing.headRefOid))) {
+      throw new Error('The upgrade pull request has an unexpected source or destination.');
+    }
 
     // Ownership is machine-local. Never stage the seed, even in projects missing the ignore rule.
     const state = resolve(checkout, '.geppetto/install.json');
@@ -52,6 +55,16 @@ export async function proposeUpgrade({ project, manifest, target, version, merge
     if (updated.source.version !== version) throw new Error('The proposed project version differs from the release.');
     await rm(state);
     git(['add', '-A', '--', '.']);
+    // Adoption can track a skill directory that the host ignores for new files.
+    const managed = new Set(Object.values(updated.installations).flatMap(entry => Object.keys(entry.files)));
+    for (const name of git(['ls-files', '-z', '--others', '--ignored', '--exclude-standard']).split('\0')) {
+      if (managed.has(name) && !name.startsWith('.geppetto/')) git(['add', '--force', '--', name]);
+    }
+    if (existing) {
+      git(['fetch', '--no-tags', 'origin', existing.headRefOid]);
+      if (git(['rev-parse', existing.headRefOid + '^{tree}']) !== git(['write-tree'])) throw new Error('The pull request differs from the proposed upgrade.');
+      return { pr: existing.url, acceptance: existing.state.toLowerCase() };
+    }
     if (!git(['diff', '--cached', '--name-only'])) return { acceptance: 'awaiting-install' };
     git(['diff', '--cached', '--check']);
     const ref = 'refs/heads/' + branch;

@@ -47,7 +47,7 @@ In `hook-events.jsonl`, find `feedbackClassifier` and `feedbackStop` rows for th
 
 ## Review gate
 
-Local Stop records `deferred` when a change needs review. Continue editing or wait for the reviewer. To check explicitly, run `node <adopt>/scripts/hook.mjs --check-review --session <id>`. Exit 1 means a review is due. The message gives the comparison base and recording command. A client can request a delivery check at Stop with `review_checkpoint: "delivery"`.
+Local Stop records `deferred` when a change needs review. Continue editing or wait for the reviewer. To check explicitly, run `node <adopt>/scripts/hook.mjs --check-review --session <id>`. Exit 1 means a review is due. The message gives the comparison base and recording command. Publish one locally resolvable source revision per command. Split a multi-branch push or an all-branches push so each revision has its own check. A client can request a delivery check at Stop with `review_checkpoint: "delivery"`.
 
 With `hooks.reviewGate` enabled (the default), PreToolUse checks direct `git push`, `gh pr create` and T3 `pull_request_create` calls. Check explicitly before publishing through a client without these events, through shell wrappers or from another checkout. The gate measures changes from the first observed source state of this session. Follow-up prompts and local commits retain that baseline. A new session or a change to the path exclusions starts a new baseline. A push or PR also checks the commit against the session base so local edits cannot hide a larger committed change. Publish from the checkout containing the reviewed revision.
 

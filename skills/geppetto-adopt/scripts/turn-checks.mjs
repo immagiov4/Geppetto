@@ -63,18 +63,30 @@ export const commandSegments = command => (command.match(/(?:[<>]&[\d-]+|>\||[^"
 export function publicationTarget(event) {
   if (delegationTool(event) === 'pull_request_create') return event.tool_input?.head || 'HEAD';
   if (!shellTool.test(toolName(event))) return;
+  const targets = [];
+  const gitValues = new Set(['-C', '-c', '--git-dir', '--work-tree', '--repo', '--receive-pack', '--exec', '-o', '--push-option']);
   for (const command of commandSegments(toolCommand(event))) {
-    const { executable, positional, flags } = commandArgs(command);
+    const parsed = commandArgs(command);
+    const { executable, positional, flags } = parsed.executable === 'git'
+      ? commandArgs(command, { argumentFlags: gitValues }) : parsed;
     if (['--dry-run', '--help', '-h'].some(flag => flags.has(flag))) continue;
     if (executable === 'gh' && positional[0] === 'pr' && positional[1] === 'create') {
-      return flags.get('--head') || flags.get('-H') || 'HEAD';
+      targets.push(flags.get('--head') || flags.get('-H') || 'HEAD');
     }
     if (executable === 'git' && positional[0] === 'push' && !flags.has('-n') && !flags.has('--delete') && !flags.has('-d')) {
-      const ref = positional[2];
-      if (ref === 'tag' || ref?.startsWith('refs/tags/') || ref?.startsWith(':')) continue;
-      return ref?.split(':')[0].replace(/^\+/, '') || 'HEAD';
+      if (['--all', '--branches', '--mirror'].some(flag => flags.has(flag))) return null;
+      const refs = positional.slice(2);
+      if (!refs.length && !flags.has('--tags')) targets.push('HEAD');
+      for (let i = 0; i < refs.length; i++) {
+        const ref = refs[i].replace(/^\+/, '');
+        if (ref === 'tag') { i++; continue; }
+        if (ref.startsWith('refs/tags/') || ref.startsWith(':')) continue;
+        targets.push(ref.split(':')[0]);
+      }
     }
   }
+  // Ambiguous or multiple sources need separate delivery decisions.
+  return targets.length > 1 ? null : targets[0];
 }
 const nullTarget = /^(?:\/dev\/null|nul:?|\$null)$/i;
 const quotedNullTarget = /^(?:\/dev\/null|nul:?)$/i;

@@ -88,7 +88,10 @@ async function planInstallation({ root, manifest, target, desired, acceptedGener
     const destination = resolve(root, path); await safePath(root, destination); const current = await exists(destination) ? await readFile(destination) : null, currentHash = current ? hash(current) : null;
     observed.set(path, currentHash);
     const content = desired.get(path); const desiredHash = content !== undefined ? hash(content) : null;
-    if (previous[path] && currentHash && currentHash !== previous[path] && !acceptedGenerated.includes(path)) conflicts.push(`${destination}:1: Local edits need reconciliation; preserve or merge them before retrying`);
+    // An accepted upgrade PR may have installed the new payload before the local manifest caught up.
+    const packaged = !generatedPaths.has(path) || path === '.github/workflows/pr-gate.yml';
+    const reconciled = acceptedGenerated.includes(path) || (packaged && current && content && payloadHash(current) === payloadHash(content));
+    if (previous[path] && currentHash && currentHash !== previous[path] && !reconciled) conflicts.push(`${destination}:1: Local edits need reconciliation; preserve or merge them before retrying`);
     const otherHash = retireShared && path.startsWith('.geppetto/bin/') ? null : otherFiles.map(files => files[path]).find(Boolean);
     if (!previous[path] && !otherHash && currentHash) {
       // Git checkouts can normalize text line endings without changing the owned content.
@@ -96,7 +99,7 @@ async function planInstallation({ root, manifest, target, desired, acceptedGener
       overlaps.push({ path, currentHash, desiredHash, disposition: identical ? 'adopt-identical' : 'conflict' });
       if (!identical) conflicts.push(`${destination}:1: Existing file is not owned; reconcile it before installation`);
     }
-    if (!acceptedGenerated.includes(path) && otherFiles.some(files => files[path] && currentHash && files[path] !== currentHash)) conflicts.push(`${destination}:1: Shared file has local edits or inconsistent ownership; reconcile it before installation`);
+    if (!reconciled && otherFiles.some(files => files[path] && currentHash && files[path] !== currentHash)) conflicts.push(`${destination}:1: Shared file has local edits or inconsistent ownership; reconcile it before installation`);
     if (otherHash && desiredHash) sharedUpdates.set(path, desiredHash);
     if (content !== undefined) {
       nextFiles[path] = desiredHash;

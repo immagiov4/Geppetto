@@ -69,12 +69,24 @@ test('local edits accumulate across turns until delivery, even while a delegate 
   assert.equal((await publish('mcp__t3_code__pull_request_create', '')).hookSpecificOutput?.permissionDecision, undefined);
   put(cwd, 'app.mjs', lines(81));
   assert.equal(check().status, 1);
+  assert.notEqual((await publish('Bash', 'git push origin HEAD')).hookSpecificOutput?.permissionDecision, 'deny');
   put(cwd, 'app.mjs', lines(40));
   git(cwd, ['commit', '-qam', 'restore']);
   put(cwd, 'app.mjs', lines(83));
   git(cwd, ['commit', '-qam', 'different candidate']);
   put(cwd, 'app.mjs', lines(40));
   assert.equal((await publish('Bash', 'git push')).hookSpecificOutput?.permissionDecision, 'deny');
+  git(cwd, ['branch', 'topic']);
+  git(cwd, ['checkout', '-q', '-f', 'HEAD~1']);
+  for (const option of ['-q', '-f', '--push-option ci.skip']) {
+    assert.equal((await publish('Bash', 'git push ' + option + ' origin topic')).hookSpecificOutput?.permissionDecision, 'deny');
+  }
+  git(cwd, ['checkout', '-q', 'topic']);
+  put(cwd, 'app.mjs', lines(40));
+  assert.equal((await next('Delivery')).decision, 'block');
+  for (const command of ['git push origin HEAD topic', 'git push --all', 'git push origin HEAD && git push other topic']) {
+    assert.equal((await publish('Bash', command)).hookSpecificOutput?.permissionDecision, 'deny');
+  }
   assert.equal(check().status, 1, 'a local revert cannot conceal the committed revision at delivery');
   assert.equal((await publish('Bash', 'gh pr create --head owner:topic')).hookSpecificOutput?.permissionDecision, 'deny');
 });

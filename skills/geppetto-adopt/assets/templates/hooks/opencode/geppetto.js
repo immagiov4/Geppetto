@@ -7,11 +7,17 @@ export default {
   async setup({ session, tool, location }) {
     const cwd = location.directory;
     const contexts = new Map();
+    await session.hook('experimental.idle', async ({ sessionID }) => { contexts.delete(sessionID); });
     await session.hook('context', async ({ sessionID, system }) => {
       if (!contexts.has(sessionID)) {
         contexts.set(sessionID, handleMemoryEvent({ cwd, hook_event_name: 'SessionStart', session_id: sessionID }));
       }
-      const text = (await contexts.get(sessionID)).hookSpecificOutput?.additionalContext;
+      const pending = contexts.get(sessionID);
+      const result = await pending.catch(error => {
+        if (contexts.get(sessionID) === pending) contexts.delete(sessionID);
+        throw error;
+      });
+      const text = result.hookSpecificOutput?.additionalContext;
       if (text && !system.some(part => part.text === text)) system.push({ type: 'text', text });
     });
     await tool.hook('execute.after', async ({ sessionID, tool, input, status }) => {

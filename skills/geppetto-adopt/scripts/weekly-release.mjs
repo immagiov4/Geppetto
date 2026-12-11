@@ -43,6 +43,8 @@ export async function installWeeklyRelease({ cwd, version, merged, execute, home
     const installed = manifest.installations?.[target];
     const projectInstallations = projects.filter(({ local, owners }) => owners.includes(target) && local.installations[target].plugin);
     if (!installed && !projectInstallations.length) continue;
+    if (installed && /^\d+\.\d+\.\d+$/.test(manifest.source?.version ?? '') &&
+        manifest.source.version.localeCompare(version, 'en', { numeric: true }) > 0) continue;
     let source;
     if (!installed?.plugin && !projectInstallations.length) {
       source = await releaseSource(home, cwd, version, merged, execute);

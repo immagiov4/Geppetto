@@ -40,6 +40,19 @@ for (const user of [false, true]) test('OpenCode ' + (user ? 'user' : 'project')
   assert.equal(get(root, dir + '/opencode.jsonc'), '// local choices');
 });
 
+test('audit flags the duplicate plugin ID when project and user both install OpenCode', t => {
+  const home = fixture(t), cwd = fixture(t);
+  for (const scope of [['--project', cwd], ['--user']]) {
+    const result = invoke('install.mjs', ['--target', 'opencode', ...scope], { cwd, home });
+    assert.equal(result.status, 0, result.stderr);
+  }
+  const audit = invoke('audit.mjs', ['--project', cwd, '--verify', '--json'], { cwd, home });
+  const report = JSON.parse(audit.stdout);
+  assert.equal(report.opencode.length, 2);
+  assert.equal(report.verification.find(check => check.name === 'opencode-scope')?.pass, false);
+  assert.equal(audit.status, 1);
+});
+
 test('project files only refreshes a standalone installation without touching machine state', t => {
   const home = fixture(t), cwd = fixture(t);
   const install = (...args) => invoke('install.mjs', ['--target', 'claude', '--project', cwd, ...args], { cwd, home });
@@ -78,6 +91,10 @@ async function observeSession({ t, cwd, home, plugin, skill }) {
     assert.equal(system.length, 1);
     assert.match(system[0].text, /Synthetic preferences/);
     assert.equal(get(cwd, '.geppetto/hook-events.jsonl').trim().split('\n').length, 1);
+    await hooks['experimental.idle']({ sessionID });
+    await hooks.context({ sessionID, system });
+    assert.equal(system.length, 1);
+    assert.equal(get(cwd, '.geppetto/hook-events.jsonl').trim().split('\n').length, 2);
     const read = { sessionID, tool: 'read', input: { path: skill } };
     await hooks['execute.after']({ ...read, status: 'error' });
     await hooks['execute.after']({ ...read, status: 'completed' });

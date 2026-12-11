@@ -1338,7 +1338,7 @@ def opencode_command(model, label):
             {"env": {**os.environ, "OPENCODE_CONFIG_CONTENT": config}})
 
 
-def opencode_result(args, events, record, response_path):
+def opencode_result(args, events, record, response_path, processes, started):
     require(record["exit_code"] == 0 and events and not any(e["type"] == "error" for e in events),
             "OpenCode review failed")
     session = events[0]["sessionID"]
@@ -1349,11 +1349,24 @@ def opencode_result(args, events, record, response_path):
             "Incomplete OpenCode response")
     record["usage"] = {key + "_tokens": sum(step["tokens"].get(key, 0) for step in steps)
                        for key in ("input", "output", "reasoning")}
-    result = subprocess.run([opencode_executable(), "session", "export", session, "--standalone"],
-                            cwd=Path.home(), capture_output=True, timeout=args.timeout_seconds,
-                            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
-    require(result.returncode == 0, "OpenCode session unavailable")
-    native = json.loads(result.stdout)
+    export = processes.start([opencode_executable(), "session", "export", session, "--standalone"],
+                             cwd=Path.home(), stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    try:
+        remaining = max(0, args.timeout_seconds - (time.monotonic() - started))
+        payload, stderr = export.communicate(timeout=remaining)
+        record["stderr_present"] |= bool(stderr)
+    except BaseException as error:
+        if isinstance(error, subprocess.TimeoutExpired):
+            record["timed_out"] = True
+        kill_process_tree(export)
+        drain_terminated_process(export)
+        raise
+    finally:
+        processes.discard(export)
+        record["elapsed_seconds"] = round(time.monotonic() - started, 3)
+    require(export.returncode == 0, "OpenCode session unavailable")
+    native = json.loads(payload)
     require(native["info"]["id"] == session and native["info"].get("outcome") == "succeeded",
             "OpenCode session did not complete")
     assistants = [m for m in native["messages"] if m["type"] == "assistant"]
@@ -1429,7 +1442,7 @@ def run_call(args, frozen, label, prompt, schema_path, metrics):
     require(not record.get("timed_out"), "Session time limit reached")
     events = [json.loads(line) for line in stdout.splitlines() if line.strip()]
     if opencode:
-        thread = opencode_result(args, events, record, response_path)
+        thread = opencode_result(args, events, record, response_path, processes, started)
     else:
         record["usage"] = check_completion(process.returncode, events)
         threads = [e.get("thread_id") for e in events if e.get("type") == "thread.started"]
@@ -2876,7 +2889,9 @@ if __name__ == "__main__":
                         "OpenCode uses --model provider/model[#variant] instead of Codex options")
             else:
                 require(args.codex, "Codex requires --codex")
-                args.model = args.model or MODEL
+                if args.model is None:
+                    args.model = MODEL
+                require(args.model.strip(), "Codex requires a nonempty model")
                 args.effort = args.effort or "medium"
                 args.gap_effort = args.gap_effort or "medium"
             main(args)

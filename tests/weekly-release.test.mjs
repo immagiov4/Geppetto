@@ -4,7 +4,7 @@ import { createHash } from 'node:crypto';
 import { cpSync, existsSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { test } from 'node:test';
-import { fixture, get, put, scripts } from './helpers.mjs';
+import { fixture, get, invoke, put, scripts } from './helpers.mjs';
 import { finishInstallation } from '../skills/geppetto-adopt/scripts/weekly-publish.mjs';
 import { installWeeklyRelease } from '../skills/geppetto-adopt/scripts/weekly-release.mjs';
 
@@ -23,18 +23,22 @@ test('one isolated upgrade PR survives retries and stays pending after merge unt
   const home = fixture(t), project = fixture(t), url = fixture(t);
   const source = resolve(home, '.geppetto/releases', version);
   cpSync(scripts, resolve(source, 'skills/geppetto-adopt/scripts'), { recursive: true });
+  cpSync(resolve(scripts, '../../../hooks'), resolve(source, 'hooks'), { recursive: true });
+  cpSync(resolve(scripts, '../../../integrations'), resolve(source, 'integrations'), { recursive: true });
   put(source, 'plugin.json', { version });
   put(source, 'release-source.json', { commit: merged });
   put(source, 'package.json', { name: 'geppetto', version });
   put(source, 'skills/sample/SKILL.md', 'new');
   const file = '.claude/skills/sample/SKILL.md';
   const manifest = { version: 1, source: { version: '1.0.0' }, installations: { claude: { files: { [file]: createHash('sha256').update('old').digest('hex') } } } };
-  put(home, '.geppetto/machine.json', { projects: { [project]: { claude: true } } });
+  put(home, '.geppetto/machine.json', { projects: { [project]: { claude: true } }, jobs: {}, hooks: {} });
   git(url, 'init', '--bare', '-b', 'main');
   git(project, 'init', '-b', 'main');
   git(project, 'config', 'user.name', 'Fixture');
   git(project, 'config', 'user.email', 'fixture@example.invalid');
   put(project, file, 'old');
+  put(project, '.gitignore', '.claude/skills/sample/extra.mjs\n');
+  put(source, 'skills/sample/extra.mjs', 'new module');
   put(project, '.geppetto/config.json', { ci: { enabled: false }, weekly: { upgradePullRequest: true } });
   git(project, 'add', '.');
   git(project, 'commit', '-m', 'base');
@@ -43,10 +47,12 @@ test('one isolated upgrade PR survives retries and stays pending after merge unt
   put(project, file, 'dirty');
   put(project, '.geppetto/install.json', manifest);
   const pr = 'https://github.com/fixture/project/pull/42';
-  let creates = 0, state = 'OPEN', branch;
+  let creates = 0, state = 'OPEN', branch, foreign = false;
   const execute = (program, args, cwd) => {
     if (program === 'gh') {
-      if (args[1] === 'list') return JSON.stringify(creates ? [{ url: pr, state }] : []);
+      if (args[1] === 'list') return JSON.stringify(creates ? [{
+        url: pr, state, headRefOid: foreign ? base : git(url, 'rev-parse', branch), isCrossRepository: false, baseRefName: 'main',
+      }] : []);
       assert.equal(args[1], 'create');
       branch = args[args.indexOf('--head') + 1];
       creates++;
@@ -56,13 +62,23 @@ test('one isolated upgrade PR survives retries and stays pending after merge unt
   };
   const pending = resolve(home, 'pending-delivery.json');
   const run = async () => {
-    const delivery = finishInstallation(pending, { version }, { home, version, merged, execute, resolveRemote: () => ({ url, base, defaultBranch: 'main', repository: 'fixture/project' }) });
+    const checkpoint = existsSync(pending) ? JSON.parse(get(home, 'pending-delivery.json')) : { version };
+    const delivery = finishInstallation(pending, checkpoint, { home, version, merged, execute, resolveRemote: () => ({ url, base, defaultBranch: 'main', repository: 'fixture/project' }) });
     await assert.rejects(delivery, /upgrades pending/);
     return JSON.parse(get(home, 'pending-delivery.json')).upgrades;
   };
   const expected = { project, target: 'claude', installed: '1.0.0', proposed: version, pr, acceptance: 'open' };
   assert.deepEqual(await run(), [expected]);
   assert.equal(git(url, 'show', branch + ':' + file), 'new');
+  assert.equal(git(url, 'show', branch + ':.claude/skills/sample/extra.mjs'), 'new module');
+  foreign = true;
+  const [failed] = await run();
+  assert.equal(failed.acceptance, 'failed');
+  assert.equal(failed.pr, pr);
+  foreign = false;
+  put(project, '.geppetto/install.json', {});
+  assert.deepEqual(await run(), [{ ...expected, acceptance: 'missing-installation' }]);
+  put(project, '.geppetto/install.json', manifest);
   assert.equal(git(url, 'ls-tree', branch, '--', '.geppetto/install.json'), '');
   assert.equal(git(url, 'rev-parse', 'main'), base);
   assert.equal(get(project, file), 'dirty');
@@ -76,12 +92,16 @@ test('one isolated upgrade PR survives retries and stays pending after merge unt
   state = 'MERGED';
   assert.deepEqual(await run(), [{ ...expected, acceptance: 'merged' }]);
   assert.equal(creates, 1);
-  manifest.source.version = version;
-  put(project, '.geppetto/install.json', manifest);
+  // Simulate checking out the merged PR while keeping the old local ownership manifest.
+  git(project, 'fetch', url, branch);
+  git(project, 'restore', '--source=FETCH_HEAD', '--', '.claude/skills');
+  const local = invoke(resolve(source, 'skills/geppetto-adopt/scripts/install.mjs'),
+    ['--project', project, '--target', 'claude', '--gate-sha', merged], { cwd: project, home });
+  assert.equal(local.status, 0, local.stderr);
+  assert.equal(JSON.parse(get(project, '.geppetto/install.json')).source.version, version);
+  put(project, file, 'dirty');
   assert.equal((await run())[0].acceptance, 'local-changes');
   put(project, file, 'new');
-  manifest.installations.claude.files[file] = createHash('sha256').update('new').digest('hex');
-  put(project, '.geppetto/install.json', manifest);
   await finishInstallation(pending, { version }, { home, version, merged, execute, resolveRemote: assert.fail });
   assert.equal(existsSync(pending), false);
 });
@@ -102,5 +122,7 @@ test('registered OpenCode copies at or above the release stay local, including u
   const commands = [];
   const upgrades = await installWeeklyRelease({ home, version, merged, resolveRemote: assert.fail, execute: (program, args) => commands.push(args.slice(1)) });
   assert.deepEqual(commands, [['--target', 'opencode', '--user', '--check-update'], ['--target', 'opencode', '--user']]);
+  put(home, '.geppetto/install.json', { source: { version: '2.10.0' }, installations: { opencode: { plugin: false } } });
+  await installWeeklyRelease({ home, version, merged, resolveRemote: assert.fail, execute: assert.fail });
   assert.deepEqual(upgrades, [{ project, target: 'opencode', installed: '2.10.0', proposed: version, acceptance: 'installed' }]);
 });

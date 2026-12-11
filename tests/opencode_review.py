@@ -5,7 +5,7 @@ from types import SimpleNamespace
 import sys
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "skills/code-review/scripts"))
 import run_review as review
@@ -28,16 +28,20 @@ class OpenCodeReview(unittest.TestCase):
             native = {"info": {"id": session, "outcome": "succeeded"}, "messages": [
                 {"type": "assistant", "model": {"providerID": "test", "id": "example", "variant": "default"}, "agent": "geppetto-review",
                  "content": [{"type": "text", "text": "{}"}]}]}
-            with patch.object(review.ReviewProcesses, "start") as start, patch.object(review.subprocess, "run") as export:
-                process = start.return_value
+            with patch.object(review.ReviewProcesses, "start") as start:
+                process, export = Mock(), Mock(returncode=0)
+                start.side_effect = [process, export, process, export]
                 process.returncode = 0
                 process.communicate.return_value = ("\n".join(map(json.dumps, events)).encode(), b"")
-                export.return_value = SimpleNamespace(returncode=0, stdout=json.dumps(native))
+                export.communicate.return_value = (json.dumps(native).encode(), b'')
                 self.assertEqual(review.run_call(args, {}, "search-1", "Review", schema, metrics), {})
-                command = start.call_args.args[0]
+                run, archive = start.call_args_list
+                command = run.args[0]
+                self.assertEqual(archive.args[0][1:3], ["session", "export"])
+                self.assertLessEqual(export.communicate.call_args.kwargs["timeout"], args.timeout_seconds)
                 self.assertIn("--standalone", command)
                 self.assertNotIn("--auto", command)
-                config = json.loads(start.call_args.kwargs["env"]["OPENCODE_CONFIG_CONTENT"])
+                config = json.loads(run.kwargs["env"]["OPENCODE_CONFIG_CONTENT"])
                 rules = config["agents"]["geppetto-review"]["permissions"]
                 self.assertEqual([(r["action"], r["effect"]) for r in rules],
                                  [("*", "deny"), ("read", "allow"), ("glob", "allow"), ("grep", "allow")])
@@ -46,7 +50,7 @@ class OpenCodeReview(unittest.TestCase):
                 self.assertEqual(metrics["calls"][0]["effective"]["model"], "test/example#default")
                 self.assertEqual(metrics["calls"][0]["usage"]["output_tokens"], 7)
                 native["messages"][0]["model"]["id"] = "different"
-                export.return_value.stdout = json.dumps(native)
+                export.communicate.return_value = (json.dumps(native).encode(), b'')
                 with self.assertRaisesRegex(Exception, "model"):
                     review.run_call(args, {}, "search-2", "Review", schema, {"calls": [], "thread_ids": []})
 

@@ -840,7 +840,7 @@ async function evaluateReview(root, state, policy, startup) {
 
 // A dirty checkout can hide changes already committed to the branch being pushed.
 async function checkPublishedCommit(root, state, policy, target, review) {
-  if (review.status === 'block') return;
+  if (target === null) { review.status = 'unresolved-target'; return; }
   const resolved = run('git', ['rev-parse', '--verify', '--end-of-options', target + '^{commit}'], { cwd: root });
   if (resolved.status !== 0) {
     review.status = 'unresolved-target';
@@ -862,7 +862,16 @@ async function checkPublishedCommit(root, state, policy, target, review) {
   }
   if (lines < policy.threshold) return;
   const hash = await scopedDiffDigest(root, args, included, paths, '');
-  if (hash !== review.hash) Object.assign(review, { status: 'block', hash, lines });
+  if (hash === review.hash) return;
+  const session = recordContext.getStore()?.sessionId;
+  const matches = (await localRecords(root, 'reviews', { currentWorktree: true })).filter(row =>
+    row.provenance === 'active-turn' && row.base === state.base && row.hash === hash);
+  const approved = matches.findLast(row => row.evidence?.kind === 'review-runner' ||
+    row.sessionId === session && ['waived', 'not-mine', 'pre-existing'].includes(row.outcome));
+  let status = 'block';
+  if (approved?.evidence && await exists(resolve(root, '.geppetto/hook-state', `review-${state.base}-${hash}.json`))) status = 'reviewed';
+  else if (approved && !approved.evidence) status = approved.outcome === 'waived' ? 'waived' : 'external-change';
+  Object.assign(review, { status, hash, lines });
 }
 
 async function completionEvent(event, reviewArchive, home, checkMemory) {
@@ -1008,12 +1017,12 @@ async function completionEvent(event, reviewArchive, home, checkMemory) {
     if (reviewDispatch(event)) return { hookSpecificOutput: { hookEventName: kind,
       additionalContext: 'A delegate report alone is advisory. For a recordable review, have the delegate run run_review.py and return the evidence directory.' } };
     const target = publicationTarget(event);
-    if (!target) return result;
+    if (target === undefined) return result;
     const review = await evaluateReview(root, state, policy, startup);
     await checkPublishedCommit(root, state, policy, target, review);
     await logHookEvent(root, { hook: 'deliveryReview', phase: kind, ...review }, event);
     if (review.status === 'unresolved-target') return { hookSpecificOutput: { hookEventName: kind,
-      permissionDecision: 'deny', permissionDecisionReason: 'Check out the branch to publish and use a locally resolvable source revision for review.' } };
+      permissionDecision: 'deny', permissionDecisionReason: 'Publish one locally resolvable source revision at a time for review.' } };
     if (review.status === 'block') return { hookSpecificOutput: { hookEventName: kind,
       permissionDecision: 'deny', permissionDecisionReason: reviewReason(event.session_id, state) } };
     return result;
@@ -1026,6 +1035,7 @@ async function completionEvent(event, reviewArchive, home, checkMemory) {
     return feedback;
   }
   const current = await evaluateReview(root, state, policy, startup);
+  if (event.review_checkpoint === 'delivery' && current.status !== 'block') await checkPublishedCommit(root, state, policy, 'HEAD', current);
   const { lines, sinceReview } = current;
   let { status } = current;
   if (status === 'block' && event.review_checkpoint !== 'delivery') status = 'deferred';
@@ -1208,7 +1218,7 @@ export const main = async args => {
     if (!policy.enabled) return 0;
     const startup = await jsonFile(turnStatePath(root, session) + '.startup-review.json', {});
     const review = await recordContext.run({ sessionId: session, turnId: state.turn }, () => evaluateReview(root, state, policy, startup));
-    await checkPublishedCommit(root, state, policy, 'HEAD', review);
+    if (review.status !== 'block') await recordContext.run({ sessionId: session }, () => checkPublishedCommit(root, state, policy, 'HEAD', review));
     await logHookEvent(root, { hook: 'deliveryReview', phase: 'verify', ...review }, { session_id: session, turn_id: state.turn });
     if (review.status === 'unresolved-target') throw new UsageError('The current commit cannot be resolved for review.');
     if (review.status === 'block') { console.error(reviewReason(session, state)); return 1; }
