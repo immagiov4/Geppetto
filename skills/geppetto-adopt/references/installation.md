@@ -1,6 +1,6 @@
 # Installation
 
-Node 22+ and Git are required. Resolve `<adopt>` from the installed plugin or source checkout; keep using that path throughout adoption.
+Node 22+ and Git are required. On Unix, Git must support `git worktree list --porcelain -z` so checkout paths can contain line breaks. Resolve `<adopt>` from the installed plugin or source checkout; keep using that path throughout adoption.
 
 ```sh
 node <adopt>/scripts/install.mjs --target <target> --project <project> --begin

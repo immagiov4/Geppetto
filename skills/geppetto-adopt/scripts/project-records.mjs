@@ -34,12 +34,14 @@ export function machineProject(project) {
 }
 
 function worktreeFields(root, execute) {
-  const list = (...flags) => execute('git', ['-c', 'core.quotePath=false', 'worktree', 'list', '--porcelain', ...flags], { cwd: root, timeout: 2500 });
-  // Windows paths cannot contain line breaks. Git 2.35 rejects -z with usage status 129.
-  let listing = process.platform === 'win32' ? list() : list('-z');
-  if (listing.status === 129 && process.platform !== 'win32') listing = list();
+  // Windows paths cannot contain line breaks, and Git for Windows 2.35 lacks -z.
+  const windows = process.platform === 'win32';
+  const args = ['-c', 'core.quotePath=false', 'worktree', 'list', '--porcelain'];
+  if (!windows) args.push('-z');
+  const listing = execute('git', args, { cwd: root, timeout: 2500 });
+  if (!windows && listing.status === 129) throw new Error('Update Git to a version that supports git worktree list --porcelain -z.');
   if (listing.status !== 0) throw new Error(listing.error?.code ?? 'Git worktree discovery failed');
-  return listing.stdout.split(listing.stdout.includes('\0') ? '\0' : /\r?\n/);
+  return listing.stdout.split(windows ? /\r?\n/ : '\0');
 }
 
 export function worktreePaths(root, execute = run) {
