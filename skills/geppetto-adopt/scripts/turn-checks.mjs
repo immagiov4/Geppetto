@@ -81,7 +81,7 @@ export function publicationTarget(event) {
       for (let i = 0; i < refs.length; i++) {
         const ref = refs[i].replace(/^\+/, '');
         if (ref === ':') return null;
-        if (ref === 'tag') { targets.push(refs[++i]); continue; }
+        if (ref === 'tag') { targets.push('refs/tags/' + refs[++i]); continue; }
         if (ref.startsWith(':')) continue;
         targets.push(ref.split(':')[0]);
       }

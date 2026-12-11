@@ -55,7 +55,7 @@ for (const bare of [false, true]) test('linked checkout registration and removal
   assert.ok(projects()[bare ? cwd : main].opencode);
   put(home, '.geppetto/update-status.json', { epoch: 0, version: '0.0.1' });
   assert.equal(await updateNotice(cwd, { home, harness: 'opencode', now: () => 0 }), '');
-  const sibling = fixture(t);
+  const sibling = resolve(fixture(t), process.platform === 'win32' ? 'second' : 'line\nbreak');
   assert.equal(git(owner, ['worktree', 'add', '--detach', sibling]).status, 0);
   const other = (...args) => invoke('install.mjs', ['--project', sibling, '--target', 'opencode', ...args], { cwd: sibling, home });
   assert.equal(other().status, 0);

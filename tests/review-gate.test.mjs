@@ -119,6 +119,10 @@ test('native Git warns on agent commits, permits amend and checks actual outgoin
   assert.equal(agent('commit', '--amend', '-qa', '--no-edit').status, 0);
   put(cwd, '.git/info/attributes', 'app.mjs -diff\n');
   agent('tag', 'candidate');
+  const missing = { ...personal, GEPPETTO_SESSION_ID: 'missing' };
+  const lost = git(cwd, ['push', remote, 'HEAD:refs/heads/lost'], { env: missing });
+  assert.notEqual(lost.status, 0);
+  assert.match(lost.stderr, /active session/);
   const push = () => agent('push', '--tags', remote);
   assert.match(push().stderr, /independent review/);
   assert.equal(git(remote, ['tag']).stdout, '');
@@ -134,6 +138,7 @@ test('direct publication includes Windows executable casing and all-tag pushes',
   assert.equal(target('Git.exe push origin topic'), 'topic');
   assert.equal(target('GH pr create'), 'HEAD');
   assert.equal(target('git push --tags'), null);
+  assert.equal(target('git push origin tag heads/foo'), 'refs/tags/heads/foo');
 });
 
 test('ordinary local Stop permits an unreviewed edit above threshold', async t => {

@@ -28,15 +28,22 @@ async function readOptional(path) {
 export function machineProject(project) {
   const git = run('git', ['-C', project, 'rev-parse', '--path-format=absolute', '--git-dir', '--git-common-dir']);
   const [gitDir, commonDir] = git.stdout?.trim().split(/\r?\n/) ?? [];
-  const worktrees = git.status === 0 && gitDir !== commonDir ? run('git', ['-C', project, 'worktree', 'list', '--porcelain']) : null;
-  const [worktree, kind] = worktrees?.stdout.split(/\r?\n/) ?? [];
-  return worktrees?.status === 0 && worktree.startsWith('worktree ') && kind !== 'bare' ? resolve(worktree.slice('worktree '.length)) : project;
+  if (git.status !== 0 || gitDir === commonDir) return project;
+  const [worktree, kind] = worktreeFields(project, run);
+  return kind === 'bare' ? project : resolve(worktree.slice('worktree '.length));
+}
+
+function worktreeFields(root, execute) {
+  const list = (...flags) => execute('git', ['-c', 'core.quotePath=false', 'worktree', 'list', '--porcelain', ...flags], { cwd: root, timeout: 2500 });
+  // Windows paths cannot contain line breaks. Git 2.35 rejects -z with usage status 129.
+  let listing = process.platform === 'win32' ? list() : list('-z');
+  if (listing.status === 129 && process.platform !== 'win32') listing = list();
+  if (listing.status !== 0) throw new Error(listing.error?.code ?? 'Git worktree discovery failed');
+  return listing.stdout.split(listing.stdout.includes('\0') ? '\0' : /\r?\n/);
 }
 
 export function worktreePaths(root, execute = run) {
-  const listing = execute('git', ['-c', 'core.quotePath=false', 'worktree', 'list', '--porcelain'], { cwd: root, timeout: 2500 });
-  if (listing.status !== 0) throw new Error(listing.error?.code ?? 'Git worktree discovery failed');
-  return listing.stdout.split(/\r?\n/).filter(line => line.startsWith('worktree ')).map(line => line.slice(9)).map(path => path.startsWith('"') ? JSON.parse(path) : path);
+  return worktreeFields(root, execute).filter(field => field.startsWith('worktree ')).map(field => field.slice('worktree '.length));
 }
 /** Immutable imports make repeated/concurrent migration safe and leave the originals intact. */
 async function recoverProjectRecords(root) {

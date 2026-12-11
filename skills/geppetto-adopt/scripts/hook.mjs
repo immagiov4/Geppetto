@@ -1204,10 +1204,9 @@ async function handleWithEvidence(event, options) {
 }
 async function deliveryCheck(session, phase) {
   const root = await projectRoot('.'), state = currentState(await readTurnState(root, session));
-  if (!state && phase !== 'verify') return 0;
-  if (!state) throw new UsageError('Review check needs an active session.');
   const policy = await reviewPolicy(root);
   if (!policy.enabled) return 0;
+  if (!state) throw new UsageError('Review check needs an active session.');
   const startup = await jsonFile(turnStatePath(root, session) + '.startup-review.json', {});
   return recordContext.run({ sessionId: session, turnId: state.turn }, async () => {
     const current = await evaluateReview(root, state, policy, startup);
