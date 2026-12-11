@@ -2,6 +2,7 @@ import { readFile, mkdir, open, unlink } from 'node:fs/promises';
 import { resolve } from 'node:path';
 import { hostname } from 'node:os';
 import { jsonFile, atomicJson, userHome, defaultConfig, exists, run, filterHooks } from './common.mjs';
+import { machineProject, worktreePaths } from './project-records.mjs';
 import { memorySettings } from './memory-config.mjs';
 import { setupMemory, bridgeNativeMemory } from './memory-setup.mjs';
 import { memoryJobs } from './memory-jobs.mjs';
@@ -79,14 +80,6 @@ function filterAntigravityHooks(settings, keep) {
   if (!remaining) delete settings.geppetto;
 }
 
-export function machineProject(project) {
-  const git = run('git', ['-C', project, 'rev-parse', '--path-format=absolute', '--git-dir', '--git-common-dir']);
-  const [gitDir, commonDir] = git.stdout?.trim().split(/\r?\n/) ?? [];
-  const worktrees = git.status === 0 && gitDir !== commonDir ? run('git', ['-C', project, 'worktree', 'list', '--porcelain']) : null;
-  const [worktree, kind] = worktrees?.stdout.split(/\r?\n/) ?? [];
-  return worktrees?.status === 0 && worktree.startsWith('worktree ') && kind !== 'bare' ? resolve(worktree.slice('worktree '.length)) : project;
-}
-
 /** Reuse machine resources; hook commands point to the recorded package source. */
 export async function reconcileMachine(project, target, source, { pluginHooks = false, uninstall = false, home = userHome(), jobs = {}, scheduler = scheduleMaintenance, unscheduler = disableMaintenance, memoryChoice, addJobs = [], machineName = hostname(), execute = run, uninstallMemory } = {}) {
   const main = machineProject(project);
@@ -99,7 +92,11 @@ export async function reconcileMachine(project, target, source, { pluginHooks = 
     const harness = target === 'agents' ? 'codex' : target;
     if (uninstall) {
       if (!machine.projects[main]?.[target]) return machine;
-      if (main !== project && (await jsonFile(resolve(main, '.geppetto/install.json'), {})).installations?.[target]) return machine;
+      if (await exists(resolve(project, '.git'))) {
+        for (const checkout of worktreePaths(project)) {
+          if (resolve(checkout) !== project && (await jsonFile(resolve(checkout, '.geppetto/install.json'), {})).installations?.[target]) return machine;
+        }
+      }
       const remaining = Object.entries(machine.projects).flatMap(([root, targets]) =>
         Object.keys(targets).filter(name => root !== main || name !== target));
       if (harness !== 'opencode' && remaining.every(name => name === 'opencode')) {

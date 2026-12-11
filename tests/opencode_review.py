@@ -28,13 +28,16 @@ class OpenCodeReview(unittest.TestCase):
             native = {"info": {"id": session, "outcome": "succeeded"}, "messages": [
                 {"type": "assistant", "model": {"providerID": "test", "id": "example", "variant": "default"}, "agent": "geppetto-review",
                  "content": [{"type": "text", "text": "{}"}]}]}
+            read = {"type": "tool", "name": "read", "state": {"status": "completed", "input": {"path": "after/app"}}}
+            native["messages"][0]["content"].append(read)
+            frozen = {"after/app": "hash"}
             with patch.object(review.ReviewProcesses, "start") as start:
                 process, export = Mock(), Mock(returncode=0)
-                start.side_effect = [process, export, process, export]
+                start.side_effect = [process, export] * 3
                 process.returncode = 0
                 process.communicate.return_value = ("\n".join(map(json.dumps, events)).encode(), b"")
                 export.communicate.return_value = (json.dumps(native).encode(), b'')
-                self.assertEqual(review.run_call(args, {}, "search-1", "Review", schema, metrics), {})
+                self.assertEqual(review.run_call(args, frozen, "search-1", "Review", schema, metrics), {})
                 run, archive = start.call_args_list
                 command = run.args[0]
                 self.assertEqual(archive.args[0][1:], ["session", "export", session, "--standalone"])
@@ -50,10 +53,15 @@ class OpenCodeReview(unittest.TestCase):
                 self.assertEqual(metrics["thread_ids"], [session])
                 self.assertEqual(metrics["calls"][0]["effective"]["model"], "test/example#default")
                 self.assertEqual(metrics["calls"][0]["usage"]["output_tokens"], 7)
+                read["state"]["input"]["path"] = "../outside"
+                export.communicate.return_value = (json.dumps(native).encode(), b'')
+                with self.assertRaisesRegex(ValueError, "exceeded the case files"):
+                    review.run_call(args, frozen, "search-2", "Review", schema, {"calls": [], "thread_ids": []})
+                read["state"]["input"]["path"] = "after/app"
                 native["messages"][0]["model"]["id"] = "different"
                 export.communicate.return_value = (json.dumps(native).encode(), b'')
                 with self.assertRaisesRegex(ValueError, "Effective OpenCode model differs from request"):
-                    review.run_call(args, {}, "search-2", "Review", schema, {"calls": [], "thread_ids": []})
+                    review.run_call(args, frozen, "search-2", "Review", schema, {"calls": [], "thread_ids": []})
 
 
 if __name__ == "__main__":

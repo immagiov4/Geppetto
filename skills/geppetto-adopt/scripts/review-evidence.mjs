@@ -47,7 +47,7 @@ function openCodeSession(thread, call, response, bound, events, fingerprint) {
       if (agent !== 'geppetto-review' || !model.providerID || !model.id ||
           (id !== call.requested_model && id !== call.requested_model + '#default') || id !== call.effective?.model ||
           content.some(part => part.type === 'tool' &&
-            (part.name !== 'read' || typeof part.input?.path !== 'string' || !Object.hasOwn(fingerprint, part.input.path)))) return false;
+            (part.name !== 'read' || typeof part.state?.input?.path !== 'string' || !Object.hasOwn(fingerprint, part.state.input.path)))) return false;
     }
     const last = assistants.at(-1);
     const finish = events.filter(event => event.type === 'step_finish').at(-1)?.part;

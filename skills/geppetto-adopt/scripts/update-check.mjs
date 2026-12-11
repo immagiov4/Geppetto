@@ -1,4 +1,4 @@
-import { machineProject } from './machine.mjs';
+import { machineProject } from './project-records.mjs';
 import { openCodeStatus } from './opencode.mjs';
 import { readdirSync } from 'node:fs';
 import { mkdir, readFile, unlink } from 'node:fs/promises';

@@ -1380,7 +1380,7 @@ def opencode_result(args, events, record, response_path, processes, started, fro
         require(name == args.model or name == args.model + "#default",
                 "Effective OpenCode model differs from request")
         require(message["agent"] == "geppetto-review" and all(
-            part["name"] == "read" and part.get("input", {}).get("path") in frozen
+            part["name"] == "read" and part.get("state", {}).get("input", {}).get("path") in frozen
             for part in message["content"] if part["type"] == "tool"),
             "OpenCode review exceeded the case files")
     record["effective"] = {"model": name, "agent": "geppetto-review"}

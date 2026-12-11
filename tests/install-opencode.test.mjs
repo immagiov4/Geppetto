@@ -52,7 +52,13 @@ test('a linked checkout uses the same OpenCode registration for update and remov
   assert.ok(projects()[main].opencode);
   put(home, '.geppetto/update-status.json', { epoch: 0, version: '0.0.1' });
   assert.equal(await updateNotice(cwd, { home, harness: 'opencode', now: () => 0 }), '');
+  const sibling = fixture(t);
+  assert.equal(git(main, ['worktree', 'add', '--detach', sibling]).status, 0);
+  const other = (...args) => invoke('install.mjs', ['--project', sibling, '--target', 'opencode', ...args], { cwd: sibling, home });
+  assert.equal(other().status, 0);
   assert.equal(install('--uninstall').status, 0);
+  assert.ok(projects()[main].opencode);
+  assert.equal(other('--uninstall').status, 0);
   assert.deepEqual(projects(), {});
   put(cwd, '.geppetto/install.json', { installations: { opencode: {} } });
   const result = invoke('audit.mjs', ['--project', cwd, '--json'], { cwd, home });

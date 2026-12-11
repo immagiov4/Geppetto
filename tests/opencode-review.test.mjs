@@ -28,7 +28,7 @@ test('record-review checks each OpenCode stage against a fresh native session ex
       prompt_sha256: createHash('sha256').update(prompt).digest('hex') });
     const messages = [{ type: 'user', text: prompt },
       { type: 'assistant', id: 'msg_1', agent: 'geppetto-review', model: { providerID: 'test', id: 'example', variant: 'default' },
-        content: [{ type: 'text', text }, { type: 'tool', name: 'read', input: { path: 'after/app' } }] }, { type: 'idle', outcome: 'succeeded' }];
+        content: [{ type: 'text', text }, { type: 'tool', name: 'read', state: { status: 'completed', input: { path: 'after/app' } } }] }, { type: 'idle', outcome: 'succeeded' }];
     sessions.set(sessionID, { info: { id: sessionID, outcome: 'succeeded' }, messages });
     put(evidence, call.stage + '.events.jsonl', [
       { type: 'text', sessionID, part: { messageID: 'msg_1', text } },
@@ -49,7 +49,7 @@ test('record-review checks each OpenCode stage against a fresh native session ex
   const record = () => recordReview(root, 'HEAD', 'passed', { evidence });
   await record();
   const corruptions = [
-    ({ messages }) => { messages[1].content[1].input.path = '../outside'; },
+    ({ messages }) => { messages[1].content[1].state.input.path = '../outside'; },
     ({ info }) => { info.fork = { sessionID: 'ses_other' }; },
     ({ messages }) => { messages[1].model.id = 'other'; },
     ({ messages }) => { messages[1].content[0].text = '{}'; },

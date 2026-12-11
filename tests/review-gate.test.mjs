@@ -99,14 +99,20 @@ test('native Git warns on agent commits, permits amend and checks actual outgoin
   const { cwd, send } = project(t), remote = fixture(t);
   await send('UserPromptSubmit');
   assert.equal(git(remote, ['init', '--bare', '-q']).status, 0);
-  const agent = (...args) => git(cwd, args, { env: { ...process.env, CODEX_THREAD_ID: 'gate' } });
+  const personal = { ...process.env };
+  delete personal.CODEX_THREAD_ID;
+  delete personal.GEPPETTO_SESSION_ID;
+  const agent = (...args) => git(cwd, args, { env: { ...personal, CODEX_THREAD_ID: 'gate' } });
   for (const phase of ['pre-commit', 'pre-push']) {
     const file = '.git/hooks/' + phase;
     put(cwd, file, '#!/bin/sh\nnode "' + scripts.replaceAll('\\', '/') + '/hook.mjs" --git-review ' + phase + '\n');
     chmodSync(resolve(cwd, file), 0o755);
   }
   put(cwd, 'app.mjs', lines(90));
-  const commit = agent('commit', '-qam', 'candidate');
+  assert.equal(agent('push', remote, 'HEAD:refs/heads/base').status, 0);
+  agent('add', 'app.mjs');
+  put(cwd, 'app.mjs', lines(40));
+  const commit = agent('commit', '-qm', 'candidate');
   assert.equal(commit.status, 0, commit.stderr);
   assert.match(commit.stderr, /review.*before push/i);
   put(cwd, 'app.mjs', lines(93));
@@ -115,9 +121,6 @@ test('native Git warns on agent commits, permits amend and checks actual outgoin
   const push = () => agent('push', '--tags', remote);
   assert.match(push().stderr, /independent review/);
   assert.equal(git(remote, ['tag']).stdout, '');
-  const personal = { ...process.env };
-  delete personal.CODEX_THREAD_ID;
-  delete personal.GEPPETTO_SESSION_ID;
   assert.equal(git(cwd, ['push', remote, 'HEAD:refs/heads/manual'], { env: personal }).status, 0);
   assert.equal(invoke('hook.mjs', ['--record-review', '--base', 'HEAD~1', '--session', 'gate', '--outcome', 'waived',
     '--reason', 'The maintainer explicitly waived this candidate.'], { cwd }).status, 0);

@@ -838,18 +838,19 @@ async function evaluateReview(root, state, policy, startup) {
   return { status, lines, sinceReview, hash: current.hash };
 }
 
-// A dirty checkout can hide changes already committed to the branch being pushed.
+// Compare the Git index at commit time and the outgoing tree at publication.
 async function checkPublishedCommit(root, state, policy, target, review) {
   if (target === null) { review.status = 'unresolved-target'; return; }
-  const resolved = run('git', ['rev-parse', '--verify', '--end-of-options', target + '^{commit}'], { cwd: root });
-  if (resolved.status !== 0) {
+  const staged = target === ':index';
+  const resolved = staged ? null : run('git', ['rev-parse', '--verify', '--end-of-options', target + '^{commit}'], { cwd: root });
+  if (resolved && resolved.status !== 0) {
     review.status = 'unresolved-target';
     return;
   }
-  const commit = resolved.stdout.trim();
-  // The working copy check already covers an identical tree, regardless of its review base.
-  if (commit === state.base || run('git', ['diff', '--quiet', commit, '--'], { cwd: root }).status === 0) return;
-  const args = [state.base, commit];
+  const revision = staged ? [] : [resolved.stdout.trim()];
+  // A working copy can include unrelated changes, even when tracked files match.
+  if (review.status !== 'block' && run('git', ['diff', '--quiet', ...revision, '--'], { cwd: root }).status === 0) return;
+  const args = staged ? ['--cached', state.base] : [state.base, ...revision];
   const changes = gitOutput(root, ['diff', '--no-renames', '--relative', '--numstat', '-z', ...args, '--'], { trim: false });
   const paths = new Set(), included = [];
   let lines = 0;
@@ -860,7 +861,10 @@ async function checkPublishedCommit(root, state, policy, target, review) {
     included.push(name);
     lines += Number(added) + Number(deleted) || 0;
   }
-  if (lines < policy.threshold) return;
+  if (lines < policy.threshold) {
+    Object.assign(review, { status: 'below-threshold', lines, hash: undefined });
+    return;
+  }
   const hash = await scopedDiffDigest(root, args, included, paths, '');
   if (hash === review.hash) return;
   const session = recordContext.getStore()?.sessionId;
@@ -1207,10 +1211,10 @@ async function deliveryCheck(session, phase) {
     const current = await evaluateReview(root, state, policy, startup);
     const targets = phase === 'pre-push'
       ? readFileSync(0, 'utf8').trim().split(/\r?\n/).map(row => row.split(' ')[1]).filter(sha => sha && !/^0+$/.test(sha))
-      : ['HEAD'];
+      : [phase === 'pre-commit' ? ':index' : 'HEAD'];
     for (const target of new Set(targets)) {
       const review = { ...current };
-      if (phase === 'pre-push' || phase === 'verify' && review.status !== 'block') await checkPublishedCommit(root, state, policy, target, review);
+      if (phase !== 'verify' || review.status !== 'block') await checkPublishedCommit(root, state, policy, target, review);
       await logHookEvent(root, { hook: 'deliveryReview', phase, target, ...review }, { session_id: session, turn_id: state.turn });
       if (review.status === 'unresolved-target') throw new UsageError('The outgoing commit cannot be resolved for review.');
       if (review.status === 'block') {

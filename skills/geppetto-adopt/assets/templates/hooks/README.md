@@ -49,7 +49,7 @@ In `hook-events.jsonl`, find `feedbackClassifier` and `feedbackStop` rows for th
 
 Local Stop records `deferred` when a change needs review. Continue editing or wait for the reviewer. To check explicitly, run `node <adopt>/scripts/hook.mjs --check-review --session <id>`. Exit 1 means a review is due. The message gives the comparison base and recording command. A client can request a delivery check at Stop with `review_checkpoint: "delivery"`.
 
-In this repository, enable the Git hooks with `git config core.hooksPath .githooks`. For another project, add `node "<adopt>/scripts/hook.mjs" --git-review pre-commit` as an advisory step in its commit hook. Pass Git’s standard input to `node "<adopt>/scripts/hook.mjs" --git-review pre-push` and stop the push on failure. If another check needs the same input, save and replay it as in [pre-push](../../../../../.githooks/pre-push).
+In this repository, enable the Git hooks with `git config core.hooksPath .githooks`. For another project, add `node "<adopt>/scripts/hook.mjs" --git-review pre-commit` as an advisory step in its commit hook. Pass Git’s standard input to `node "<adopt>/scripts/hook.mjs" --git-review pre-push` and stop the push on failure. If another check needs the same input, save and replay it as in the Geppetto repository’s `.githooks/pre-push`.
 
 Git identifies agent work through an active Geppetto session (`GEPPETTO_SESSION_ID` or Codex’s `CODEX_THREAD_ID`). When review is due, the agent can commit and use `git commit --amend` after feedback. Before publishing, Git passes the actual outgoing branches and tags to the review check. A retry still requires review or explicit maintainer approval. Personal Git commands outside the session skip this review check. Existing version checks still apply.
 

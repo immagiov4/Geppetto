@@ -25,6 +25,14 @@ async function readOptional(path) {
   try { return await readFile(path, { encoding: 'utf8', signal: commandSignal() }); } catch (error) { if (error.code === 'ENOENT') return ''; throw error; }
 }
 
+export function machineProject(project) {
+  const git = run('git', ['-C', project, 'rev-parse', '--path-format=absolute', '--git-dir', '--git-common-dir']);
+  const [gitDir, commonDir] = git.stdout?.trim().split(/\r?\n/) ?? [];
+  const worktrees = git.status === 0 && gitDir !== commonDir ? run('git', ['-C', project, 'worktree', 'list', '--porcelain']) : null;
+  const [worktree, kind] = worktrees?.stdout.split(/\r?\n/) ?? [];
+  return worktrees?.status === 0 && worktree.startsWith('worktree ') && kind !== 'bare' ? resolve(worktree.slice('worktree '.length)) : project;
+}
+
 export function worktreePaths(root, execute = run) {
   const listing = execute('git', ['-c', 'core.quotePath=false', 'worktree', 'list', '--porcelain'], { cwd: root, timeout: 2500 });
   if (listing.status !== 0) throw new Error(listing.error?.code ?? 'Git worktree discovery failed');
