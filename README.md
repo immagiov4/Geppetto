@@ -49,7 +49,16 @@ git clone https://github.com/immagiov4/Geppetto ~/.gemini/config/plugins/geppett
 
 Or run the standalone installer with `--target antigravity` (or `--plugin-hooks` when installed as a plugin).
 
-**Any agent that reads `.agents/skills`** (OpenCode, Pi and others; untested)
+**OpenCode**
+
+```bash
+git clone https://github.com/immagiov4/Geppetto
+node Geppetto/skills/geppetto-adopt/scripts/install.mjs --target opencode --project <your-repo>
+```
+
+OpenCode 2.5.1 loads the skills and a local plugin that supplies memory and records successful reads. See [installation and activation](skills/geppetto-adopt/references/installation.md#opencode) and [running independent reviews](skills/code-review/SKILL.md#opencode-runner).
+
+**Other agents that read `.agents/skills`** (including Pi, untested)
 
 ```bash
 git clone https://github.com/immagiov4/geppetto
@@ -67,7 +76,7 @@ An installation request, including this repository link, authorizes adoption. Af
 ## Limits
 
 - **Semantic screening costs.** Source screening uses the OpenRouter key from the environment and reports provider usage. Put a hard spending limit on the key; a local maximum cannot bound a request whose final charge is unknown.
-- **Three harnesses supported.** Claude Code, Codex and Antigravity. Pi and OpenCode can load the skills; nobody has trialled them there yet.
+- **Integration varies by client.** Claude Code, Codex and Antigravity support the full workflow. OpenCode requires explicit reviews and lacks edit and stop checks and automatic maintenance registration.
 - **Harness loading and hook trust.** Installation checks files (and native hook hashes on Codex); verify actual hook and skill loading in a fresh session. Codex project layers also require project trust.
 - **Maintenance scheduling.** Periodic jobs need an available harness or OS scheduler; the recap names missing prerequisites. Subscription learning uses the installed CLI account and its available tools.
 - **First CI run** on the PR that introduces Geppetto needs an owner-pinned Geppetto commit. [CI bootstrap](skills/geppetto-adopt/assets/templates/ci/README.md).
@@ -111,4 +120,4 @@ MIT. Bundled skills keep their own MIT notices; see [THIRD_PARTY_NOTICES.md](THI
 
 Influenced by [Matt Pocock's skills](https://github.com/mattpocock/skills), [pstack](https://github.com/backnotprop/pstack), and [OpenRig](https://github.com/mvschwarz/openrig).
 
-Contributors: enable the version checks with `git config core.hooksPath .githooks`.
+Contributors can enable [agent review reminders and push checks](skills/geppetto-adopt/assets/templates/hooks/README.md#review-gate) alongside the version checks with `git config core.hooksPath .githooks`. This replaces the hook directory for this repository.

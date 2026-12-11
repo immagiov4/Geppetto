@@ -28,7 +28,7 @@ test('record-review checks each OpenCode stage against a fresh native session ex
       prompt_sha256: createHash('sha256').update(prompt).digest('hex') });
     const messages = [{ type: 'user', text: prompt },
       { type: 'assistant', id: 'msg_1', agent: 'geppetto-review', model: { providerID: 'test', id: 'example', variant: 'default' },
-        content: [{ type: 'text', text }] }, { type: 'idle', outcome: 'succeeded' }];
+        content: [{ type: 'text', text }, { type: 'tool', name: 'read', input: { path: 'after/app' } }] }, { type: 'idle', outcome: 'succeeded' }];
     sessions.set(sessionID, { info: { id: sessionID, outcome: 'succeeded' }, messages });
     put(evidence, call.stage + '.events.jsonl', [
       { type: 'text', sessionID, part: { messageID: 'msg_1', text } },
@@ -40,15 +40,16 @@ test('record-review checks each OpenCode stage against a fresh native session ex
   t.mock.method(childProcess, 'spawnSync', (command, args, options) => {
     if (command === 'git') return spawn(command, args, options);
     assert.match(command, /opencode(?:\.exe)?$/);
-    assert.deepEqual(args.slice(0, 2), ['session', 'export']);
+    assert.deepEqual(args, ['session', 'export', args[2], '--standalone']);
+    assert.ok(sessions.has(args[2]));
     return { status: 0, stdout: JSON.stringify(sessions.get(args[2])) };
   });
   syncBuiltinESMExports();
   t.after(() => { t.mock.restoreAll(); syncBuiltinESMExports(); });
   const record = () => recordReview(root, 'HEAD', 'passed', { evidence });
   await record();
-  const id = metrics.thread_ids[1], session = sessions.get(id);
-  for (const alter of [
+  const corruptions = [
+    ({ messages }) => { messages[1].content[1].input.path = '../outside'; },
     ({ info }) => { info.fork = { sessionID: 'ses_other' }; },
     ({ messages }) => { messages[1].model.id = 'other'; },
     ({ messages }) => { messages[1].content[0].text = '{}'; },
@@ -56,10 +57,14 @@ test('record-review checks each OpenCode stage against a fresh native session ex
     ({ messages }) => { messages[0].text += ' changed'; },
     ({ messages }) => { messages.at(-1).outcome = 'failed'; },
     ({ messages }) => { messages.unshift(messages[0]); },
-  ]) {
-    const changed = structuredClone(session);
-    alter(changed);
-    sessions.set(id, changed);
-    await assert.rejects(record, /completed independent review/);
+  ];
+  for (const [id, session] of sessions) {
+    for (const alter of corruptions) {
+      const changed = structuredClone(session);
+      alter(changed);
+      sessions.set(id, changed);
+      await assert.rejects(record, /completed independent review/);
+    }
+    sessions.set(id, session);
   }
 });

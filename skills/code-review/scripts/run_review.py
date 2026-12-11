@@ -1330,7 +1330,8 @@ def opencode_executable():
 def opencode_command(model, label):
     # A standalone server reads this invocation's agent rules even when a service is already running.
     rules = [{"action": "*", "resource": "*", "effect": "deny"}]
-    rules.extend({"action": tool, "resource": "*", "effect": "allow"} for tool in ("read", "glob", "grep"))
+    rules.extend({"action": "read", "resource": path, "effect": "allow"}
+                 for path in ("before/*", "after/*", "diff.patch", "contract.md", "manifest.json", "AGENTS.md"))
     agent = {"mode": "primary", "permissions": rules}
     config = json.dumps({"agents": {"geppetto-review": agent}})
     return ([opencode_executable(), "run", "--standalone", "--archived", "--format", "json",
@@ -1338,7 +1339,7 @@ def opencode_command(model, label):
             {"env": {**os.environ, "OPENCODE_CONFIG_CONTENT": config}})
 
 
-def opencode_result(args, events, record, response_path, processes, started):
+def opencode_result(args, events, record, response_path, processes, started, frozen):
     require(record["exit_code"] == 0 and events and not any(e["type"] == "error" for e in events),
             "OpenCode review failed")
     session = events[0]["sessionID"]
@@ -1379,8 +1380,9 @@ def opencode_result(args, events, record, response_path, processes, started):
         require(name == args.model or name == args.model + "#default",
                 "Effective OpenCode model differs from request")
         require(message["agent"] == "geppetto-review" and all(
-            part["name"] in ("read", "glob", "grep") for part in message["content"] if part["type"] == "tool"),
-            "OpenCode review exceeded read-only tools")
+            part["name"] == "read" and part.get("input", {}).get("path") in frozen
+            for part in message["content"] if part["type"] == "tool"),
+            "OpenCode review exceeded the case files")
     record["effective"] = {"model": name, "agent": "geppetto-review"}
     text = "".join(e["part"]["text"] for e in events if e["type"] == "text"
                    and e["part"]["messageID"] == steps[-1]["messageID"])
@@ -1399,6 +1401,7 @@ def run_call(args, frozen, label, prompt, schema_path, metrics):
     prompt += f"\nBudget: up to {getattr(args, 'tool_budget', 24)} effective tool calls and {args.timeout_seconds:g} seconds per session. Tool count is an instructed limit.\n"
     opencode = getattr(args, "runtime", "codex") == "opencode"
     if opencode:
+        prompt += "\nUse read with case-relative paths and forward slashes, e.g. after/src/app.js."
         prompt += "\nReturn only one JSON object matching this schema:\n" + schema_path.read_text(encoding="utf-8")
     (args.output / f"{label}.prompt.txt").write_bytes(prompt.encode("utf-8"))
     response_path = args.output / f"{label}.json"
@@ -1442,7 +1445,7 @@ def run_call(args, frozen, label, prompt, schema_path, metrics):
     require(not record.get("timed_out"), "Session time limit reached")
     events = [json.loads(line) for line in stdout.splitlines() if line.strip()]
     if opencode:
-        thread = opencode_result(args, events, record, response_path, processes, started)
+        thread = opencode_result(args, events, record, response_path, processes, started, frozen)
     else:
         record["usage"] = check_completion(process.returncode, events)
         threads = [e.get("thread_id") for e in events if e.get("type") == "thread.started"]

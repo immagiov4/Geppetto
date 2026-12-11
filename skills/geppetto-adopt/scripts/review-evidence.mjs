@@ -3,7 +3,7 @@ import { delimiter, isAbsolute, resolve } from 'node:path';
 import { createHash } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import { homedir } from 'node:os';
-import { existsSync } from 'node:fs';
+import { statSync } from 'node:fs';
 import { run } from './common.mjs';
 
 const dayMs = 86_400_000;
@@ -16,16 +16,16 @@ export function reviewMaterialSeal(fingerprint) {
 
 function openCodeExecutable() {
   if (process.platform !== 'win32') return 'opencode';
-  for (const dir of process.env.PATH.split(delimiter).filter(isAbsolute)) {
+  for (const dir of (process.env.PATH ?? '').split(delimiter).filter(isAbsolute)) {
     for (const name of ['opencode.exe', 'node_modules/@opencode/cli/bin/opencode.exe']) {
       const file = resolve(dir, name);
-      if (existsSync(file)) return file;
+      if (statSync(file, { throwIfNoEntry: false })?.isFile()) return file;
     }
   }
   return 'opencode.exe';
 }
 
-function openCodeSession(thread, call, response, bound, events) {
+function openCodeSession(thread, call, response, bound, events, fingerprint) {
   if (!/^ses_[A-Za-z0-9_-]+$/.test(thread) || !Number.isFinite(call.elapsed_seconds) || call.elapsed_seconds < 0 ||
       !events.length || events.some(event => event.sessionID !== thread || event.type === 'error')) return false;
   // The verifier controls the executable and reads only this stage from the native store.
@@ -46,7 +46,8 @@ function openCodeSession(thread, call, response, bound, events) {
       const id = model.providerID + '/' + model.id + (model.variant ? '#' + model.variant : '');
       if (agent !== 'geppetto-review' || !model.providerID || !model.id ||
           (id !== call.requested_model && id !== call.requested_model + '#default') || id !== call.effective?.model ||
-          content.some(part => part.type === 'tool' && !['read', 'glob', 'grep'].includes(part.name))) return false;
+          content.some(part => part.type === 'tool' &&
+            (part.name !== 'read' || typeof part.input?.path !== 'string' || !Object.hasOwn(fingerprint, part.input.path)))) return false;
     }
     const last = assistants.at(-1);
     const finish = events.filter(event => event.type === 'step_finish').at(-1)?.part;
@@ -58,7 +59,7 @@ function openCodeSession(thread, call, response, bound, events) {
 }
 
 /** Check native evidence without retaining the exported archive. */
-export async function completedReviewSession(home, thread, call, response, materialSeal, expectedStage, expectedShards, assignedIds, runtime = 'codex', events = []) {
+export async function completedReviewSession(home, thread, call, response, materialSeal, expectedStage, expectedShards, assignedIds, runtime = 'codex', events = [], fingerprint) {
   const bound = text => {
     const materialLine = 'Review material SHA-256: ' + materialSeal;
     const shardLinePrefix = 'Review shards: ';
@@ -78,7 +79,7 @@ export async function completedReviewSession(home, thread, call, response, mater
           ? lines[index + 2] === shardLinePrefix + expectedShards
           : expectedStage === undefined || !lines[index + 2]?.startsWith(shardLinePrefix)));
   };
-  if (runtime === 'opencode') return openCodeSession(thread, call, response, bound, events);
+  if (runtime === 'opencode') return openCodeSession(thread, call, response, bound, events, fingerprint);
   if (runtime !== 'codex') return false;
   if (!codexSessionId.test(thread) || !Number.isFinite(call.started_at)) return false;
   const start = call.started_at * 1000;

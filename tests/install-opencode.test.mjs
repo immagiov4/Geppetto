@@ -1,9 +1,10 @@
+import { updateNotice } from '../skills/geppetto-adopt/scripts/update-check.mjs';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { existsSync, unlinkSync } from 'node:fs';
 import { pathToFileURL } from 'node:url';
 import { resolve } from 'node:path';
-import { fixture, put, get, invoke, restoreEnv } from './helpers.mjs';
+import { fixture, put, get, git, invoke, restoreEnv } from './helpers.mjs';
 
 for (const user of [false, true]) test('OpenCode ' + (user ? 'user' : 'project') + ' owns skills and plugin, detects drift and preserves local files', async t => {
   const home = fixture(t), cwd = fixture(t), root = user ? home : cwd;
@@ -38,6 +39,24 @@ for (const user of [false, true]) test('OpenCode ' + (user ? 'user' : 'project')
   assert.equal(install('--uninstall').status, 0);
   for (const path of [plugin, skill]) assert.equal(existsSync(resolve(root, path)), false);
   assert.equal(get(root, dir + '/opencode.jsonc'), '// local choices');
+});
+
+test('a linked checkout uses the same OpenCode registration for update and removal', async t => {
+  const home = fixture(t), main = fixture(t), cwd = fixture(t);
+  git(main, ['init', '-q']);
+  git(main, ['-c', 'user.name=Test', '-c', 'user.email=test@example.invalid', 'commit', '-qm', 'base', '--allow-empty']);
+  assert.equal(git(main, ['worktree', 'add', '--detach', cwd]).status, 0);
+  const install = (...args) => invoke('install.mjs', ['--project', cwd, '--target', 'opencode', ...args], { cwd, home });
+  assert.equal(install().status, 0);
+  const projects = () => JSON.parse(get(home, '.geppetto/machine.json')).projects;
+  assert.ok(projects()[main].opencode);
+  put(home, '.geppetto/update-status.json', { epoch: 0, version: '0.0.1' });
+  assert.equal(await updateNotice(cwd, { home, harness: 'opencode', now: () => 0 }), '');
+  assert.equal(install('--uninstall').status, 0);
+  assert.deepEqual(projects(), {});
+  put(cwd, '.geppetto/install.json', { installations: { opencode: {} } });
+  const result = invoke('audit.mjs', ['--project', cwd, '--json'], { cwd, home });
+  assert.equal(JSON.parse(result.stdout).opencode[0].status, 'drift');
 });
 
 test('audit flags the duplicate plugin ID when project and user both install OpenCode', t => {

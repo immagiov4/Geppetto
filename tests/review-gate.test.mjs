@@ -6,9 +6,9 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { createHash } from 'node:crypto';
 import { metricsAudit } from '../skills/geppetto-adopt/scripts/metrics-audit.mjs';
 import assert from 'node:assert/strict';
-import { rmSync, mkdirSync, writeFileSync } from 'node:fs';
+import { chmodSync, rmSync, mkdirSync, writeFileSync } from 'node:fs';
 import { resolve } from 'node:path';
-import { fixture, put, get, git, invoke, config, reviewFixture, reviewMaterialFixture, invokeReview } from './helpers.mjs';
+import { scripts, fixture, put, get, git, invoke, config, reviewFixture, reviewMaterialFixture, invokeReview } from './helpers.mjs';
 import { UsageError, withCommandDeadline } from '../skills/geppetto-adopt/scripts/common.mjs';
 import { handleEvent, recordReview, recordTurn } from '../skills/geppetto-adopt/scripts/hook.mjs';
 
@@ -95,6 +95,43 @@ test('local edits accumulate across turns until delivery, even while a delegate 
   assert.equal((await publish('Bash', 'gh pr create --head owner:topic')).hookSpecificOutput?.permissionDecision, 'deny');
 });
 
+test('native Git warns on agent commits, permits amend and checks actual outgoing revisions only for the agent', async t => {
+  const { cwd, send } = project(t), remote = fixture(t);
+  await send('UserPromptSubmit');
+  assert.equal(git(remote, ['init', '--bare', '-q']).status, 0);
+  const agent = (...args) => git(cwd, args, { env: { ...process.env, CODEX_THREAD_ID: 'gate' } });
+  for (const phase of ['pre-commit', 'pre-push']) {
+    const file = '.git/hooks/' + phase;
+    put(cwd, file, '#!/bin/sh\nnode "' + scripts.replaceAll('\\', '/') + '/hook.mjs" --git-review ' + phase + '\n');
+    chmodSync(resolve(cwd, file), 0o755);
+  }
+  put(cwd, 'app.mjs', lines(90));
+  const commit = agent('commit', '-qam', 'candidate');
+  assert.equal(commit.status, 0, commit.stderr);
+  assert.match(commit.stderr, /review.*before push/i);
+  put(cwd, 'app.mjs', lines(93));
+  assert.equal(agent('commit', '--amend', '-qa', '--no-edit').status, 0);
+  agent('tag', 'candidate');
+  const push = () => agent('push', '--tags', remote);
+  assert.match(push().stderr, /independent review/);
+  assert.equal(git(remote, ['tag']).stdout, '');
+  const personal = { ...process.env };
+  delete personal.CODEX_THREAD_ID;
+  delete personal.GEPPETTO_SESSION_ID;
+  assert.equal(git(cwd, ['push', remote, 'HEAD:refs/heads/manual'], { env: personal }).status, 0);
+  assert.equal(invoke('hook.mjs', ['--record-review', '--base', 'HEAD~1', '--session', 'gate', '--outcome', 'waived',
+    '--reason', 'The maintainer explicitly waived this candidate.'], { cwd }).status, 0);
+  assert.equal(push().status, 0);
+  assert.equal(git(remote, ['tag']).stdout.trim(), 'candidate');
+});
+
+test('direct publication includes Windows executable casing and all-tag pushes', () => {
+  const target = command => publicationTarget({ tool_name: 'PowerShell', tool_input: { command } });
+  assert.equal(target('Git.exe push origin topic'), 'topic');
+  assert.equal(target('GH pr create'), 'HEAD');
+  assert.equal(target('git push --tags'), null);
+});
+
 test('ordinary local Stop permits an unreviewed edit above threshold', async t => {
   const { cwd, send } = project(t);
   await send('UserPromptSubmit');
@@ -104,7 +141,7 @@ test('ordinary local Stop permits an unreviewed edit above threshold', async t =
   assert.equal(journal.findLast(row => row.hook === 'reviewGate').status, 'deferred');
 });
 
-test('untracked source blocks Codex Stop retries until an override, with a fresh check next turn', async t => {
+test('untracked source blocks Codex delivery retries until an override, with a fresh check next turn', async t => {
   const { cwd, send } = project(t); await send('UserPromptSubmit');
   put(cwd, 'new.mjs', lines(40, 'new'));
   const blocked = await send('Delivery'); assert.equal(blocked.decision, 'block'); assert.match(blocked.reason, /Code changed without an independent review/);
@@ -158,7 +195,7 @@ test('docs/tests-only changes pass, configurable exclusions and threshold apply'
   await send('UserPromptSubmit', { turn_id: 'two' }); put(cwd, 'generated/app.mjs', lines(80)); put(cwd, 'checks/app.mjs', lines(80)); put(cwd, 'extra.mjs', lines(40));
   assert.deepEqual(await send('Delivery', { turn_id: 'two' }), {});
 });
-test('old dirty source passes; Codex requires a recorded override for active Stop or a stated blocker', async t => {
+test('old dirty source passes; Codex requires a recorded override for delivery retries or a stated blocker', async t => {
   const { cwd, send } = project(t); put(cwd, 'app.mjs', lines(100)); await send('UserPromptSubmit');
   assert.deepEqual(await send('Delivery'), {});
   put(cwd, 'app.mjs', lines(140)); assert.equal((await send('Delivery', { stop_hook_active: true })).decision, 'block');
@@ -182,7 +219,7 @@ test('disabled review gate stays quiet and malformed threshold fails explicitly'
   put(cwd, '.geppetto/config.json', { ...config(), hooks: { reviewGate: { threshold: 0 } } });
   await assert.rejects(send('UserPromptSubmit'), /Invalid hooks.reviewGate/);
 });
-test('concurrent Codex Stops both require completion and record one first denial', async t => {
+test('concurrent Codex delivery checks both require completion and record one first denial', async t => {
   const { cwd, send } = project(t); await send('UserPromptSubmit'); put(cwd, 'extra.mjs', lines(40));
   const results = await Promise.all([send('Delivery'), send('Delivery')]); assert.equal(results.filter(result => result.decision === 'block').length, 2);
   const events = get(cwd, projectDataPath(cwd, 'hook-events.jsonl')).trim().split('\n').map(JSON.parse);
@@ -244,7 +281,7 @@ test('worktree review records contribute to a new session and an unscoped pass c
   assert.deepEqual(await send('PreToolUse', { tool_name: 'Edit', tool_input: { file_path: 'app.mjs' } }), {});
 });
 
-test('a review assertion with no review evidence cannot clear a blocked Stop', async t => {
+test('a review assertion with no review evidence cannot clear a blocked delivery', async t => {
   const { cwd, send, nativeHome } = project(t); await send('UserPromptSubmit');
   put(cwd, 'new.mjs', lines(40, 'new'));
   assert.equal((await send('Delivery')).decision, 'block');
@@ -263,7 +300,7 @@ test('a review assertion with no review evidence cannot clear a blocked Stop', a
   assert.equal((await send('Delivery', { stop_hook_active: true })).decision, 'block');
 });
 
-test('valid standard and ultra lens evidence clears Stop with or without findings', async t => {
+test('valid standard and ultra lens evidence clears delivery with or without findings', async t => {
   const { cwd, send, nativeHome, review } = project(t);
   await send('UserPromptSubmit');
   for (const profile of ['standard', 'ultra']) {
@@ -314,7 +351,7 @@ test('lens review recording rejects invalid stage sequences, reports and materia
   assert.equal((await send('Delivery')).decision, 'block');
 });
 
-test('sharded standard and ultra review evidence satisfies Stop for both outcomes', async t => {
+test('sharded standard and ultra review evidence satisfies delivery for both outcomes', async t => {
   const { cwd, send, nativeHome, review } = project(t);
   await send('UserPromptSubmit');
   for (const [profile, shardCount] of [['standard', 2], ['ultra', 3]]) {

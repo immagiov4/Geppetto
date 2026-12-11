@@ -12,15 +12,15 @@ export async function openCodeStatus(root, user) {
   const entry = manifest.installations?.opencode;
   if (!entry) return null;
   const dir = openCodeRoot(user), plugin = openCodePlugin(user);
-  const skills = dir + '/skills/';
-  const paths = new Set([plugin, skills + 'geppetto-adopt/SKILL.md', ...Object.keys(entry.files).filter(path => path.startsWith(skills))]);
+  const files = entry.files ?? {}, skills = dir + '/skills/';
+  const paths = new Set([plugin, skills + 'geppetto-adopt/SKILL.md', ...Object.keys(files).filter(path => path.startsWith(skills))]);
   const drift = [];
   for (const path of paths) {
     const file = resolve(root, path);
     if (!contained(resolve(root, dir), file)) { drift.push(path); continue; }
     try {
       await rejectSymlinks(file);
-      if (createHash('sha256').update(await readFile(file)).digest('hex') !== entry.files[path]) drift.push(path);
+      if (createHash('sha256').update(await readFile(file)).digest('hex') !== files[path]) drift.push(path);
     } catch (error) {
       if (error.code !== 'ENOENT') throw error;
       drift.push(path);

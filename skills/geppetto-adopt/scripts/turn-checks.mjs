@@ -67,21 +67,22 @@ export function publicationTarget(event) {
   const gitValues = new Set(['-C', '-c', '--git-dir', '--work-tree', '--repo', '--receive-pack', '--exec', '-o', '--push-option']);
   for (const command of commandSegments(toolCommand(event))) {
     const parsed = commandArgs(command);
-    const { executable, positional, flags } = parsed.executable === 'git'
+    const executable = parsed.executable?.toLowerCase();
+    const { positional, flags } = executable === 'git'
       ? commandArgs(command.replace(/\s+\d*>>?\s*(?:"[^"]*"|'[^']*'|\S+)/g, ''), { argumentFlags: gitValues }) : parsed;
     if (['--dry-run', '--help', '-h'].some(flag => flags.has(flag))) continue;
     if (executable === 'gh' && positional[0] === 'pr' && positional[1] === 'create') {
       targets.push(flags.get('--head') || flags.get('-H') || 'HEAD');
     }
     if (executable === 'git' && positional[0] === 'push' && !flags.has('-n') && !flags.has('--delete') && !flags.has('-d')) {
-      if (['--all', '--branches', '--mirror'].some(flag => flags.has(flag))) return null;
+      if (['--all', '--branches', '--mirror', '--tags'].some(flag => flags.has(flag))) return null;
       const refs = positional.slice(2);
-      if (!refs.length && !flags.has('--tags')) targets.push('HEAD');
+      if (!refs.length) targets.push('HEAD');
       for (let i = 0; i < refs.length; i++) {
         const ref = refs[i].replace(/^\+/, '');
         if (ref === ':') return null;
-        if (ref === 'tag') { i++; continue; }
-        if (ref.startsWith('refs/tags/') || ref.startsWith(':')) continue;
+        if (ref === 'tag') { targets.push(refs[++i]); continue; }
+        if (ref.startsWith(':')) continue;
         targets.push(ref.split(':')[0]);
       }
     }

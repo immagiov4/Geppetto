@@ -79,13 +79,17 @@ function filterAntigravityHooks(settings, keep) {
   if (!remaining) delete settings.geppetto;
 }
 
-/** Reuse machine resources; hook commands point to the recorded package source. */
-export async function reconcileMachine(project, target, source, { pluginHooks = false, uninstall = false, home = userHome(), jobs = {}, scheduler = scheduleMaintenance, unscheduler = disableMaintenance, memoryChoice, addJobs = [], machineName = hostname(), execute = run, uninstallMemory } = {}) {
+export function machineProject(project) {
   const git = run('git', ['-C', project, 'rev-parse', '--path-format=absolute', '--git-dir', '--git-common-dir']);
   const [gitDir, commonDir] = git.stdout?.trim().split(/\r?\n/) ?? [];
   const worktrees = git.status === 0 && gitDir !== commonDir ? run('git', ['-C', project, 'worktree', 'list', '--porcelain']) : null;
   const [worktree, kind] = worktrees?.stdout.split(/\r?\n/) ?? [];
-  const main = worktrees?.status === 0 && worktree.startsWith('worktree ') && kind !== 'bare' ? resolve(worktree.slice('worktree '.length)) : project;
+  return worktrees?.status === 0 && worktree.startsWith('worktree ') && kind !== 'bare' ? resolve(worktree.slice('worktree '.length)) : project;
+}
+
+/** Reuse machine resources; hook commands point to the recorded package source. */
+export async function reconcileMachine(project, target, source, { pluginHooks = false, uninstall = false, home = userHome(), jobs = {}, scheduler = scheduleMaintenance, unscheduler = disableMaintenance, memoryChoice, addJobs = [], machineName = hostname(), execute = run, uninstallMemory } = {}) {
+  const main = machineProject(project);
   for (const [name, job] of Object.entries(jobs)) if (!maintenanceJobs.includes(name) || ['id', 'scheduler', 'cadence', 'nextRun', 'disable'].some(key => typeof job?.[key] !== 'string' || !job[key].trim())) throw new Error('Scheduler registrations need name, id, scheduler, cadence, nextRun and disable command');
   const directory = resolve(home, '.geppetto');
   await mkdir(directory, { recursive: true });
@@ -94,9 +98,10 @@ export async function reconcileMachine(project, target, source, { pluginHooks = 
     const path = resolve(directory, 'machine.json'); const machine = await jsonFile(path, { projects: {}, hooks: {}, jobs: {} });
     const harness = target === 'agents' ? 'codex' : target;
     if (uninstall) {
-      if (!machine.projects[project]?.[target]) return machine;
+      if (!machine.projects[main]?.[target]) return machine;
+      if (main !== project && (await jsonFile(resolve(main, '.geppetto/install.json'), {})).installations?.[target]) return machine;
       const remaining = Object.entries(machine.projects).flatMap(([root, targets]) =>
-        Object.keys(targets).filter(name => root !== project || name !== target));
+        Object.keys(targets).filter(name => root !== main || name !== target));
       if (harness !== 'opencode' && remaining.every(name => name === 'opencode')) {
         await stopJobs(machine, path, jobs, unscheduler, execute);
         const memory = uninstallMemory === undefined ? await memorySettings(project, home) ?? machine.memory : uninstallMemory;
@@ -105,8 +110,8 @@ export async function reconcileMachine(project, target, source, { pluginHooks = 
         delete machine.maintenanceSource;
       }
       if (!remaining.length) delete machine.memory;
-      delete machine.projects[project][target];
-      if (!Object.keys(machine.projects[project]).length) { delete machine.projects[project]; await bridgeNativeMemory(project, machine, null); }
+      delete machine.projects[main][target];
+      if (!Object.keys(machine.projects[main]).length) { delete machine.projects[main]; await bridgeNativeMemory(project, machine, null); }
       if (!Object.values(machine.projects).some(project => project[harness] || (harness === 'codex' && project.agents))) {
         const installed = machine.hooks[harness];
         if (installed?.commands) {

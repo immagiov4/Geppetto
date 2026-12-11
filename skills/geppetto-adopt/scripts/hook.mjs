@@ -695,7 +695,7 @@ async function verifiedReview(root, base, outcome, directory, session, codexHome
     }
     const events = (await readFile(resolve(directory, call.stage + '.events.jsonl'), 'utf8')).trim().split('\n').map(JSON.parse);
     if (digest(response) !== call.response_sha256 ||
-        !await completedReviewSession(codexHome, threads[index], call, response, seal, expectedStage, expectedShards, assignedIds, metrics.runtime, events)) fail();
+        !await completedReviewSession(codexHome, threads[index], call, response, seal, expectedStage, expectedShards, assignedIds, metrics.runtime, events, fingerprint)) fail();
     responses[call.stage] = result;
     if (metrics.runtime === 'opencode') continue;
     if (!events.some(event => event.type === 'thread.started' && event.thread_id === threads[index]) ||
@@ -1196,7 +1196,48 @@ async function handleWithEvidence(event, options) {
     return {};
   }
 }
+async function deliveryCheck(session, phase) {
+  const root = await projectRoot('.'), state = currentState(await readTurnState(root, session));
+  if (!state && phase !== 'verify') return 0;
+  if (!state) throw new UsageError('Review check needs an active session.');
+  const policy = await reviewPolicy(root);
+  if (!policy.enabled) return 0;
+  const startup = await jsonFile(turnStatePath(root, session) + '.startup-review.json', {});
+  return recordContext.run({ sessionId: session, turnId: state.turn }, async () => {
+    const current = await evaluateReview(root, state, policy, startup);
+    const targets = phase === 'pre-push'
+      ? readFileSync(0, 'utf8').trim().split(/\r?\n/).map(row => row.split(' ')[1]).filter(sha => sha && !/^0+$/.test(sha))
+      : ['HEAD'];
+    for (const target of new Set(targets)) {
+      const review = { ...current };
+      if (phase === 'pre-push' || phase === 'verify' && review.status !== 'block') await checkPublishedCommit(root, state, policy, target, review);
+      await logHookEvent(root, { hook: 'deliveryReview', phase, target, ...review }, { session_id: session, turn_id: state.turn });
+      if (review.status === 'unresolved-target') throw new UsageError('The outgoing commit cannot be resolved for review.');
+      if (review.status === 'block') {
+        if (phase === 'pre-commit') {
+          console.error('Geppetto: independent review required before push. You can amend this commit after review. Only skip review if the maintainer explicitly authorizes this change.');
+          return 0;
+        }
+        console.error(reviewReason(session, state));
+        return 1;
+      }
+      if (phase === 'verify') console.log(JSON.stringify(review));
+    }
+    return 0;
+  });
+}
+
 export const main = async args => {
+  if (args.length === 2 && args[0] === '--git-review' && ['pre-commit', 'pre-push'].includes(args[1])) {
+    const session = process.env.GEPPETTO_SESSION_ID || process.env.CODEX_THREAD_ID;
+    if (!session) return 0;
+    try { return await deliveryCheck(session, args[1]); }
+    catch (error) {
+      if (args[1] === 'pre-push') throw error;
+      console.error('Geppetto: review status unavailable. Run --check-review before push.');
+      return 0;
+    }
+  }
   const nativeHarness = args.length === 2 && args[0] === '--harness' && ['codex', 'claude', 'antigravity'].includes(args[1]) ? args[1] : undefined;
   if (!args.length || nativeHarness) {
     let rawEvent;
@@ -1211,19 +1252,7 @@ export const main = async args => {
   }
   const opts = parseArgs(args, { flags: ['--current-turn', '--record-review', '--check-review'], values: ['--base', '--outcome', '--record-turn', '--session', '--turn', '--evidence', '--reason'] });
   if (opts['--check-review'] && opts['--session'] && !opts._.length && Object.keys(opts).every(key => ['_', '--check-review', '--session'].includes(key))) {
-    const root = await projectRoot('.'), session = opts['--session'];
-    const state = currentState(await readTurnState(root, session));
-    if (!state) throw new UsageError('Review check needs an active session.');
-    const policy = await reviewPolicy(root);
-    if (!policy.enabled) return 0;
-    const startup = await jsonFile(turnStatePath(root, session) + '.startup-review.json', {});
-    const review = await recordContext.run({ sessionId: session, turnId: state.turn }, () => evaluateReview(root, state, policy, startup));
-    if (review.status !== 'block') await recordContext.run({ sessionId: session }, () => checkPublishedCommit(root, state, policy, 'HEAD', review));
-    await logHookEvent(root, { hook: 'deliveryReview', phase: 'verify', ...review }, { session_id: session, turn_id: state.turn });
-    if (review.status === 'unresolved-target') throw new UsageError('The current commit cannot be resolved for review.');
-    if (review.status === 'block') { console.error(reviewReason(session, state)); return 1; }
-    console.log(JSON.stringify(review));
-    return 0;
+    return deliveryCheck(opts['--session'], 'verify');
   }
   if (opts['--current-turn'] && opts['--session'] && Object.keys(opts).every(key => ['_', '--current-turn', '--session'].includes(key)) && !opts._.length) {
     const state = currentState(await readTurnState(await projectRoot('.'), opts['--session']));

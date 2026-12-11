@@ -1,2 +1,4 @@
 #!/bin/sh
-node scripts/check-version.mjs push "$1"
+updates=$(cat) || exit 1
+printf '%s\n' "$updates" | node skills/geppetto-adopt/scripts/hook.mjs --git-review pre-push || exit 1
+printf '%s\n' "$updates" | node scripts/check-version.mjs push "$1"

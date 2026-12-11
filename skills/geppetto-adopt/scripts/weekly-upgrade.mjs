@@ -1,3 +1,4 @@
+import { openCodeStatus } from './opencode.mjs';
 import { createHash } from 'node:crypto';
 import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { resolve } from 'node:path';
@@ -12,7 +13,11 @@ export async function upgradeEnabled(project) {
 // The manifest can survive a checkout that restores older skill files.
 export async function installedCopyMatches(project, manifest, targets) {
   for (const target of targets) {
-    const skills = Object.entries(manifest.installations[target].files).filter(([path]) => /^(?:\.agents|\.claude|\.opencode)\/skills\//.test(path));
+    if (target === 'opencode') {
+      if ((await openCodeStatus(project, false))?.status !== 'present') return false;
+      continue;
+    }
+    const skills = Object.entries(manifest.installations[target].files).filter(([path]) => /^(?:\.agents|\.claude)\/skills\//.test(path));
     if (!skills.length) return false;
     for (const [path, expected] of skills) {
       const file = resolve(project, path);
@@ -22,6 +27,12 @@ export async function installedCopyMatches(project, manifest, targets) {
     }
   }
   return true;
+}
+
+export function setWeeklyIdentity(git, project) {
+  for (const [key, fallback] of [['user.name', 'Geppetto'], ['user.email', 'weekly@geppetto.invalid']]) {
+    git(['config', '--local', key, git(['config', '--default', fallback, '--get', key], project)]);
+  }
 }
 
 /** One PR updates all owners of the project copy. Only a local installation can complete delivery. */
@@ -34,7 +45,7 @@ export async function proposeUpgrade({ project, manifest, target, version, merge
   const git = (args, cwd = checkout) => execute('git', ['-c', 'core.hooksPath=' + resolve(temporary, 'no-hooks'), ...args], cwd, 30_000);
   const gh = args => execute('gh', [...args, '--repo', remote.repository], temporary, 30_000);
   try {
-    git(['clone', '--no-local', '--no-checkout', '--depth=1', '--branch', remote.defaultBranch, '--', remote.url, checkout], temporary);
+    git(['clone', '--no-local', '--no-checkout', '--filter=blob:none', '--single-branch', '--branch', remote.defaultBranch, '--', remote.url, checkout], temporary);
     git(['checkout', '--detach', remote.base]);
     if (!await upgradeEnabled(checkout)) return { acceptance: 'disabled' };
     const matches = JSON.parse(gh(['pr', 'list', '--head', branch, '--base', remote.defaultBranch, '--state', 'all', '--json', 'url,state,headRefOid,isCrossRepository,baseRefName']));
@@ -44,11 +55,15 @@ export async function proposeUpgrade({ project, manifest, target, version, merge
       throw new Error('The upgrade pull request has an unexpected source or destination.');
     }
 
+    const checkParent = head => {
+      git(['fetch', '--no-tags', 'origin', head]);
+      const [, parent, extra] = git(['rev-list', '--parents', '-1', head]).split(' ');
+      if (!parent || extra) throw new Error('Expected a single upgrade commit.');
+      git(['merge-base', '--is-ancestor', parent, remote.base]);
+      return parent;
+    };
     // Reproduce the original proposal even when the default branch has advanced.
-    if (existing) {
-      git(['fetch', '--depth=2', '--no-tags', 'origin', existing.headRefOid]);
-      git(['checkout', '--detach', existing.headRefOid + '^']);
-    }
+    if (existing) git(['checkout', '--detach', checkParent(existing.headRefOid)]);
     // Ownership is machine-local. Never stage the seed, even in projects missing the ignore rule.
     const state = resolve(checkout, '.geppetto/install.json');
     await rejectSymlinks(state);
@@ -74,10 +89,10 @@ export async function proposeUpgrade({ project, manifest, target, version, merge
     const ref = 'refs/heads/' + branch;
     const previous = git(['ls-remote', '--heads', 'origin', ref]).split('\t')[0];
     if (previous) {
-      git(['fetch', '--no-tags', 'origin', previous]);
+      checkParent(previous);
       if (git(['rev-parse', previous + '^{tree}']) !== git(['write-tree'])) throw new Error('The upgrade branch has different contents.');
     } else {
-      for (const key of ['user.name', 'user.email']) git(['config', '--local', key, git(['config', '--get', key], project)]);
+      setWeeklyIdentity(git, project);
       git(['commit', '-m', 'Update Geppetto to ' + version]);
       git(['push', 'origin', 'HEAD:' + ref]);
     }

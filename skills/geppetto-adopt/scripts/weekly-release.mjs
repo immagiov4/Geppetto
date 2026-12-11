@@ -39,7 +39,7 @@ export async function installWeeklyRelease({ cwd, version, merged, execute, home
     const owners = Object.keys(local.installations ?? {}).filter(target => targets[target]);
     if (owners.length) projects.push({ project, local, owners });
   }
-  for (const target of ['claude', 'codex', 'antigravity', 'opencode']) {
+  for (const target of ['claude', 'codex', 'agents', 'antigravity', 'opencode']) {
     const userAhead = /^\d+\.\d+\.\d+$/.test(manifest.source?.version ?? '') &&
       manifest.source.version.localeCompare(version, 'en', { numeric: true }) > 0;
     const installed = userAhead ? undefined : manifest.installations?.[target];

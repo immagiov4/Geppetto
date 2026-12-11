@@ -37,21 +37,22 @@ class OpenCodeReview(unittest.TestCase):
                 self.assertEqual(review.run_call(args, {}, "search-1", "Review", schema, metrics), {})
                 run, archive = start.call_args_list
                 command = run.args[0]
-                self.assertEqual(archive.args[0][1:3], ["session", "export"])
+                self.assertEqual(archive.args[0][1:], ["session", "export", session, "--standalone"])
                 self.assertLessEqual(export.communicate.call_args.kwargs["timeout"], args.timeout_seconds)
                 self.assertIn("--standalone", command)
                 self.assertNotIn("--auto", command)
                 config = json.loads(run.kwargs["env"]["OPENCODE_CONFIG_CONTENT"])
                 rules = config["agents"]["geppetto-review"]["permissions"]
-                self.assertEqual([(r["action"], r["effect"]) for r in rules],
-                                 [("*", "deny"), ("read", "allow"), ("glob", "allow"), ("grep", "allow")])
+                self.assertEqual(rules[0], {"action": "*", "resource": "*", "effect": "deny"})
+                self.assertEqual({(r["action"], r["resource"], r["effect"]) for r in rules[1:]},
+                                 {("read", path, "allow") for path in ("before/*", "after/*", "diff.patch", "contract.md", "manifest.json", "AGENTS.md")})
                 self.assertIn(schema.read_bytes(), process.communicate.call_args.args[0])
                 self.assertEqual(metrics["thread_ids"], [session])
                 self.assertEqual(metrics["calls"][0]["effective"]["model"], "test/example#default")
                 self.assertEqual(metrics["calls"][0]["usage"]["output_tokens"], 7)
                 native["messages"][0]["model"]["id"] = "different"
                 export.communicate.return_value = (json.dumps(native).encode(), b'')
-                with self.assertRaisesRegex(Exception, "model"):
+                with self.assertRaisesRegex(ValueError, "Effective OpenCode model differs from request"):
                     review.run_call(args, {}, "search-2", "Review", schema, {"calls": [], "thread_ids": []})
 
 

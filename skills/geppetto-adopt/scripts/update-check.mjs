@@ -1,3 +1,4 @@
+import { machineProject } from './machine.mjs';
 import { openCodeStatus } from './opencode.mjs';
 import { readdirSync } from 'node:fs';
 import { mkdir, readFile, unlink } from 'node:fs/promises';
@@ -247,7 +248,7 @@ async function schedulerSnapshot(home, machine, execute) {
 async function machineDrift(root, source, home = userHome(), { log = console.log, scheduler, execute } = {}) {
   const local = await jsonFile(resolve(root, '.geppetto/config.json'), {});
   const machine = await jsonFile(resolve(home, '.geppetto/machine.json'), {});
-  if (machine.projects?.[root]?.opencode && Object.values(machine.projects).every(entries => Object.keys(entries).every(name => name === 'opencode'))) return false;
+  if (machine.projects?.[machineProject(root)]?.opencode && Object.values(machine.projects).every(entries => Object.keys(entries).every(name => name === 'opencode'))) return false;
   const launcherPath = resolve(home, '.geppetto/bin/maintenance-launcher.mjs');
   const launcher = await exists(launcherPath) ? await readFile(launcherPath, 'utf8') : '';
   const sources = new Set([source?.path, ...Object.values(machine.projects ?? {}).flatMap(targets => Object.values(targets))]);
