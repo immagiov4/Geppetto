@@ -14,7 +14,7 @@ An update reconciles every installed target before retiring shared scripts. The 
 
 ## OpenCode
 
-Run `node <adopt>/scripts/install.mjs --target opencode --project <project> --dry-run` to preview. Omit `--dry-run` to install or refresh. Substitute `--user` for `--project <project>` for the default user directory. Use `--check-update` to compare with the published release or `--uninstall` to remove owned files. Resolve local edits before retrying.
+For first-time setup, follow the [capability question](#capability-question) and include the selected [memory option](#memory) when no choice is saved. Run `node <adopt>/scripts/install.mjs --target opencode --project <project> --dry-run` to preview. Omit `--dry-run` to install or refresh. Substitute `--user` for `--project <project>` for the default user directory. Use `--check-update` to compare with the published release or `--uninstall` to remove owned files. Resolve local edits before retrying.
 
 OpenCode 2.5.1 discovers [skills](https://opencode.ai/docs/skills/) and the [local plugin](https://opencode.ai/docs/plugins/) under `.opencode/` or `~/.config/opencode/`. Choose one scope per project. With both scopes installed, OpenCode 2.5.1 loads the user plugin and rejects the project plugin as a duplicate. Run `audit.mjs --project <project> --verify` to detect the conflict. Keep `--plugin-hooks` off. Installation leaves `opencode.json(c)` intact. The plugin supplies configured memory context on the first request and reuses it until the session becomes idle. Completed `read` calls contribute to the existing read journal. Edit and stop gates and automatic maintenance registration are unavailable for this target.
 

@@ -925,7 +925,7 @@ def build_review_plan(case, changed, max_diff_bytes=MAX_DIFF_BYTES, max_shards=M
     if excluded:
         parts.append("## Lockfiles or changes without text hunks (inspect directly when relevant)\n" +
                      "\n".join(sorted(excluded)))
-    parts.append("Use rg -n to locate symbols and exact line slicing to read source ranges. "
+    parts.append("Locate symbols with the available read-only tools and read the relevant line ranges. "
                  "Read relevant callers and surrounding source when the inline diff leaves a contract unresolved.")
     return ReviewPlan(brief, "\n\n".join(parts), diffs, shards,
                       priority_rules_hunks(by_file, max_diff_bytes) if sharded else "",
@@ -1401,7 +1401,7 @@ def run_call(args, frozen, label, prompt, schema_path, metrics):
     prompt += f"\nBudget: up to {getattr(args, 'tool_budget', 24)} effective tool calls and {args.timeout_seconds:g} seconds per session. Tool count is an instructed limit.\n"
     opencode = getattr(args, "runtime", "codex") == "opencode"
     if opencode:
-        prompt += "\nUse read with case-relative paths and forward slashes, e.g. after/src/app.js."
+        prompt += "\nUse read with the exact relative paths in this case index: " + json.dumps(sorted(frozen), ensure_ascii=False)
         prompt += "\nReturn only one JSON object matching this schema:\n" + schema_path.read_text(encoding="utf-8")
     (args.output / f"{label}.prompt.txt").write_bytes(prompt.encode("utf-8"))
     response_path = args.output / f"{label}.json"

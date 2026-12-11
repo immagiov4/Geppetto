@@ -1,4 +1,4 @@
-import { readFile, mkdir, open, unlink } from 'node:fs/promises';
+import { readFile, mkdir, open, realpath, unlink } from 'node:fs/promises';
 import { resolve } from 'node:path';
 import { hostname } from 'node:os';
 import { jsonFile, atomicJson, userHome, defaultConfig, exists, run, filterHooks } from './common.mjs';
@@ -82,6 +82,8 @@ function filterAntigravityHooks(settings, keep) {
 
 /** Reuse machine resources; hook commands point to the recorded package source. */
 export async function reconcileMachine(project, target, source, { pluginHooks = false, uninstall = false, home = userHome(), jobs = {}, scheduler = scheduleMaintenance, unscheduler = disableMaintenance, memoryChoice, addJobs = [], machineName = hostname(), execute = run, uninstallMemory } = {}) {
+  const isCheckout = await exists(resolve(project, '.git'));
+  if (isCheckout) project = await realpath(project);
   const main = machineProject(project);
   for (const [name, job] of Object.entries(jobs)) if (!maintenanceJobs.includes(name) || ['id', 'scheduler', 'cadence', 'nextRun', 'disable'].some(key => typeof job?.[key] !== 'string' || !job[key].trim())) throw new Error('Scheduler registrations need name, id, scheduler, cadence, nextRun and disable command');
   const directory = resolve(home, '.geppetto');
@@ -92,7 +94,7 @@ export async function reconcileMachine(project, target, source, { pluginHooks = 
     const harness = target === 'agents' ? 'codex' : target;
     if (uninstall) {
       if (!machine.projects[main]?.[target]) return machine;
-      if (await exists(resolve(project, '.git'))) {
+      if (isCheckout) {
         for (const checkout of worktreePaths(project)) {
           const sibling = resolve(checkout);
           if (sibling === project) continue;

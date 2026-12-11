@@ -30,7 +30,7 @@ class OpenCodeReview(unittest.TestCase):
                  "content": [{"type": "text", "text": "{}"}]}]}
             read = {"type": "tool", "name": "read", "state": {"status": "completed", "input": {"path": "after/app"}}}
             native["messages"][0]["content"].append(read)
-            frozen = {"after/app": "hash"}
+            frozen = {"after/app": "hash", "before/lib/helper.py": "hash"}
             with patch.object(review.ReviewProcesses, "start") as start:
                 process, export = Mock(), Mock(returncode=0)
                 start.side_effect = [process, export] * 3
@@ -49,6 +49,7 @@ class OpenCodeReview(unittest.TestCase):
                 self.assertEqual(rules[0], {"action": "*", "resource": "*", "effect": "deny"})
                 self.assertEqual({(r["action"], r["resource"], r["effect"]) for r in rules[1:]},
                                  {("read", path, "allow") for path in ("before/*", "after/*", "diff.patch", "contract.md", "manifest.json", "AGENTS.md")})
+                self.assertIn(b"before/lib/helper.py", process.communicate.call_args.args[0])
                 self.assertIn(schema.read_bytes(), process.communicate.call_args.args[0])
                 self.assertEqual(metrics["thread_ids"], [session])
                 self.assertEqual(metrics["calls"][0]["effective"]["model"], "test/example#default")

@@ -40,6 +40,7 @@ export async function installWeeklyRelease({ cwd, version, merged, execute, home
     if (owners.length) projects.push({ project, local, owners });
   }
   for (const target of ['claude', 'codex', 'agents', 'antigravity', 'opencode']) {
+    const harness = target === 'agents' ? 'codex' : target;
     const userAhead = /^\d+\.\d+\.\d+$/.test(manifest.source?.version ?? '') &&
       manifest.source.version.localeCompare(version, 'en', { numeric: true }) > 0;
     const installed = userAhead ? undefined : manifest.installations?.[target];
@@ -57,12 +58,12 @@ export async function installWeeklyRelease({ cwd, version, merged, execute, home
       git(['merge', '--ff-only', merged]);
       if (git(['rev-parse', 'HEAD']) !== merged) throw new Error('The Antigravity plugin does not match the release.');
     } else {
-      const command = learningCommand(target);
+      const command = learningCommand(harness);
       if (!command) throw new Error(`The registered ${target} plugin CLI is unavailable.`);
       const invoke = args => execute(command.executable, [...command.prefix, ...args], cwd, installTimeout);
       invoke(target === 'claude' ? ['plugin', 'marketplace', 'update', 'geppetto'] : ['plugin', 'marketplace', 'upgrade', 'geppetto']);
       invoke(target === 'claude' ? ['plugin', 'update', plugin] : ['plugin', 'add', plugin]);
-      const toolHome = target === 'codex' && process.env.CODEX_HOME || resolve(home, '.' + target);
+      const toolHome = harness === 'codex' && process.env.CODEX_HOME || resolve(home, '.' + harness);
       source = resolve(toolHome, 'plugins/cache/geppetto/geppetto', version);
     }
     if ((await jsonFile(resolve(source, 'plugin.json'), {})).version !== version) throw new Error(`${target} did not install Geppetto ${version}.`);
@@ -72,7 +73,7 @@ export async function installWeeklyRelease({ cwd, version, merged, execute, home
       execute(process.execPath, [...args, '--check-update'], cwd, installTimeout);
       execute(process.execPath, args, cwd, installTimeout);
     }
-    if (target === 'codex' && !installed?.plugin && projectInstallations.length) {
+    if (harness === 'codex' && !installed?.plugin && projectInstallations.length) {
       const { approveCodexHooks } = await import('./install.mjs');
       for (const { project } of projectInstallations) {
         if (await approveCodexHooks(project, { path: source }, { source: 'plugin' }) !== 0) throw new Error('The registered Codex project plugin could not be activated.');

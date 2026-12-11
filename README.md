@@ -51,6 +51,8 @@ Or run the standalone installer with `--target antigravity` (or `--plugin-hooks`
 
 **OpenCode**
 
+On a new machine, choose [where to keep memory](skills/geppetto-adopt/references/installation.md#memory) and add the corresponding `--memory` option to the install command. For example, `--memory local` creates a local Git repository. Omit the option to reuse an existing choice. If Geppetto reports that source sharing is unset, [record your preference](skills/geppetto-adopt/references/installation.md#capability-question) before installing.
+
 ```bash
 git clone https://github.com/immagiov4/Geppetto
 node Geppetto/skills/geppetto-adopt/scripts/install.mjs --target opencode --project <your-repo>

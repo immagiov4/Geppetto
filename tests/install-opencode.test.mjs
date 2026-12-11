@@ -1,7 +1,8 @@
+import { reconcileMachine } from '../skills/geppetto-adopt/scripts/machine.mjs';
 import { updateNotice } from '../skills/geppetto-adopt/scripts/update-check.mjs';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { existsSync, unlinkSync } from 'node:fs';
+import { existsSync, symlinkSync, unlinkSync } from 'node:fs';
 import { pathToFileURL } from 'node:url';
 import { resolve } from 'node:path';
 import { fixture, put, get, git, invoke, restoreEnv } from './helpers.mjs';
@@ -65,6 +66,22 @@ for (const bare of [false, true]) test('linked checkout registration and removal
   put(cwd, '.geppetto/install.json', { installations: { opencode: {} } });
   const result = invoke('audit.mjs', ['--project', cwd, '--json'], { cwd, home });
   assert.equal(JSON.parse(result.stdout).opencode[0].status, 'drift');
+});
+
+test('machine ownership follows the physical Git checkout through a directory link', async t => {
+  const main = fixture(t), linked = fixture(t), home = fixture(t);
+  git(main, ['init', '-q']);
+  git(main, ['-c', 'user.name=Test', '-c', 'user.email=test@example.invalid', 'commit', '-qm', 'base', '--allow-empty']);
+  assert.equal(git(main, ['worktree', 'add', '--detach', linked]).status, 0);
+  for (const root of [main, linked]) {
+    const alias = resolve(fixture(t), 'project');
+    symlinkSync(root, alias, process.platform === 'win32' ? 'junction' : 'dir');
+    put(root, '.geppetto/install.json', { installations: { opencode: {} } });
+    const register = uninstall => reconcileMachine(alias, 'opencode', { path: home }, { home, memoryChoice: 'none', uninstall });
+    assert.deepEqual(Object.keys((await register(false)).projects), [main]);
+    assert.deepEqual((await register(true)).projects, {});
+    unlinkSync(resolve(root, '.geppetto/install.json'));
+  }
 });
 
 test('audit flags the duplicate plugin ID when project and user both install OpenCode', t => {

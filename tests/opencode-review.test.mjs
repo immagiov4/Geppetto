@@ -2,6 +2,8 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import childProcess from 'node:child_process';
+import fs from 'node:fs';
+import { resolve } from 'node:path';
 import { syncBuiltinESMExports } from 'node:module';
 import { config, fixture, get, git, put, reviewFixture } from './helpers.mjs';
 import { recordReview } from '../skills/geppetto-adopt/scripts/hook.mjs';
@@ -37,9 +39,20 @@ test('record-review checks each OpenCode stage against a fresh native session ex
   }
   put(evidence, 'metrics.json', metrics);
   const spawn = childProcess.spawnSync;
+  const bin = fixture(t);
+  if (process.platform === 'win32') {
+    const path = process.env.PATH, denied = fixture(t), stat = fs.statSync;
+    put(bin, 'opencode.exe', '');
+    process.env.PATH = [denied, bin, path].join(';');
+    t.after(() => { process.env.PATH = path; });
+    t.mock.method(fs, 'statSync', (file, options) => {
+      if (file === resolve(denied, 'opencode.exe')) throw Object.assign(new Error('Denied'), { code: 'EACCES' });
+      return stat(file, options);
+    });
+  }
   t.mock.method(childProcess, 'spawnSync', (command, args, options) => {
     if (command === 'git') return spawn(command, args, options);
-    assert.match(command, /opencode(?:\.exe)?$/);
+    assert.equal(command, process.platform === 'win32' ? resolve(bin, 'opencode.exe') : 'opencode');
     assert.deepEqual(args, ['session', 'export', args[2], '--standalone']);
     assert.ok(sessions.has(args[2]));
     return { status: 0, stdout: JSON.stringify(sessions.get(args[2])) };

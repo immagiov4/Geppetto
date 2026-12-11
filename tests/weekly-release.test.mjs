@@ -4,7 +4,7 @@ import { createHash } from 'node:crypto';
 import { cpSync, existsSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { test } from 'node:test';
-import { fixture, get, invoke, put, scripts } from './helpers.mjs';
+import { fixture, get, invoke, put, restoreEnv, scripts } from './helpers.mjs';
 import { finishInstallation } from '../skills/geppetto-adopt/scripts/weekly-publish.mjs';
 import { installWeeklyRelease } from '../skills/geppetto-adopt/scripts/weekly-release.mjs';
 
@@ -122,6 +122,22 @@ test('one isolated upgrade PR survives retries and stays pending after merge unt
   put(project, file, 'new');
   await finishInstallation(pending, { version }, { home, version, merged, execute, resolveRemote: assert.fail });
   assert.equal(existsSync(pending), false);
+});
+
+test('agents plugin updates use the Codex CLI and cache but keep the installer target', async t => {
+  const home = fixture(t), env = { ...process.env };
+  t.after(() => restoreEnv(env));
+  process.env.PATH = home;
+  process.env.CODEX_HOME = resolve(home, 'codex-home');
+  const cli = process.platform === 'win32' ? 'codex.exe' : 'codex';
+  put(home, cli, '');
+  put(home, '.geppetto/install.json', { installations: { agents: { plugin: true } } });
+  const cache = resolve(process.env.CODEX_HOME, 'plugins/cache/geppetto/geppetto', version);
+  put(cache, 'plugin.json', { version });
+  const commands = [];
+  await installWeeklyRelease({ home, version, merged, execute: (program, args) => commands.push([program, ...args]) });
+  assert.deepEqual(commands[0], [resolve(home, cli), 'plugin', 'marketplace', 'upgrade', 'geppetto']);
+  assert.deepEqual(commands.at(-1), [process.execPath, resolve(cache, 'skills/geppetto-adopt/scripts/install.mjs'), '--target', 'agents', '--user', '--plugin-hooks']);
 });
 
 test('registered OpenCode copies at or above the release stay local, including user installs', async t => {

@@ -19,7 +19,11 @@ function openCodeExecutable() {
   for (const dir of (process.env.PATH ?? '').split(delimiter).filter(isAbsolute)) {
     for (const name of ['opencode.exe', 'node_modules/@opencode/cli/bin/opencode.exe']) {
       const file = resolve(dir, name);
-      if (statSync(file, { throwIfNoEntry: false })?.isFile()) return file;
+      try {
+        if (statSync(file, { throwIfNoEntry: false })?.isFile()) return file;
+      } catch (error) {
+        if (!['EACCES', 'EPERM', 'ENOTDIR'].includes(error.code)) throw error;
+      }
     }
   }
   return 'opencode.exe';
