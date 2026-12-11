@@ -204,6 +204,8 @@ if (isMain(import.meta.url)) {
   await cli(async () => { console.log(JSON.stringify(await metricsAudit(project, JSON.parse(options)))); });
 }
 
+export const resourceSampleSize = 10;
+
 export function printMetrics(report) {
   console.log(`Geppetto metrics: ${report.project}`);
   if (report.excludedCommandTimings) console.log(`Excluded ${report.excludedCommandTimings} historical timings without process duration.`);
@@ -224,7 +226,7 @@ export function printMetrics(report) {
   console.log(`Decision waits: ${decisionWaits.length} recorded turns`);
   console.log(`Weekly metrics report reads: ${report.weeklyReportReads.count} observed; latest report ${report.weeklyReportReads.status}`);
   for (const row of decisionWaits.slice(0, 10)) console.log(`${row.ts} ${row.turnId}: ${row.durationMs === null ? 'unknown' : `${row.durationMs / 1000} s`} (${row.decisions} observed decisions, ${row.missing} missing)`);
-  for (const row of report.resources.slice(-10)) console.log(`Stop resources ${row.ts}: ${JSON.stringify({ worktreeCount: row.worktreeCount, volumes: row.volumes, processes: row.processes })}`);
+  for (const row of report.resources.slice(-resourceSampleSize)) console.log(`Stop resources ${row.ts}: ${JSON.stringify({ worktreeCount: row.worktreeCount, volumes: row.volumes, processes: row.processes })}`);
   for (const size of report.sizes) console.log(`Disk size: ${JSON.stringify(size)}`);
   for (const pr of report.mergedPrs) console.log(`PR #${pr.number}: ${pr.durationMs ?? 'unknown'} ms, ${pr.changedFiles ?? '?'} files, +${pr.additions ?? '?'} -${pr.deletions ?? '?'}`);
   console.log(prCycle ? `Merged PR cycle: ${prCycle.count} observed, median ${prCycle.medianMs ?? 'unknown'} ms, p90 ${prCycle.p90Ms ?? 'unknown'} ms, max ${prCycle.maxMs ?? 'unknown'} ms` : 'Merged PR cycle: unknown');

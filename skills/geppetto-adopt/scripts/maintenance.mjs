@@ -1,4 +1,4 @@
-import { boundedMetricsAudit } from './metrics-audit.mjs';
+import { boundedMetricsAudit, resourceSampleSize } from './metrics-audit.mjs';
 import { newWeeklyDraft, disposeWeeklyDraft, publishWeeklyReport, weeklyWindowMs } from './weekly-report.mjs';
 
 import { randomUUID } from 'node:crypto';
@@ -346,6 +346,22 @@ async function curationReadPaths(home, cwd) {
   return [...new Set(paths)];
 }
 
+// Keep full audits in the log and published reports. Only the curator needs a compact view.
+export function curationReports(reports, cwd) {
+  return reports.map(({ metrics, reason, evidence, ...report }) => {
+    if (evidence) {
+      const { neverRead, ...learning } = evidence;
+      report.evidence = { ...learning, neverReadCount: neverRead.length };
+    }
+    if (report.project === cwd && metrics) {
+      report.metrics = metrics.status === 'unavailable' ? metrics : {
+        ...metrics, resourceCount: metrics.resources.length, resources: metrics.resources.slice(-resourceSampleSize),
+      };
+    }
+    return report;
+  });
+}
+
 async function curateSkills(machine, job, source, execution) {
   const name = 'curate-skills';
   for (const project of Object.keys(machine.projects ?? {})) if (!await exists(project)) { await writeFile(resolve(userHome(), `.geppetto/${name}.log`), `${new Date().toISOString()} ${name} skipped missing project ${redact(project)}\n`, { flag: 'a' }); delete machine.projects[project]; }
@@ -409,7 +425,7 @@ async function curateSkills(machine, job, source, execution) {
           try { await learningFileTool(cwd, 'Read', { path }, false, null, { maintenance: true, weeklyReads }); }
           catch (error) { throw new Error(`Required curation input unavailable: ${path} (${error.code ?? error.message})`); }
         }
-        const localReports = reports.map(({ metrics, reason, ...report }) => report.project === cwd && metrics ? { ...report, metrics } : report);
+        const localReports = curationReports(reports, cwd);
         const context = JSON.stringify({ projects: machine.projects, memory: machine.memory, reports: localReports });
         const request = prompt + '\nCollection review procedure (supplied):\n' + collectionReview + '\nResolved machine context: ' + context + '\n' +
           (draft ? `Use ProposeExperiments for this registered project. Remaining weekly run budget: ${Math.max(0, runDeadline - Date.now())} ms. ` : 'This destination has no project draft. Review its skills and skip ProposeExperiments. ') +
