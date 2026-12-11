@@ -864,7 +864,7 @@ async function checkPublishedCommit(root, state, policy, target, review) {
     lines += Number(added) + Number(deleted) || 0;
   }
   if (lines < policy.threshold) {
-    Object.assign(review, { status: 'below-threshold', lines, hash: undefined });
+    if (review.status === 'block') Object.assign(review, { status: 'below-threshold', lines, hash: undefined });
     return;
   }
   const hash = await scopedDiffDigest(root, args, included, paths, '');
