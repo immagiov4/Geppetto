@@ -624,12 +624,13 @@ async function reviewSnapshot(root, base, policy, watch = new Set()) {
     }
     if (watched) spans[name][1] = snapshot.length * fingerprintLineLength;
   }
+  const hasUntracked = patch.length > 0;
   if (watch !== 'dirty' && stagedPaths.length) {
     patch += `index\0${await scopedDiffDigest(root, ['--cached', 'HEAD'], stagedPaths, staged, '')}\n`;
   }
   const hash = watch !== 'dirty' && changedPaths.length
     ? await scopedDiffDigest(root, [base], changedPaths, changed, patch) : digest(patch);
-  return { hash, snapshot: snapshot.length ? `${snapshot.join('\n')}\n` : '', ...(watch === 'dirty' || watch.size ? { spans } : {}) };
+  return { hash, hasUntracked, snapshot: snapshot.length ? `${snapshot.join('\n')}\n` : '', ...(watch === 'dirty' || watch.size ? { spans } : {}) };
 }
 function withoutPaths(state, paths) {
   const ranges = paths.map(path => state.spans?.[path]).filter(range => range && range[0] < range[1]).sort(([a], [b]) => a - b);
@@ -835,7 +836,7 @@ async function evaluateReview(root, state, policy, startup) {
       if (match) status = match.outcome === 'waived' ? 'waived' : 'external-change';
     }
   }
-  return { status, lines, sinceReview, hash: current.hash };
+  return { status, lines, sinceReview, hash: current.hash, hasUntracked: current.hasUntracked };
 }
 
 // Compare the Git index at commit time and the outgoing tree at publication.
@@ -849,7 +850,8 @@ async function checkPublishedCommit(root, state, policy, target, review) {
   }
   const revision = staged ? [] : [resolved.stdout.trim()];
   // A working copy can include unrelated changes, even when tracked files match.
-  if (review.status !== 'block' && run('git', ['diff', '--quiet', ...revision, '--'], { cwd: root }).status === 0) return;
+  const sameTrackedFiles = run('git', ['diff', '--quiet', ...revision, '--'], { cwd: root }).status === 0;
+  if (sameTrackedFiles && (review.status !== 'block' || !review.hasUntracked)) return;
   const args = staged ? ['--cached', state.base] : [state.base, ...revision];
   const changes = gitOutput(root, ['diff', '--no-renames', '--relative', '--numstat', '-z', ...args, '--'], { trim: false });
   const paths = new Set(), included = [];

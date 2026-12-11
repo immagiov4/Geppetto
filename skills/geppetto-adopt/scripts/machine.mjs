@@ -94,7 +94,10 @@ export async function reconcileMachine(project, target, source, { pluginHooks = 
       if (!machine.projects[main]?.[target]) return machine;
       if (await exists(resolve(project, '.git'))) {
         for (const checkout of worktreePaths(project)) {
-          if (resolve(checkout) !== project && (await jsonFile(resolve(checkout, '.geppetto/install.json'), {})).installations?.[target]) return machine;
+          const sibling = resolve(checkout);
+          if (sibling === project) continue;
+          const installed = (await jsonFile(resolve(sibling, '.geppetto/install.json'), {})).installations?.[target];
+          if (installed && machineProject(sibling) === main) return machine;
         }
       }
       const remaining = Object.entries(machine.projects).flatMap(([root, targets]) =>

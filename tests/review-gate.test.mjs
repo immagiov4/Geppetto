@@ -117,6 +117,7 @@ test('native Git warns on agent commits, permits amend and checks actual outgoin
   assert.match(commit.stderr, /review.*before push/i);
   put(cwd, 'app.mjs', lines(93));
   assert.equal(agent('commit', '--amend', '-qa', '--no-edit').status, 0);
+  put(cwd, '.git/info/attributes', 'app.mjs -diff\n');
   agent('tag', 'candidate');
   const push = () => agent('push', '--tags', remote);
   assert.match(push().stderr, /independent review/);

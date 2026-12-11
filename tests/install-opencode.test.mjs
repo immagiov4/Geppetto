@@ -41,23 +41,25 @@ for (const user of [false, true]) test('OpenCode ' + (user ? 'user' : 'project')
   assert.equal(get(root, dir + '/opencode.jsonc'), '// local choices');
 });
 
-test('a linked checkout uses the same OpenCode registration for update and removal', async t => {
+for (const bare of [false, true]) test('linked checkout registration and removal, bare origin: ' + bare, async t => {
   const home = fixture(t), main = fixture(t), cwd = fixture(t);
+  const owner = bare ? fixture(t) : main;
   git(main, ['init', '-q']);
   git(main, ['-c', 'user.name=Test', '-c', 'user.email=test@example.invalid', 'commit', '-qm', 'base', '--allow-empty']);
-  assert.equal(git(main, ['worktree', 'add', '--detach', cwd]).status, 0);
+  if (bare) assert.equal(git(main, ['clone', '--bare', '.', owner]).status, 0);
+  assert.equal(git(owner, ['worktree', 'add', '--detach', cwd]).status, 0);
   const install = (...args) => invoke('install.mjs', ['--project', cwd, '--target', 'opencode', ...args], { cwd, home });
   assert.equal(install().status, 0);
   const projects = () => JSON.parse(get(home, '.geppetto/machine.json')).projects;
-  assert.ok(projects()[main].opencode);
+  assert.ok(projects()[bare ? cwd : main].opencode);
   put(home, '.geppetto/update-status.json', { epoch: 0, version: '0.0.1' });
   assert.equal(await updateNotice(cwd, { home, harness: 'opencode', now: () => 0 }), '');
   const sibling = fixture(t);
-  assert.equal(git(main, ['worktree', 'add', '--detach', sibling]).status, 0);
+  assert.equal(git(owner, ['worktree', 'add', '--detach', sibling]).status, 0);
   const other = (...args) => invoke('install.mjs', ['--project', sibling, '--target', 'opencode', ...args], { cwd: sibling, home });
   assert.equal(other().status, 0);
   assert.equal(install('--uninstall').status, 0);
-  assert.ok(projects()[main].opencode);
+  assert.deepEqual(Object.keys(projects()), [bare ? sibling : main]);
   assert.equal(other('--uninstall').status, 0);
   assert.deepEqual(projects(), {});
   put(cwd, '.geppetto/install.json', { installations: { opencode: {} } });
