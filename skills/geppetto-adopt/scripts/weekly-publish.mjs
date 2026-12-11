@@ -188,9 +188,22 @@ async function finishDelivery(cwd, git, checkpoint, pending, runDeadline = Infin
   const lookup = runWeeklyHost('gh', ['release', 'view', tag, '--repo', remote.repository, '--json', 'url'], { cwd });
   const release = lookup.status === 0 ? JSON.parse(lookup.stdout).url :
     gh(['release', 'create', tag, '--verify-tag', '--title', 'Geppetto ' + version, '--notes', result.reason]);
-  await installWeeklyRelease({ cwd, version, merged, execute: (program, args, directory, timeout) => deliveryCommand(program, args, directory, timeLeft(runDeadline, timeout)) });
-  await unlink(pending);
+  await finishInstallation(pending, checkpoint, {
+    cwd, version, merged, resolveRemote: proposalRemote,
+    execute: (program, args, directory, timeout) => deliveryCommand(program, args, directory, timeLeft(runDeadline, timeout)),
+  });
   return { pr, release };
+}
+
+/** Keep the release checkpoint until every opted-in copy has caught up. */
+export async function finishInstallation(pending, checkpoint, options) {
+  const upgrades = await installWeeklyRelease({
+    ...options,
+    record: upgrades => atomicJson(pending, { ...checkpoint, upgrades }, { mode: 0o600 }),
+  });
+  const waiting = upgrades.filter(item => !['installed', 'disabled'].includes(item.acceptance));
+  if (waiting.length) throw new Error('Standalone project upgrades pending. See weekly-metrics/pending-delivery.json.');
+  await unlink(pending);
 }
 
 export async function resumeWeeklyDelivery(project, runDeadline = Infinity) {

@@ -8,9 +8,17 @@ node <adopt>/scripts/install.mjs --target <target> --project <project> --plugin-
 node <adopt>/scripts/install.mjs --target <target> --project <project> --plugin-hooks
 ```
 
-Targets are `claude`, `codex`, `agents` and `antigravity`. With a plugin installed for that target, always pass `--plugin-hooks`: the project holds configuration, the router/import and a workflow that runs a pinned Geppetto package, plus ignored runtime ownership state. Plugin mode persists on updates and reconciles owned duplicate skill copies. Only targets without the plugin receive project skill copies and shared user hooks. `--user` selects user-level installation instead of project adoption. Existing user memory defaults stay authoritative; project configuration holds bucket links.
+Targets are `claude`, `codex`, `agents`, `antigravity` and [`opencode`](#opencode). With a plugin installed for that target, always pass `--plugin-hooks`: the project holds configuration, the router/import and a workflow that runs a pinned Geppetto package, plus ignored runtime ownership state. Plugin mode persists on updates and reconciles owned duplicate skill copies. Only targets without the plugin receive project skill copies and shared user hooks. `--user` selects user-level installation instead of project adoption. Existing user memory defaults stay authoritative; project configuration holds bucket links.
 
 An update reconciles every installed target before retiring shared scripts. The local hash manifest is ignored and untracked, protects edits and foreign files; reruns reconcile ownership and `--uninstall` removes owned files. CI runs the package gate; local commands resolve `<adopt>/scripts/` from the installed plugin or skill. Dry runs are read-only. Exit codes: 0 success, 1 conflict/check/blocker, 2 invalid arguments. If machine registration is permission-blocked, put the installer's single retry command in the recap for execution outside the sandbox.
+
+## OpenCode
+
+Run `node <adopt>/scripts/install.mjs --target opencode --project <project> --dry-run` to preview. Omit `--dry-run` to install or refresh. Substitute `--user` for `--project <project>` for the default user directory. Use `--check-update` to compare with the published release or `--uninstall` to remove owned files. Resolve local edits before retrying.
+
+OpenCode 2.5.1 discovers [skills](https://opencode.ai/docs/skills/) and the [local plugin](https://opencode.ai/docs/plugins/) under `.opencode/` or `~/.config/opencode/`. Keep `--plugin-hooks` off. Installation leaves `opencode.json(c)` intact. The plugin supplies configured memory context once per session and reuses it on subsequent requests. Completed `read` calls contribute to the existing read journal. Edit and stop gates and automatic maintenance registration are unavailable for this target.
+
+Inspect `audit.mjs --project <project> --json` under `opencode` for each scope, version and changed or missing paths. `--verify` fails on drift. To verify activation after installation, open the project in a fresh OpenCode instance, run `opencode debug agents` to initialize it, then check `opencode api plugin.list` for `geppetto` and `opencode api skill.list` for the intended `geppetto-adopt` path. Confirm a configured session's memory event in `hook-events.jsonl` and a successful skill read in `reads.jsonl` under the runtime directory reported by audit.
 
 ## Capability question
 

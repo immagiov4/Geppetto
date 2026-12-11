@@ -417,7 +417,7 @@ test('Antigravity Stop translates block to continue, respects continuationActive
 
   // Normal NO_TOOL_CALL with large unreviewed diff returns decision: 'continue'.
   res = agHook(cwd, {
-    hookEventName: 'Stop', conversationId: sid, terminationReason: 'NO_TOOL_CALL', continuationActive: false,
+    hookEventName: 'Stop', review_checkpoint: 'delivery', conversationId: sid, terminationReason: 'NO_TOOL_CALL', continuationActive: false,
   });
   assert.equal(res.status, 0, res.stderr);
   const blocked = JSON.parse(res.stdout);
@@ -458,7 +458,7 @@ test('Antigravity repeated PreInvocation keeps review baseline when turnChecks a
   // Second PreInvocation on same transcript must NOT advance snapshot to the already-edited tree.
   agHook(cwd, { hookEventName: 'PreInvocation', conversationId: sid, transcriptPath: transcript, invocationNum: 1 });
   const stopRes = agHook(cwd, {
-    hookEventName: 'Stop', conversationId: sid, transcriptPath: transcript, terminationReason: 'NO_TOOL_CALL', continuationActive: false,
+    hookEventName: 'Stop', review_checkpoint: 'delivery', conversationId: sid, transcriptPath: transcript, terminationReason: 'NO_TOOL_CALL', continuationActive: false,
   });
   assert.equal(stopRes.status, 0, stopRes.stderr);
   assert.equal(JSON.parse(stopRes.stdout).decision, 'continue');
@@ -665,7 +665,7 @@ test('Antigravity steering preserves review baseline, pre-HEAD repo delivers lea
   });
   assert.equal(JSON.parse(editRes.stdout).decision, 'deny');
   const stopRes = agHook(cwd, {
-    hookEventName: 'Stop', conversationId: sid, transcriptPath: transcript, terminationReason: 'NO_TOOL_CALL', continuationActive: false,
+    hookEventName: 'Stop', review_checkpoint: 'delivery', conversationId: sid, transcriptPath: transcript, terminationReason: 'NO_TOOL_CALL', continuationActive: false,
   });
   assert.equal(JSON.parse(stopRes.stdout).decision, 'continue', 'Review baseline survived mid-execution steering');
 
@@ -1054,7 +1054,7 @@ test('Antigravity hooks enforce turn, foundation, and review gates when workspac
 
   put(realRoot, 'src/app.js', Array.from({ length: 40 }, (_, i) => `export const v${i} = ${i};\n`).join(''));
   res = agHook(alias, {
-    hookEventName: 'Stop',
+    hookEventName: 'Stop', review_checkpoint: 'delivery',
     conversationId: sid,
     transcriptPath: transcript,
     terminationReason: 'NO_TOOL_CALL',

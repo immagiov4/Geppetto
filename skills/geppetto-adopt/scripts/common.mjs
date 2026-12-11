@@ -41,7 +41,17 @@ export function gitOutput(root, args, { execute = run, prefix = [], trim = true,
   const result = execute('git', [...prefix, ...args], { cwd: root, timeout: 0, maxBuffer: Infinity, ...options });
   if (result.status !== 0) throw new Error(`${label} failed${detail ? `: ${result.stderr?.trim() || result.error?.message || 'unknown error'}` : '.'}`);
   return trim ? result.stdout?.trim() ?? '' : result.stdout; }
-export const isMain = url => process.argv[1] && pathToFileURL(resolve(process.argv[1])).href === url;
+export function isMain(url) {
+  const entry = process.argv[1];
+  if (!entry) return false;
+  // Node normally resolves links, but --preserve-symlinks-main keeps the supplied path.
+  if (pathToFileURL(entry).href === url) return true;
+  try { return pathToFileURL(realpathSync(entry)).href === url; }
+  catch (error) {
+    if (error.code === 'ENOENT' || error.code === 'ENOTDIR') return false; // node -e can pass a non-file argument.
+    throw error;
+  }
+}
 export async function cli(main) {
   try { process.exitCode = (await main(process.argv.slice(2))) ?? 0; }
   catch (error) { console.error(`${error.path ? `${error.path}:1: ` : ''}${error.message}`); process.exitCode = error instanceof UsageError ? 2 : 1; }

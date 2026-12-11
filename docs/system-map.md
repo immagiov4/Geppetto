@@ -12,13 +12,14 @@ Source procedures live in `skills/`; root manifests expose the plugin. `install.
 | Operation timing, anomalies and metrics audit | `metrics.mjs`, `metric-anomalies.mjs`, `metrics-audit.mjs` |
 | Shared hooks, job identities and memory | `machine.mjs` |
 | Weekly analysis and experiment proposals | `weekly-report.mjs`, `maintenance.mjs` |
-| Weekly trial isolation, time budget and delivery | `weekly-trial.mjs`, `weekly-executor.mjs`, `weekly-publish.mjs` |
+| Weekly trial isolation, time budget and delivery | `weekly-trial.mjs`, `weekly-executor.mjs`, `weekly-publish.mjs`, `weekly-release.mjs` and `weekly-upgrade.mjs` |
 | OS maintenance attachment and subscription CLI execution | `maintenance.mjs` |
 | Memory consolidation from revision scan to local fast-forward | `memory-maintenance.mjs`, `memory-scan.mjs`, `memory-ops.mjs`, `memory-runner.mjs` |
 | Machine health, repair evidence and session notices | `health.mjs`, `heal.mjs`, `local-lock.mjs` |
 | PR feedback, pre-edit decisions and completion review | `hook.mjs`, `turn-checks.mjs`, `review-feedback.mjs` |
 | Hermes semantic turn entry and completion | `assets/templates/hooks/hermes/`, `hook.mjs` |
 | Antigravity hook contract adapter and context delivery | `antigravity.mjs` |
+| OpenCode skills and session context | `opencode.mjs` and `assets/templates/hooks/opencode/` |
 | Learning activity and in-turn reminders | `learn-nudge.mjs` |
 | Weekly subscription CLI execution | `learn-runner.mjs` |
 | Bounded learner file tools | `learner-tools.mjs` |

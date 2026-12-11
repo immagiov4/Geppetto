@@ -15,7 +15,7 @@ Inspect available programs and delegation interfaces, including Claude Code, Cod
 
 This procedure calls for independent reviewers in fresh contexts through the permitted delegation interface or runner. Use the task's authorized model and settings unless a separate reviewer selection was approved; a runner's default model is not a requirement to switch models. Preserve explicit prohibitions on delegation and distinguish them from a harness rule that permits delegation when a skill requests it.
 
-The bundled runner automates the Codex invocation and requires Python 3.11 or newer. For another runtime, use its existing execution or delegation interface with the same isolated material and review stages.
+The bundled runner automates Codex and OpenCode invocations and requires Python 3.11 or newer. For another runtime, use its existing execution or delegation interface with the same isolated material and review stages.
 
 ## Constrained-session handoff
 
@@ -28,6 +28,12 @@ When no independent reviewer is available within current tools or task restricti
 3. Put `target`, `changed_files` as paths relative to the two versions, and revision identities when available in the manifest. Check that patch and manifest represent every file difference. The contract also records decisions overriding repository instructions. The review is blind to the coordinator: expected evidence, results of earlier review rounds and fixes to confirm stay outside reviewer material, because a steered reviewer confirms what it is told. Handoffs inside one run, from Wave 1 to Wave 2 and from discovery to the verifier, are part of this procedure. A requested focus names only a broad lens, such as security or input handling across the application.
 
 The automated check compares the manifest with changed files and freezes fingerprints of all material before calls. Git comparison accuracy and contract authority remain the coordinator's responsibility.
+
+## OpenCode runner
+
+For OpenCode v2 with `opencode run --format json` and `opencode session export` on PATH (tested with 2.5.1), run `python scripts/run_review.py --runtime opencode --model provider/model --case <case> --output <new-directory> --timeout-seconds <seconds>` from this skill directory. Supply the authorized provider and model, including `#variant` for a specific variant. Leave Codex paths and effort flags out.
+
+Each stage runs in a fresh archived session with a standalone server. The runner sets `OPENCODE_CONFIG_CONTENT` for a dedicated agent that denies tools except read, glob and grep. Use trusted configuration and plugins with an isolated, credential-free case. These are tool permissions, not an operating-system sandbox. The response must match the stage's JSON schema. Keep the native sessions available until recording. The gate re-exports each session, checks the prompt, effective model, tools, successful outcome and final response against the retained evidence. This verifies consistency with the local OpenCode store, which also supports imports. It cannot certify provider origin.
 
 ## Codex runner
 
@@ -79,7 +85,7 @@ To confirm behaviour, run a lightweight reproduction in another copy and compare
 
 Use `report.md`, `findings.json` and `metrics.json`. When verification runs, `verification.json` contains its complete response. Parallel verification also retains each original response in `verify-1.json` and `verify-2.json`. Report location, severity, trigger, consequence, contract and evidence for each confirmed finding; retain decisions for every candidate, coverage and parts needing verification. Lines refer to `after`; for a deleted file absent from `after`, use source and lines from `before`. State the version beside the location. Every accepted canonical finding has its own self-referencing `accept` decision; other accepted candidates may refer to it. Preserve manifest `target`, `base` and `head` when available, and summarise recorded usage and elapsed review time and summed session durations.
 
-When this procedure is the configured review engine, use the contextual Stop command with `--evidence <output>` after review completes and before editing findings. Preserve runner artifacts and use `git diff --binary --no-ext-diff <base> --` for the tracked patch, with all relevant untracked files in `after/` and the manifest. Each native Codex archive for a sharded review also binds the declared count with `Review shards: <K>` immediately after the stage line. The [review gate](../geppetto-adopt/assets/templates/hooks/README.md#review-gate) owns the record contract. For a constrained-session self-review, retain `independent review pending` and state `Independent review blocked: <concrete reason>` in the reply.
+When this procedure is the configured review engine, run `node hook.mjs --check-review --session <id>` using the installed Geppetto hook. Follow its record command with `--evidence <output>` after review completes and before editing findings. Preserve runner artifacts and use `git diff --binary --no-ext-diff <base> --` for the tracked patch, with all relevant untracked files in `after/` and the manifest. Each native session for a sharded review also binds the declared count with `Review shards: <K>` immediately after the stage line. The [review gate](../geppetto-adopt/assets/templates/hooks/README.md#review-gate) owns the record contract. For a constrained-session self-review, retain `independent review pending` and state `Independent review blocked: <concrete reason>` in the reply.
 
 ## Observability
 

@@ -46,7 +46,7 @@ export const implementationDelegate = event => delegationTool(event) === 'delega
 export const modifyingTool = event => nativeFileTool(event) || implementationDelegate(event) ||
   (shellTool.test(toolName(event)) && commandSegments(toolCommand(event)).some(writesFromShell));
 const words = command => (command.match(/(?:[^\s"']+|"(?:\\.|[^"\\])*"|'[^']*')+/g) ?? []).map(word => word.replace(/"((?:\\.|[^"\\])*)"|'([^']*)'/g, (_, double, single) => double === undefined ? single : double.replace(/\\(["\\])/g, '$1')));
-const valueFlags = new Set(['-C', '--git-dir', '--work-tree', '--prefix', '--cwd', '--registry', '--dir', '--repo', '-R', '--hostname', '--header', '-H', '--method', '-X', '--jq', '-q', '--template', '-t', '--field', '-F', '--raw-field', '-f', '--input', '--cache', '--preview', '-p', '--json', '--limit', '-L', '--branch', '-b', '--commit', '-c', '--job', '-j', '--body-file', '--body', '--record-turn', '--session', '--turn', '--match-head-commit', '--subject', '--author-email']);
+const valueFlags = new Set(['-C', '--git-dir', '--work-tree', '--prefix', '--cwd', '--registry', '--dir', '--repo', '-R', '--hostname', '--head', '--header', '-H', '--method', '-X', '--jq', '-q', '--template', '-t', '--field', '-F', '--raw-field', '-f', '--input', '--cache', '--preview', '-p', '--json', '--limit', '-L', '--branch', '-b', '--commit', '-c', '--job', '-j', '--body-file', '--body', '--record-turn', '--session', '--turn', '--match-head-commit', '--subject', '--author-email']);
 export function commandArgs(command, { strictPrefix = false, argumentFlags = valueFlags } = {}) {
   const tokens = words(command), executable = tokens.shift()?.split(/[\\/]/).at(-1)?.replace(/\.exe$/i, ''), positional = [], flags = new Map();
   for (let i = 0; i < tokens.length; i++) {
@@ -59,6 +59,23 @@ export function commandArgs(command, { strictPrefix = false, argumentFlags = val
   return { executable, positional, flags };
 }
 export const commandSegments = command => (command.match(/(?:[<>]&[\d-]+|>\||[^"';&|\r\n]|"(?:\\.|[^"\\])*"|'[^']*')+/g) ?? ['']);
+// Match direct publication commands, never prose or a read-only preview.
+export function publicationTarget(event) {
+  if (delegationTool(event) === 'pull_request_create') return event.tool_input?.head || 'HEAD';
+  if (!shellTool.test(toolName(event))) return;
+  for (const command of commandSegments(toolCommand(event))) {
+    const { executable, positional, flags } = commandArgs(command);
+    if (['--dry-run', '--help', '-h'].some(flag => flags.has(flag))) continue;
+    if (executable === 'gh' && positional[0] === 'pr' && positional[1] === 'create') {
+      return flags.get('--head') || flags.get('-H') || 'HEAD';
+    }
+    if (executable === 'git' && positional[0] === 'push' && !flags.has('-n') && !flags.has('--delete') && !flags.has('-d')) {
+      const ref = positional[2];
+      if (ref === 'tag' || ref?.startsWith('refs/tags/') || ref?.startsWith(':')) continue;
+      return ref?.split(':')[0].replace(/^\+/, '') || 'HEAD';
+    }
+  }
+}
 const nullTarget = /^(?:\/dev\/null|nul:?|\$null)$/i;
 const quotedNullTarget = /^(?:\/dev\/null|nul:?)$/i;
 function writesFromShell(command) {

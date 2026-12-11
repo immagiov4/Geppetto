@@ -185,9 +185,10 @@ test('implementation delegation requests a decision once per epoch and accepts t
     ['general', 't3-code.delegate_task', 'general'],
   ]) {
     await send('UserPromptSubmit', { turn_id: turn });
-    for (const readOnlyRole of ['research', 'review']) {
-      assert.deepEqual(await delegate(turn, tool, readOnlyRole), {});
-    }
+    assert.deepEqual(await delegate(turn, tool, 'research'), {});
+    const advice = await delegate(turn, tool, 'review');
+    assert.ok(!denied(advice));
+    assert.match(advice.hookSpecificOutput.additionalContext, /run_review\.py/);
     const attempt = () => delegate(turn, tool, role);
     const deniedOnce = await attempt();
     assert.ok(denied(deniedOnce), tool);
@@ -343,7 +344,7 @@ test('async delegated review survives a wakeup and asks once across edits and de
   await send('UserPromptSubmit', { transcript_path: transcript });
   assert.equal(record(decision).status, 0);
   const review = launchReview('one');
-  assert.deepEqual(await send('PreToolUse', review), {});
+  assert.match((await send('PreToolUse', review)).hookSpecificOutput.additionalContext, /evidence directory/);
   assert.match((await send('PostToolUse', review)).hookSpecificOutput?.additionalContext ?? '', /\$receive-work-feedback/);
   put(cwd, transcript, get(cwd, transcript) + JSON.stringify({ type: 'user', entrypoint: 't3-code', promptSource: 'sdk',
     message: { role: 'user', content: '[T3 Code: the reviewer finished, not the user.]\n\nOne finding.' } }) + '\n');

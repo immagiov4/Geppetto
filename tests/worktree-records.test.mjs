@@ -74,6 +74,6 @@ test('reusing a removed checkout path cannot inherit its archived review approva
   put(other, '.geppetto/config.json', { hooks: { signalLearning: { enabled: false }, learnNudge: { enabled: false } } });
   await handleEvent({ cwd: other, hook_event_name: 'UserPromptSubmit', session_id: 'replacement', turn_id: 'one' });
   put(other, 'app.mjs', content);
-  const result = await handleEvent({ cwd: other, hook_event_name: 'Stop', session_id: 'replacement', turn_id: 'one' });
+  const result = await handleEvent({ cwd: other, hook_event_name: 'Stop', review_checkpoint: 'delivery', session_id: 'replacement', turn_id: 'one' });
   assert.equal(result.decision, 'block'); assert.match(result.reason, /independent review/);
 });

@@ -92,21 +92,22 @@ export async function reconcileMachine(project, target, source, { pluginHooks = 
   const lockPath = resolve(directory, 'machine.lock'); const lock = await open(lockPath, 'wx', 0o600);
   try {
     const path = resolve(directory, 'machine.json'); const machine = await jsonFile(path, { projects: {}, hooks: {}, jobs: {} });
-    const harness = target === 'claude' ? 'claude' : target === 'antigravity' ? 'antigravity' : 'codex';
+    const harness = target === 'agents' ? 'codex' : target;
     if (uninstall) {
       if (!machine.projects[project]?.[target]) return machine;
-      const remaining = Object.entries(machine.projects).some(([root, targets]) => root !== project || Object.keys(targets).some(name => name !== target));
-      if (!remaining) {
+      const remaining = Object.entries(machine.projects).flatMap(([root, targets]) =>
+        Object.keys(targets).filter(name => root !== project || name !== target));
+      if (harness !== 'opencode' && remaining.every(name => name === 'opencode')) {
         await stopJobs(machine, path, jobs, unscheduler, execute);
         const memory = uninstallMemory === undefined ? await memorySettings(project, home) ?? machine.memory : uninstallMemory;
         const registry = await memoryJobs(memory, execute);
         if (registry) await registry.update(rows => { rows.splice(0, rows.length, ...rows.filter(row => row.machine !== machineName)); });
-        delete machine.memory;
         delete machine.maintenanceSource;
       }
+      if (!remaining.length) delete machine.memory;
       delete machine.projects[project][target];
       if (!Object.keys(machine.projects[project]).length) { delete machine.projects[project]; await bridgeNativeMemory(project, machine, null); }
-      if (!Object.values(machine.projects).some(project => harness === 'claude' ? project.claude : harness === 'antigravity' ? project.antigravity : project.codex || project.agents)) {
+      if (!Object.values(machine.projects).some(project => project[harness] || (harness === 'codex' && project.agents))) {
         const installed = machine.hooks[harness];
         if (installed?.commands) {
           const settings = await jsonFile(installed.source, {});
@@ -125,6 +126,8 @@ export async function reconcileMachine(project, target, source, { pluginHooks = 
     const memory = await setupMemory(project, machine, { home, memoryChoice, execute });
     await bridgeNativeMemory(project, machine, memory);
     await atomicJson(path, machine);
+    // OpenCode discovers the manifest-owned plugin locally and has no scheduled learning runner.
+    if (harness === 'opencode') return machine;
     const registry = await memoryJobs(memory, execute);
     const hooksPath = resolve(home, harness === 'claude' ? '.claude/settings.json' : harness === 'antigravity' ? '.gemini/config/hooks.json' : '.codex/hooks.json');
     if (pluginHooks) {

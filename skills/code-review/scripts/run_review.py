@@ -1315,6 +1315,68 @@ def codex_command(args, schema_path, response_path):
             "--output-schema", str(schema_path), "-o", str(response_path), "-"]
 
 
+def opencode_executable():
+    if os.name == "nt":
+        for directory in os.get_exec_path():
+            if Path(directory).is_absolute():
+                for name in ("opencode.exe", "node_modules/@opencode/cli/bin/opencode.exe"):
+                    path = Path(directory) / name
+                    if path.is_file():
+                        return str(path)
+        raise ValueError("Install the native OpenCode executable on PATH")
+    return "opencode"
+
+
+def opencode_command(model, label):
+    # A standalone server reads this invocation's agent rules even when a service is already running.
+    rules = [{"action": "*", "resource": "*", "effect": "deny"}]
+    rules.extend({"action": tool, "resource": "*", "effect": "allow"} for tool in ("read", "glob", "grep"))
+    agent = {"mode": "primary", "permissions": rules}
+    config = json.dumps({"agents": {"geppetto-review": agent}})
+    return ([opencode_executable(), "run", "--standalone", "--archived", "--format", "json",
+             "--agent", "geppetto-review", "--title", "Geppetto " + label, "--model", model],
+            {"env": {**os.environ, "OPENCODE_CONFIG_CONTENT": config}})
+
+
+def opencode_result(args, events, record, response_path):
+    require(record["exit_code"] == 0 and events and not any(e["type"] == "error" for e in events),
+            "OpenCode review failed")
+    session = events[0]["sessionID"]
+    require(re.fullmatch(r"ses_[A-Za-z0-9_-]+", session) and all(e["sessionID"] == session for e in events),
+            "Independent OpenCode session not identified")
+    steps = [e["part"] for e in events if e["type"] == "step_finish"]
+    require(steps and steps[-1]["reason"] == "stop" and steps[-1]["tokens"]["output"] > 0,
+            "Incomplete OpenCode response")
+    record["usage"] = {key + "_tokens": sum(step["tokens"].get(key, 0) for step in steps)
+                       for key in ("input", "output", "reasoning")}
+    result = subprocess.run([opencode_executable(), "session", "export", session, "--standalone"],
+                            cwd=Path.home(), capture_output=True, timeout=args.timeout_seconds,
+                            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    require(result.returncode == 0, "OpenCode session unavailable")
+    native = json.loads(result.stdout)
+    require(native["info"]["id"] == session and native["info"].get("outcome") == "succeeded",
+            "OpenCode session did not complete")
+    assistants = [m for m in native["messages"] if m["type"] == "assistant"]
+    require(assistants, "Missing OpenCode assistant")
+    for message in assistants:
+        model = message["model"]
+        name = model["providerID"] + "/" + model["id"]
+        if model.get("variant"):
+            name += "#" + model["variant"]
+        require(name == args.model or name == args.model + "#default",
+                "Effective OpenCode model differs from request")
+        require(message["agent"] == "geppetto-review" and all(
+            part["name"] in ("read", "glob", "grep") for part in message["content"] if part["type"] == "tool"),
+            "OpenCode review exceeded read-only tools")
+    record["effective"] = {"model": name, "agent": "geppetto-review"}
+    text = "".join(e["part"]["text"] for e in events if e["type"] == "text"
+                   and e["part"]["messageID"] == steps[-1]["messageID"])
+    require(text and text == "".join(p["text"] for p in assistants[-1]["content"] if p["type"] == "text"),
+            "OpenCode response differs from session")
+    response_path.write_bytes(text.encode("utf-8"))
+    return session
+
+
 def run_call(args, frozen, label, prompt, schema_path, metrics):
     seal = args.seal if hasattr(args, "seal") else material_seal(frozen)
     prompt += f"\nReview material SHA-256: {seal}\nReview stage: {label}\n"
@@ -1322,11 +1384,18 @@ def run_call(args, frozen, label, prompt, schema_path, metrics):
     if shard_count >= 2 and args.strategy == "lenses":
         prompt += f"Review shards: {shard_count}\n"
     prompt += f"\nBudget: up to {getattr(args, 'tool_budget', 24)} effective tool calls and {args.timeout_seconds:g} seconds per session. Tool count is an instructed limit.\n"
+    opencode = getattr(args, "runtime", "codex") == "opencode"
+    if opencode:
+        prompt += "\nReturn only one JSON object matching this schema:\n" + schema_path.read_text(encoding="utf-8")
     (args.output / f"{label}.prompt.txt").write_bytes(prompt.encode("utf-8"))
     response_path = args.output / f"{label}.json"
-    command = codex_command(args, schema_path, response_path)
+    if opencode:
+        command, options = opencode_command(args.model, label)
+    else:
+        command = codex_command(args, schema_path, response_path)
+        options = {"encoding": "utf-8", "errors": "replace"}
     started = time.monotonic()
-    record = {"stage": label, "requested_model": args.model, "requested_effort": args.effort,
+    record = {"stage": label, "requested_model": args.model, "requested_effort": None if opencode else args.effort,
               "started_at": time.time(), "status": "running",
               "prompt_sha256": hashlib.sha256(prompt.encode("utf-8")).hexdigest(),
               "exit_code": None, "elapsed_seconds": None, "usage": None, "effective": None}
@@ -1337,10 +1406,9 @@ def run_call(args, frozen, label, prompt, schema_path, metrics):
     processes = getattr(args, "processes", None) or ReviewProcesses()
     process = processes.start(command, cwd=args.case, stdin=subprocess.PIPE,
                               stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                              encoding="utf-8", errors="replace",
-                              creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+                              **options, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
     try:
-        stdout, stderr = process.communicate(prompt, timeout=args.timeout_seconds)
+        stdout, stderr = process.communicate(prompt.encode("utf-8") if opencode else prompt, timeout=args.timeout_seconds)
     except subprocess.TimeoutExpired:
         record["timed_out"] = True
         kill_process_tree(process)
@@ -1353,17 +1421,23 @@ def run_call(args, frozen, label, prompt, schema_path, metrics):
         processes.discard(process)
         record["elapsed_seconds"] = round(time.monotonic() - started, 3)
         record["exit_code"] = process.returncode
+    if isinstance(stdout, bytes):
+        stdout = stdout.decode("utf-8")
     (args.output / f"{label}.events.jsonl").write_text(stdout, encoding="utf-8")
     # stderr may contain account details: record only its presence in the report.
     record["stderr_present"] = bool(stderr)
     require(not record.get("timed_out"), "Session time limit reached")
     events = [json.loads(line) for line in stdout.splitlines() if line.strip()]
-    record["usage"] = check_completion(process.returncode, events)
-    threads = [e.get("thread_id") for e in events if e.get("type") == "thread.started"]
-    require(len(threads) == 1, "Independent session not identified")
-    require(threads[0] not in metrics["thread_ids"], "Session context reused")
-    metrics["thread_ids"].append(threads[0])
-    record["effective"] = effective_context(threads[0], args.model, args.effort)
+    if opencode:
+        thread = opencode_result(args, events, record, response_path)
+    else:
+        record["usage"] = check_completion(process.returncode, events)
+        threads = [e.get("thread_id") for e in events if e.get("type") == "thread.started"]
+        require(len(threads) == 1, "Independent session not identified")
+        thread = threads[0]
+        record["effective"] = effective_context(thread, args.model, args.effort)
+    require(thread not in metrics["thread_ids"], "Session context reused")
+    metrics["thread_ids"].append(thread)
     data = response_path.read_bytes()
     record["response_sha256"] = hashlib.sha256(data).hexdigest()
     record["status"] = "returned"
@@ -1869,7 +1943,8 @@ def main(args):
                                 "required": ["report", "triage"], "additionalProperties": False}
     if args.strategy == "questions":
         save(args.output / "investigation.schema.json", schemas["investigation"])
-    metrics = {"status": "running", "case_fingerprint": frozen, "changed_paths": changed,
+    metrics = {"status": "running", "runtime": getattr(args, "runtime", "codex"),
+               "case_fingerprint": frozen, "changed_paths": changed,
                "strategy": args.strategy, "instructed_tool_budget": args.tool_budget,
                "timeout_seconds": args.timeout_seconds, "effort_reason": args.effort_reason,
                "calls": [], "thread_ids": [], "profile": args.profile,
@@ -2775,12 +2850,13 @@ if __name__ == "__main__":
         parser = argparse.ArgumentParser(description=__doc__)
         parser.add_argument("--case", type=Path, required=True)
         parser.add_argument("--output", type=Path, required=True)
-        parser.add_argument("--codex", required=True)
+        parser.add_argument("--runtime", choices=("codex", "opencode"), default="codex")
+        parser.add_argument("--codex")
         parser.add_argument("--timeout-seconds", type=float, required=True)
-        parser.add_argument("--model", default=MODEL, help=f"Codex model (default: {MODEL})")
-        parser.add_argument("--effort", choices=EFFORTS, default="medium")
+        parser.add_argument("--model", help=f"Codex model (default: {MODEL}) or OpenCode provider/model[#variant]")
+        parser.add_argument("--effort", choices=EFFORTS)
         parser.add_argument("--verify-effort", choices=EFFORTS, help="Default: high for lenses, otherwise --effort")
-        parser.add_argument("--gap-effort", choices=EFFORTS, default="medium", help="Effort for the focused second discovery wave")
+        parser.add_argument("--gap-effort", choices=EFFORTS, help="Effort for the focused second discovery wave")
         parser.add_argument("--effort-reason")
         parser.add_argument("--strategy", choices=("lenses", "questions", "generic"), default="lenses",
                             help="Review strategy (default: lenses)")
@@ -2792,7 +2868,18 @@ if __name__ == "__main__":
                             help=f"Maximum primary discovery shards (default: {MAX_SHARDS})")
         parser.add_argument("--serial-discovery", action="store_true", help="Run discovery lenses one at a time")
         try:
-            main(parser.parse_args())
+            args = parser.parse_args()
+            if args.runtime == "opencode":
+                require(args.model and re.fullmatch(r"[^/#\s]+/[^#\s]+(?:#[^#\s]+)?", args.model),
+                        "OpenCode requires --model provider/model[#variant]")
+                require(not any((args.codex, args.effort, args.gap_effort, args.verify_effort, args.effort_reason)),
+                        "OpenCode uses --model provider/model[#variant] instead of Codex options")
+            else:
+                require(args.codex, "Codex requires --codex")
+                args.model = args.model or MODEL
+                args.effort = args.effort or "medium"
+                args.gap_effort = args.gap_effort or "medium"
+            main(args)
         except KeyboardInterrupt:
             print("Review interrupted: KeyboardInterrupt", file=sys.stderr)
             sys.exit(130)

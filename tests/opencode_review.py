@@ -1,0 +1,55 @@
+"""Run a synthetic OpenCode stage without contacting a model or the user's session store."""
+import json
+from pathlib import Path
+from types import SimpleNamespace
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "skills/code-review/scripts"))
+import run_review as review
+
+
+class OpenCodeReview(unittest.TestCase):
+    @patch.object(review, "opencode_executable", return_value="opencode")
+    def test_scoped_run_and_native_identity(self, executable):
+        with tempfile.TemporaryDirectory() as output:
+            directory = Path(output)
+            schema = directory / "schema.json"
+            schema.write_text('{"type":"object","properties":{},"required":[]}')
+            args = SimpleNamespace(runtime="opencode", model="test/example", case=directory, output=directory,
+                                   timeout_seconds=5, seal="abc", strategy="generic", effort=None)
+            metrics = {"calls": [], "thread_ids": []}
+            session = "ses_test"
+            events = [{"sessionID": session, "type": "text", "part": {"messageID": "msg_1", "text": "{}"}},
+                      {"sessionID": session, "type": "step_finish", "part": {"messageID": "msg_1", "reason": "stop",
+                                                                            "tokens": {"output": 7}}}]
+            native = {"info": {"id": session, "outcome": "succeeded"}, "messages": [
+                {"type": "assistant", "model": {"providerID": "test", "id": "example", "variant": "default"}, "agent": "geppetto-review",
+                 "content": [{"type": "text", "text": "{}"}]}]}
+            with patch.object(review.ReviewProcesses, "start") as start, patch.object(review.subprocess, "run") as export:
+                process = start.return_value
+                process.returncode = 0
+                process.communicate.return_value = ("\n".join(map(json.dumps, events)).encode(), b"")
+                export.return_value = SimpleNamespace(returncode=0, stdout=json.dumps(native))
+                self.assertEqual(review.run_call(args, {}, "search-1", "Review", schema, metrics), {})
+                command = start.call_args.args[0]
+                self.assertIn("--standalone", command)
+                self.assertNotIn("--auto", command)
+                config = json.loads(start.call_args.kwargs["env"]["OPENCODE_CONFIG_CONTENT"])
+                rules = config["agents"]["geppetto-review"]["permissions"]
+                self.assertEqual([(r["action"], r["effect"]) for r in rules],
+                                 [("*", "deny"), ("read", "allow"), ("glob", "allow"), ("grep", "allow")])
+                self.assertIn(schema.read_bytes(), process.communicate.call_args.args[0])
+                self.assertEqual(metrics["thread_ids"], [session])
+                self.assertEqual(metrics["calls"][0]["effective"]["model"], "test/example#default")
+                self.assertEqual(metrics["calls"][0]["usage"]["output_tokens"], 7)
+                native["messages"][0]["model"]["id"] = "different"
+                export.return_value.stdout = json.dumps(native)
+                with self.assertRaisesRegex(Exception, "model"):
+                    review.run_call(args, {}, "search-2", "Review", schema, {"calls": [], "thread_ids": []})
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,3 +1,4 @@
+import { openCodeStatus } from './opencode.mjs';
 import { screenChoiceReminder, screenSourceStatus } from './screen-config.mjs';
 import { boundedMetricsAudit, printMetrics } from './metrics-audit.mjs';
 import { readdirSync } from 'node:fs';
@@ -28,7 +29,7 @@ function antigravityPluginSkillRoots(home) {
 /** Counts and observed reads only; missing observations are never inferred as usage. */
 export async function learningAudit(project, { home = userHome(), since, now = Date.now() } = {}) {
   const policy = learningPolicy(await jsonFile(resolve(project, '.geppetto/config.json'), {})), memory = await memorySettings(project, home); if (since !== undefined && !Number.isFinite(Date.parse(since))) throw new UsageError('--since must be an ISO date.'); const start = since ?? (policy.outcomeWeeks ? new Date(now - policy.outcomeWeeks * 7 * 24 * 60 * 60 * 1000).toISOString() : ''), startTime = start ? Date.parse(start) : -Infinity; const reads = await localRecords(project, 'reads'), signals = (await localRecords(project, 'signals')), archive = (await signalArchive(project)); const seen = (path, after) => reads.some(row => resolve(row.worktree && contained(row.worktree, row.path) ? resolve(project, relative(row.worktree, row.path)) : row.path) === resolve(path) && Date.parse(row.ts) >= after);
-  const machine = await jsonFile(resolve(home, '.geppetto/machine.json'), {}); const roots = [resolve(project, '.agents/skills'), resolve(project, '.claude/skills'), resolve(home, '.claude/skills'), resolve(home, '.agents/skills'), resolve(home, '.codex/skills'), resolve(home, '.gemini/config/skills'), ...antigravityPluginSkillRoots(home), ...Object.values(machine.projects?.[project] ?? {}).map(source => resolve(source, 'skills'))];
+  const machine = await jsonFile(resolve(home, '.geppetto/machine.json'), {}); const roots = [resolve(project, '.opencode/skills'), resolve(home, '.config/opencode/skills'), resolve(project, '.agents/skills'), resolve(project, '.claude/skills'), resolve(home, '.claude/skills'), resolve(home, '.agents/skills'), resolve(home, '.codex/skills'), resolve(home, '.gemini/config/skills'), ...antigravityPluginSkillRoots(home), ...Object.values(machine.projects?.[project] ?? {}).map(source => resolve(source, 'skills'))];
   if (memory?.localPath) roots.push(resolve(memory.localPath, 'buckets'));
   const pages = [...new Set(roots.flatMap(root => {
     try { return filesUnder(root, { skipLinks: true, excludeDirs: ['.git', 'node_modules'] }); } catch (error) { if (error.code === 'ENOENT') return []; throw error; }
@@ -83,6 +84,8 @@ export async function main(args) {
   validateTurnPolicy(config);
   const turns = await localRecords(project, 'turns');
   const report = { project, screen: await screenSourceStatus(project, { config }), dataDirectory: projectDataPath(project, ''), foundations: foundationReport(config), node: { version: process.versions.node, status: Number(process.versions.node.split('.')[0]) >= 22 ? 'present' : 'absent' }, installed: Object.keys((await jsonFile(resolve(project, '.geppetto/install.json'), { installations: {} })).installations), machine, memory: await memoryReport(project), hostLint: await hostLintReport(project, opts['--verify']), learning: { enabled: config.hooks?.signalLearning?.enabled !== false, mode: 'in-turn', action: null } };
+  const home = userHome();
+  report.opencode = [project !== home && await openCodeStatus(project, false), await openCodeStatus(home, true)].filter(Boolean);
   const since = opts['--since'] ? Date.parse(opts['--since']) : -Infinity;
   const screeningRuns = (await localRecords(project, 'hook-events')).filter(row =>
     row.hook === 'requirementsScreen' && Date.parse(row.ts) >= since);
@@ -92,6 +95,7 @@ export async function main(args) {
   report.evidence = await learningAudit(project, { since: opts['--since'] });
   if (opts['--verify']) {
     report.verification = await verify(project);
+    for (const entry of report.opencode) report.verification.push({ name: 'opencode-' + entry.scope, pass: !entry.drift.length, reason: entry.drift.join(', ') });
     if (report.memory.status === 'configured') report.verification.push({ name: 'memory-remote-url', pass: report.memory.remote.matchesConfigured, reason: report.memory.remote.matchesConfigured ? undefined : 'Memory fetch/push remote URL does not equal configured memory.repo' });
     if (report.hostLint.check.status !== 'not-verified') report.verification.push({ name: 'host-affected-file-check', pass: report.hostLint.check.status === 'pass', reason: report.hostLint.check.reason });
   }
@@ -100,6 +104,7 @@ export async function main(args) {
     console.log(`Geppetto audit: ${project}\nNode ${report.node.version} (minimum 22)`);
     console.log(`Runtime data: ${report.dataDirectory}`);
     console.log(`Installed: ${report.installed.join(', ') || 'run adoption'}`);
+    for (const entry of report.opencode) console.log(`OpenCode (${entry.scope}, ${entry.version}): ${entry.status} ${entry.drift.join(', ')}. Activation unverified. Session memory and successful reads only.`);
     console.log(`Hooks: ${Object.keys(machine.hooks ?? {}).join(', ') || 'run adoption'}`);
     console.log(`Memory: ${report.memory.status}`); console.log(`Unset foundations: ${report.foundations.unset.join(', ') || 'none'}`);
     console.log(`Turn checks: ${report.turnChecks.editedTurns} edited turns; median added ${report.turnChecks.medianAddedSeconds ?? 'unknown'} s; next-message corrections ${report.turnChecks.correctedNextMessage}/${report.turnChecks.classifiedNextMessages} classified, ${report.turnChecks.unclassifiedNextMessages} unknown.`);
