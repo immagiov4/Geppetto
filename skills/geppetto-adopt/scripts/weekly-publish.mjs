@@ -216,7 +216,8 @@ export async function finishInstallation(pending, checkpoint, options) {
   const seen = new Set(upgrades.map(key));
   for (const row of previous) {
     if (seen.has(key(row))) continue;
-    if (await upgradeEnabled(row.project)) receipts.set(key(row), { ...row, acceptance: 'missing-installation', reason: undefined });
+    const local = await jsonFile(resolve(row.project, '.geppetto/install.json'), {});
+    if (!local.installations?.[row.target]?.plugin && await upgradeEnabled(row.project)) receipts.set(key(row), { ...row, acceptance: 'missing-installation', reason: undefined });
     else receipts.delete(key(row));
   }
   if (previous.length) await save();

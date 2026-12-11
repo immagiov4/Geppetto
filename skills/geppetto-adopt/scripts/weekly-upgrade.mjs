@@ -44,6 +44,11 @@ export async function proposeUpgrade({ project, manifest, target, version, merge
       throw new Error('The upgrade pull request has an unexpected source or destination.');
     }
 
+    // Reproduce the original proposal even when the default branch has advanced.
+    if (existing) {
+      git(['fetch', '--depth=2', '--no-tags', 'origin', existing.headRefOid]);
+      git(['checkout', '--detach', existing.headRefOid + '^']);
+    }
     // Ownership is machine-local. Never stage the seed, even in projects missing the ignore rule.
     const state = resolve(checkout, '.geppetto/install.json');
     await rejectSymlinks(state);
@@ -61,7 +66,6 @@ export async function proposeUpgrade({ project, manifest, target, version, merge
       if (managed.has(name) && !name.startsWith('.geppetto/')) git(['add', '--force', '--', name]);
     }
     if (existing) {
-      git(['fetch', '--no-tags', 'origin', existing.headRefOid]);
       if (git(['rev-parse', existing.headRefOid + '^{tree}']) !== git(['write-tree'])) throw new Error('The pull request differs from the proposed upgrade.');
       return { pr: existing.url, acceptance: existing.state.toLowerCase() };
     }

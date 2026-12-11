@@ -1,4 +1,5 @@
 import { turnStatePath } from '../skills/geppetto-adopt/scripts/turn-messages.mjs';
+import { publicationTarget } from '../skills/geppetto-adopt/scripts/turn-checks.mjs';
 import { projectDataPath } from '../skills/geppetto-adopt/scripts/project-records.mjs';
 import { test } from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -67,6 +68,9 @@ test('local edits accumulate across turns until delivery, even while a delegate 
   assert.equal(invoke('hook.mjs', [...waiver, '--reason', 'The maintainer declined review for this revision.'], { cwd }).status, 0);
   assert.equal(check().status, 0);
   assert.equal((await publish('mcp__t3_code__pull_request_create', '')).hookSpecificOutput?.permissionDecision, undefined);
+  for (const command of ['git push origin HEAD > push.log', 'git push origin HEAD 2>&1']) {
+    assert.equal(publicationTarget({ tool_name: 'Bash', tool_input: { command } }), 'HEAD');
+  }
   put(cwd, 'app.mjs', lines(81));
   assert.equal(check().status, 1);
   assert.notEqual((await publish('Bash', 'git push origin HEAD')).hookSpecificOutput?.permissionDecision, 'deny');
@@ -84,7 +88,7 @@ test('local edits accumulate across turns until delivery, even while a delegate 
   git(cwd, ['checkout', '-q', 'topic']);
   put(cwd, 'app.mjs', lines(40));
   assert.equal((await next('Delivery')).decision, 'block');
-  for (const command of ['git push origin HEAD topic', 'git push --all', 'git push origin HEAD && git push other topic']) {
+  for (const command of ['git push origin HEAD topic', 'git push --all', 'git push origin +:', 'git push origin :', 'git push origin HEAD && git push other topic']) {
     assert.equal((await publish('Bash', command)).hookSpecificOutput?.permissionDecision, 'deny');
   }
   assert.equal(check().status, 1, 'a local revert cannot conceal the committed revision at delivery');

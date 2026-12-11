@@ -68,7 +68,7 @@ export function publicationTarget(event) {
   for (const command of commandSegments(toolCommand(event))) {
     const parsed = commandArgs(command);
     const { executable, positional, flags } = parsed.executable === 'git'
-      ? commandArgs(command, { argumentFlags: gitValues }) : parsed;
+      ? commandArgs(command.replace(/\s+\d*>>?\s*(?:"[^"]*"|'[^']*'|\S+)/g, ''), { argumentFlags: gitValues }) : parsed;
     if (['--dry-run', '--help', '-h'].some(flag => flags.has(flag))) continue;
     if (executable === 'gh' && positional[0] === 'pr' && positional[1] === 'create') {
       targets.push(flags.get('--head') || flags.get('-H') || 'HEAD');
@@ -79,6 +79,7 @@ export function publicationTarget(event) {
       if (!refs.length && !flags.has('--tags')) targets.push('HEAD');
       for (let i = 0; i < refs.length; i++) {
         const ref = refs[i].replace(/^\+/, '');
+        if (ref === ':') return null;
         if (ref === 'tag') { i++; continue; }
         if (ref.startsWith('refs/tags/') || ref.startsWith(':')) continue;
         targets.push(ref.split(':')[0]);
