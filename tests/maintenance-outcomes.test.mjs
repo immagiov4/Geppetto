@@ -22,6 +22,7 @@ const fakeWeeklyCodex = (mode = 'success') => `
     const { metrics, evidence } = reports[0];
     if (metrics.resourceCount !== 1200 || metrics.resources.length !== 10 || metrics.resources.at(-1).worktreeCount !== 1199) process.exit(8);
     if (evidence.neverReadCount < 1 || 'neverRead' in evidence) process.exit(9);
+    console.log(JSON.stringify({ promptOutcomes: evidence.outcomes }));
   }
   const refusesProposal = mode === 'refused-required-and-proposal';
   const refusesRequired = mode === 'refused-required' || refusesProposal;
@@ -113,8 +114,13 @@ test('weekly curation fits a large resource journal into a Codex request and kee
   const home = fixture(t), project = fixture(t);
   put(home, '.geppetto/machine.json', { jobs: { 'curate-skills': { status: 'scheduled' } }, projects: { [project]: {} } });
   put(home, 'node_modules/@openai/codex/bin/codex.js', fakeWeeklyCodex('large'));
-  put(project, '.agents/skills/sample/SKILL.md', '# Sample');
+  const unread = '.agents/skills/sample/SKILL.md', read = '.agents/skills/used/SKILL.md';
+  put(project, unread, '# Sample');
+  put(project, read, '# Used');
   const ts = new Date().toISOString();
+  put(project, '.geppetto/signals.jsonl', [unread, read].map((path, i) =>
+    JSON.stringify({ key: 'lesson-' + i, status: 'resolved', reference: 'abc', paths: [path], ts })).join('\n'));
+  put(project, '.geppetto/reads.jsonl', { path: resolve(project, read), kind: 'skill', ts, session: 'one' });
   put(project, '.geppetto/metrics.jsonl', Array.from({ length: 1200 }, (_, worktreeCount) =>
     JSON.stringify({ ts, kind: 'resource', key: 'stop', worktreeCount, host: 'x'.repeat(900) })).join('\n'));
   const result = invoke('maintenance.mjs', ['--run', 'curate-skills'], {
@@ -124,6 +130,9 @@ test('weekly curation fits a large resource journal into a Codex request and kee
   assert.equal(result.status, 0, log.slice(-350));
   const audit = JSON.parse(log.split('\n').find(line => line.startsWith('{"reports":')));
   assert.equal(audit.reports[0].metrics.resources.length, 1200);
+  const { promptOutcomes } = JSON.parse(log.split('\n').find(line => line.startsWith('{"promptOutcomes":')));
+  assert.deepEqual(promptOutcomes, audit.reports[0].evidence.outcomes);
+  assert.deepEqual(promptOutcomes.map(change => change.neverRead), [[unread], []]);
 });
 
 test('failed scheduled curation publishes non-success health and retains its reason', t => {

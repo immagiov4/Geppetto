@@ -3,6 +3,7 @@
 ## 0.38.1
 
 - Weekly skill maintenance now sends Codex a sample of recent resource measurements and counts unread pages. Large project histories could previously exceed the input limit and leave the project without a weekly report.
+- Update the Geppetto plugins for Claude Code, Codex and Antigravity. If `install.mjs --check-update` reports untrusted Codex hooks, rerun the installer to approve them.
 
 ## 0.38.0
 
