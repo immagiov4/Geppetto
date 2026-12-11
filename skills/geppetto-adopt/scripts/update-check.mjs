@@ -1,3 +1,5 @@
+import { machineProject } from './project-records.mjs';
+import { openCodeStatus } from './opencode.mjs';
 import { readdirSync } from 'node:fs';
 import { mkdir, readFile, unlink } from 'node:fs/promises';
 import { createHash } from 'node:crypto';
@@ -161,7 +163,8 @@ function olderVersion(installed, published) {
 }
 
 async function readUpdateNotice(root, { home = userHome(), now = Date.now, harness, checkTrust = codexTrustStatus } = {}) {
-  const targets = harness === 'claude' ? ['claude'] : harness === 'antigravity' ? ['antigravity'] : harness === 'codex' ? ['codex', 'agents'] : ['claude', 'codex', 'agents', 'antigravity'];
+  const targets = ['claude', 'antigravity', 'opencode'].includes(harness) ? [harness]
+    : harness === 'codex' ? ['codex', 'agents'] : ['claude', 'codex', 'agents', 'antigravity', 'opencode'];
   const local = await jsonFile(resolve(root, '.geppetto/install.json'), {});
   const user = root === home || !targets.some(name => local.installations?.[name]);
   const manifest = user ? await jsonFile(resolve(home, '.geppetto/install.json'), {}) : local;
@@ -245,6 +248,7 @@ async function schedulerSnapshot(home, machine, execute) {
 async function machineDrift(root, source, home = userHome(), { log = console.log, scheduler, execute } = {}) {
   const local = await jsonFile(resolve(root, '.geppetto/config.json'), {});
   const machine = await jsonFile(resolve(home, '.geppetto/machine.json'), {});
+  if (machine.projects?.[machineProject(root)]?.opencode && Object.values(machine.projects).every(entries => Object.keys(entries).every(name => name === 'opencode'))) return false;
   const launcherPath = resolve(home, '.geppetto/bin/maintenance-launcher.mjs');
   const launcher = await exists(launcherPath) ? await readFile(launcherPath, 'utf8') : '';
   const sources = new Set([source?.path, ...Object.values(machine.projects ?? {}).flatMap(targets => Object.values(targets))]);
@@ -315,6 +319,11 @@ export async function checkUpdate({ root, target, user, manifest, plugin, shellQ
     const registration = machine.hooks?.codex;
     repairTrust = !registration || !await codexTrustStatus(root, registration.source === 'plugin' ? undefined : registration);
     console.log(`Codex hook trust: ${repairTrust ? 'approval required' : 'trusted'}`);
+  }
+  if (harness === 'opencode' && installedVersion) {
+    const { drift } = await openCodeStatus(root, user);
+    repairStandaloneHooks = drift.length > 0;
+    console.log('OpenCode installation (activation unverified): ' + (drift.join(', ') || 'current'));
   }
   if (!plugin && harness === 'antigravity' && installedVersion) {
     const machine = await jsonFile(resolve(home, '.geppetto/machine.json'), {});

@@ -18,6 +18,14 @@ test('compiled view includes only installed companions and their applicable skil
   assert.deepEqual(report.installed, ['ponytail']); assert.deepEqual(report.suggestions, ['absent']);
 });
 
+test('OpenCode project and user companions are visible to the integration catalog', async t => {
+  const home = fixture(t), root = fixture(t);
+  put(root, '.opencode/skills/architect/SKILL.md', '# Project companion');
+  put(home, '.config/opencode/skills/ponytail/SKILL.md', '# User companion');
+  const report = await compileIntegrations(root, { home, catalog: resolve(repo, 'integrations'), execute: () => ({ status: 0, stdout: '[]' }) });
+  assert.ok(report.installed.includes('architect') && report.installed.includes('ponytail'));
+});
+
 test('plugin-cache skill folders and installed CLI plugins qualify without accepting merely available plugins', async t => {
   const home = fixture(t), root = fixture(t), catalog = fixture(t);
   const previousPath = process.env.PATH;

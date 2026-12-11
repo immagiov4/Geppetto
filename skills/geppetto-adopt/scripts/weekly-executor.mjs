@@ -1,3 +1,4 @@
+import { setWeeklyIdentity } from './weekly-upgrade.mjs';
 import { createHash, randomUUID } from 'node:crypto';
 import { realpath, unlink } from 'node:fs/promises';
 import { basename, resolve } from 'node:path';
@@ -46,7 +47,7 @@ export async function executeWeeklyProposal(project, proposal, {
     const clone = remote.local ? [] : ['--depth=1', '--branch', remote.defaultBranch];
     git(['clone', '--no-local', '--no-checkout', ...clone, '--', remote.url, cwd], temporary);
     git(['checkout', '--detach', remote.base]);
-    for (const key of ['user.name', 'user.email']) git(['config', '--local', key, git(['config', '--get', key], project)]);
+    setWeeklyIdentity(git, project);
     const checkout = await realpath(cwd);
     if (!contained(await realpath(temporary), checkout) || checkout === await realpath(project)) throw new Error('The checkout is outside the trial directory.');
     if (budgetMs > trialEndsBy - now()) {

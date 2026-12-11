@@ -10,6 +10,10 @@ for (const signal of ['SIGINT', 'SIGTERM']) process.once(signal, () => { removeH
 Object.assign(process.env, {
   HOME: fixtureHome,
   USERPROFILE: fixtureHome,
+  // Root discovery must stop at the synthetic home even for projects without Git.
+  TMPDIR: fixtureHome,
+  TMP: fixtureHome,
+  TEMP: fixtureHome,
   CODEX_HOME: join(fixtureHome, '.codex'),
   CLAUDE_CONFIG_DIR: join(fixtureHome, '.claude'),
   XDG_CONFIG_HOME: join(fixtureHome, '.config'),

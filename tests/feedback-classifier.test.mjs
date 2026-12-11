@@ -178,7 +178,7 @@ test('Claude checks the review requirement before a classifier block', async t =
   f.send('UserPromptSubmit', { prompt: correction });
   await waitFor(f.classifier);
   put(f.cwd, 'export.mjs', 'export function output() {\n  return "example";\n}\n');
-  const stop = f.send('Stop');
+  const stop = f.send('Stop', { review_checkpoint: 'delivery' });
   assert.match(stop.reason, /Code changed without an independent review/);
   assert.equal(f.journal().some(event => event.hook === 'feedbackStop' && event.status === 'block'), false);
 });

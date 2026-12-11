@@ -1,2 +1,3 @@
 #!/bin/sh
+node skills/geppetto-adopt/scripts/hook.mjs --git-review pre-commit
 node scripts/check-version.mjs commit

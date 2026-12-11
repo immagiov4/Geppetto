@@ -11,6 +11,7 @@ import { reconcileMachine } from './machine.mjs';
 import { memoryConfiguration } from './memory-config.mjs';
 import { memoryQuestion, memoryDescription } from './memory-setup.mjs';
 import { maintenanceJobs, compileIntegrations, integrationFiles } from './maintenance.mjs';
+import { openCodePlugin, openCodeRoot } from './opencode.mjs';
 import { checkUpdate } from './update-check.mjs';
 import { validateTurnPolicy } from './turn-checks.mjs';
 const hash = bytes => createHash('sha256').update(bytes).digest('hex');
@@ -19,7 +20,12 @@ const payloadHash = bytes => hash(isUtf8(bytes) && !bytes.includes(0) ? bytes.to
 const shellQuote = value => `'${value.replaceAll("'", process.platform === 'win32' ? "''" : "'\\''")}'`;
 const portable = path => path.split(sep).join('/');
 const generatedPaths = new Set(['AGENTS.md', 'CLAUDE.md', '.geppetto/config.json', '.geppetto/authorizations', '.claude/settings.json', '.codex/hooks.json', '.agents/hooks.json', '.github/workflows/pr-gate.yml']);
-const skillDirectory = (target, user) => target === 'claude' ? '.claude/skills' : target === 'antigravity' && user ? '.gemini/config/skills' : '.agents/skills';
+const targets = ['claude', 'codex', 'agents', 'antigravity', 'opencode'];
+function skillDirectory(target, user) {
+  if (target === 'opencode') return openCodeRoot(user) + '/skills';
+  if (target === 'claude') return '.claude/skills';
+  return target === 'antigravity' && user ? '.gemini/config/skills' : '.agents/skills';
+}
 // A copied skill must not turn an installation path into a write outside its root.
 async function safePath(root, path) {
   if (!contained(root, path) || resolve(root) === resolve(path)) throw new Error(`${path}:1: Install path escapes its root`);
@@ -27,12 +33,12 @@ async function safePath(root, path) {
 }
 function validateManifest(manifest, root, statePath, user = false) {
   if (manifest.version !== 1 || !manifest.installations || typeof manifest.installations !== 'object' || Array.isArray(manifest.installations)) throw new Error(`${statePath}:1: Invalid install manifest`);
-  for (const path of manifest.removed ?? []) if (typeof path !== 'string' || (!/^(?:\.agents\/skills\/|\.claude\/skills\/|\.gemini\/config\/skills\/|\.geppetto\/bin\/)/.test(path) && !generatedPaths.has(path)) || !contained(root, resolve(root, path)) || portable(relative(root, resolve(root, path))) !== path) throw new Error(`${statePath}:1: Invalid retired path`);
+  for (const path of manifest.removed ?? []) if (typeof path !== 'string' || (!path.startsWith(openCodeRoot(user) + '/skills/') && path !== openCodePlugin(user) && !/^(?:\.agents\/skills\/|\.claude\/skills\/|\.gemini\/config\/skills\/|\.geppetto\/bin\/)/.test(path) && !generatedPaths.has(path)) || !contained(root, resolve(root, path)) || portable(relative(root, resolve(root, path))) !== path) throw new Error(`${statePath}:1: Invalid retired path`);
   for (const [owner, entry] of Object.entries(manifest.installations)) {
-    if (!['claude', 'codex', 'agents', 'antigravity'].includes(owner) || !entry || !entry.files || typeof entry.files !== 'object' || Array.isArray(entry.files)) throw new Error(`${statePath}:1: Invalid install owner`);
+    if (!targets.includes(owner) || !entry || (owner === 'opencode' && entry.plugin) || !entry.files || typeof entry.files !== 'object' || Array.isArray(entry.files)) throw new Error(`${statePath}:1: Invalid install owner`);
     const prefix = `${skillDirectory(owner, user)}/`;
     for (const [path, ownedHash] of Object.entries(entry.files)) {
-      if ((!path.startsWith(prefix) && !path.startsWith('.geppetto/bin/') && !generatedPaths.has(path)) || !contained(root, resolve(root, path)) || portable(relative(root, resolve(root, path))) !== path) throw new Error(`${statePath}:1: Owned path escapes its root or target: ${path}`);
+      if ((!path.startsWith(prefix) && !(owner === 'opencode' && path === openCodePlugin(user)) && !path.startsWith('.geppetto/bin/') && !generatedPaths.has(path)) || !contained(root, resolve(root, path)) || portable(relative(root, resolve(root, path))) !== path) throw new Error(`${statePath}:1: Owned path escapes its root or target: ${path}`);
       if (!/^[a-f\d]{64}$/.test(ownedHash)) throw new Error(`${statePath}:1: Invalid owned hash for ${path}`);
     }
     if (entry.generated !== undefined && (!Array.isArray(entry.generated) || entry.generated.some(path => !generatedPaths.has(path) || !entry.files[path]))) throw new Error(`${statePath}:1: Invalid generated ownership`);
@@ -50,6 +56,7 @@ async function desiredFiles({ target, uninstall, root, source, previous, install
   const desired = new Map();
   if (uninstall) return desired;
   const sourceRoot = source.path, skillsRoot = resolve(sourceRoot, 'skills'), skillDir = skillDirectory(target, user);
+  if (target === 'opencode') desired.set(openCodePlugin(user), await readFile(resolve(sourceRoot, 'skills/geppetto-adopt/assets/templates/hooks/opencode/geppetto.js')));
   const prPath = `${skillDir}/write-pr/SKILL.md`;
   const keepProjectPR = await exists(resolve(root, prPath)) && !Object.values(installations).some(entry => entry.files?.[prPath]);
   if (!plugin) for (const source of await filesUnder(skillsRoot)) {
@@ -81,7 +88,10 @@ async function planInstallation({ root, manifest, target, desired, acceptedGener
     const destination = resolve(root, path); await safePath(root, destination); const current = await exists(destination) ? await readFile(destination) : null, currentHash = current ? hash(current) : null;
     observed.set(path, currentHash);
     const content = desired.get(path); const desiredHash = content !== undefined ? hash(content) : null;
-    if (previous[path] && currentHash && currentHash !== previous[path] && !acceptedGenerated.includes(path)) conflicts.push(`${destination}:1: Local edits need reconciliation; preserve or merge them before retrying`);
+    // An accepted upgrade PR may have installed the new payload before the local manifest caught up.
+    const packaged = !generatedPaths.has(path) || path === '.github/workflows/pr-gate.yml';
+    const reconciled = acceptedGenerated.includes(path) || (packaged && current && content && payloadHash(current) === payloadHash(content));
+    if (previous[path] && currentHash && currentHash !== previous[path] && !reconciled) conflicts.push(`${destination}:1: Local edits need reconciliation; preserve or merge them before retrying`);
     const otherHash = retireShared && path.startsWith('.geppetto/bin/') ? null : otherFiles.map(files => files[path]).find(Boolean);
     if (!previous[path] && !otherHash && currentHash) {
       // Git checkouts can normalize text line endings without changing the owned content.
@@ -89,7 +99,7 @@ async function planInstallation({ root, manifest, target, desired, acceptedGener
       overlaps.push({ path, currentHash, desiredHash, disposition: identical ? 'adopt-identical' : 'conflict' });
       if (!identical) conflicts.push(`${destination}:1: Existing file is not owned; reconcile it before installation`);
     }
-    if (!acceptedGenerated.includes(path) && otherFiles.some(files => files[path] && currentHash && files[path] !== currentHash)) conflicts.push(`${destination}:1: Shared file has local edits or inconsistent ownership; reconcile it before installation`);
+    if (!reconciled && otherFiles.some(files => files[path] && currentHash && files[path] !== currentHash)) conflicts.push(`${destination}:1: Shared file has local edits or inconsistent ownership; reconcile it before installation`);
     if (otherHash && desiredHash) sharedUpdates.set(path, desiredHash);
     if (content !== undefined) {
       nextFiles[path] = desiredHash;
@@ -179,19 +189,25 @@ export async function approveCodexHooks(project, source, installed, connect = co
   } finally { if (client) await client.close(); }
 }
 export async function main(args) {
-  const opts = parseArgs(args, { values: ['--target', '--project', '--scheduler-jobs', '--memory', '--gate-sha'], repeat: ['--record-generated', '--add-job'], flags: ['--user', '--dry-run', '--uninstall', '--plugin-hooks', '--begin', '--commit', '--check-update'] }); const target = opts['--target'];
-  if (opts._.length || !['claude', 'codex', 'agents', 'antigravity'].includes(target) || Boolean(opts['--project']) === Boolean(opts['--user'])) throw new UsageError('Usage: install.mjs --target <claude|codex|agents|antigravity> (--project <dir> | --user) [--dry-run | --uninstall | --check-update]');
+  const opts = parseArgs(args, { values: ['--target', '--project', '--scheduler-jobs', '--memory', '--gate-sha'], repeat: ['--record-generated', '--add-job'], flags: ['--project-files-only', '--user', '--dry-run', '--uninstall', '--plugin-hooks', '--begin', '--commit', '--check-update'] }); const target = opts['--target'];
+  if (opts._.length || !targets.includes(target) || Boolean(opts['--project']) === Boolean(opts['--user'])) throw new UsageError('Usage: install.mjs --target <claude|codex|agents|antigravity|opencode> (--project <dir> | --user) [--dry-run | --uninstall | --check-update]');
   const root = resolve(opts['--user'] ? userHome() : opts['--project']), statePath = resolve(root, '.geppetto/install.json');
   await safePath(root, statePath);
   const user = Boolean(opts['--user']);
   const manifest = await jsonFile(statePath, { version: 1, installations: {} }); validateManifest(manifest, root, statePath, user);
+  if (target === 'opencode' && opts['--plugin-hooks']) throw new UsageError('OpenCode installs its own local plugin. Omit --plugin-hooks.');
+  const filesOnly = opts['--project-files-only'];
+  if (filesOnly && (user || !opts['--gate-sha'] || !manifest.installations[target] || manifest.installations[target].plugin ||
+    ['--begin', '--commit', '--check-update', '--uninstall', '--plugin-hooks', '--scheduler-jobs', '--memory', '--record-generated', '--add-job'].some(flag => opts[flag]))) {
+    throw new UsageError('--project-files-only requires --project, --gate-sha and an existing standalone installation without machine or adoption options');
+  }
   if (opts['--check-update']) {
     if (opts['--begin'] || opts['--commit'] || opts['--uninstall'] || opts['--dry-run']) throw new UsageError('--check-update is a read-only operation');
     const plugin = opts['--plugin-hooks'] || manifest.installations[target]?.plugin;
     if ((await screenSourceStatus(root)).scope === 'unset') console.log(screenChoiceReminder);
     return checkUpdate({ root, target, user: opts['--user'], manifest, plugin, shellQuote });
   }
-  if (!opts['--uninstall'] && !opts['--begin'] && !opts['--commit']) {
+  if (!filesOnly && !opts['--uninstall'] && !opts['--begin'] && !opts['--commit']) {
     const screening = await screenSourceStatus(root);
     if (screening.scope === 'unset') {
       console.log(screenChoiceReminder);
@@ -204,8 +220,8 @@ export async function main(args) {
     return installationGit(root, manifest, opts);   }
   if (opts['--memory'] !== undefined && !['local', 'github', 'native', 'none'].includes(opts['--memory'])) throw new UsageError('--memory must be local, github, native or none');
   if ((opts['--add-job'] ?? []).some(name => !maintenanceJobs.includes(name))) throw new UsageError('--add-job must name curate-skills or maintain-memory');
-  const memory = await memoryConfiguration(root); if (!opts['--uninstall']) console.log(`Unset foundations: ${foundationReport(await jsonFile(resolve(root, '.geppetto/config.json'), {})).unset.join(', ') || 'none'}`);
-  if (!opts['--uninstall'] && !opts['--memory'] && !memory?.choice && !memory?.repo && !memory?.localPath) throw new Error(memoryQuestion);
+  const memory = filesOnly ? null : await memoryConfiguration(root); if (!opts['--uninstall']) console.log(`Unset foundations: ${foundationReport(await jsonFile(resolve(root, '.geppetto/config.json'), {})).unset.join(', ') || 'none'}`);
+  if (!filesOnly && !opts['--uninstall'] && !opts['--memory'] && !memory?.choice && !memory?.repo && !memory?.localPath) throw new Error(memoryQuestion);
   const recorded = opts['--record-generated'] ?? [];
   if (recorded.some(path => !generatedPaths.has(path)) || (opts['--uninstall'] && recorded.length)) throw new UsageError('--record-generated accepts adoption files only and requires installation');
   const generated = [...new Set([...(manifest.installations[target]?.generated ?? []), ...recorded, ...(!opts['--user'] && !opts['--uninstall'] && (await jsonFile(resolve(root, '.geppetto/config.json'), {})).ci?.enabled !== false ? ['.github/workflows/pr-gate.yml'] : [])])].sort(); const source = opts['--uninstall'] ? null : await packageSource(manifest, statePath), plugin = Boolean(opts['--plugin-hooks'] || manifest.installations[target]?.plugin);
@@ -222,17 +238,20 @@ export async function main(args) {
   }
   const changes = [...new Map(plans.flatMap(({ plan }) => plan.changes.map(change => [change.path, change]))).values()];
   console.log(`${opts['--dry-run'] ? 'Dry run: ' : ''}${opts['--uninstall'] ? 'Uninstall' : 'Install'} ${target}: ${changes.length} file changes`);
+  if (target === 'opencode' && !opts['--uninstall']) console.log('OpenCode: local plugin for session memory and successful file reads. Activation unverified. No edit or stop enforcement or automatic job registration.');
   if (opts['--dry-run']) for (const change of changes) console.log(`${change.action} ${change.path}`);
+  if (filesOnly && opts['--dry-run']) return 0;
   if (opts['--dry-run']) {
     const choice = opts['--memory']; const preview = choice && choice !== memory?.choice ? { choice, localPath: resolve(userHome(), 'geppetto-memory'), repo: choice === 'github' ? 'private GitHub repository' : resolve(userHome(), 'geppetto-memory') } : memory;
     console.log(`Memory: ${memoryDescription(preview)}; change with --memory <local|github|native|none>.`);
   }
   if (opts['--dry-run']) { if (!opts['--uninstall'] && plans.some(owner => ['codex', 'agents'].includes(owner.target))) console.log('Codex hooks: would approve the installed plugin identity or owned command keys after final writes.'); return 0; }
-  if (!opts['--uninstall']) {
+  if (!filesOnly && !opts['--uninstall']) {
     const directory = resolve(userHome(), '.geppetto');
     for (const name of await readdir(directory).catch(error => { if (error.code === 'ENOENT') return []; throw error; })) if (name === 'learn.lock' || /^integrations\.md\..+\.tmp$/.test(name)) await unlink(resolve(directory, name));
   }
   if (!opts['--uninstall']) await applyInstallation({ root, manifest, statePath, uninstall: false, source, plans });
+  if (filesOnly) return 0;
   let machine;
   try { for (const owner of plans) machine = await reconcileMachine(root, owner.target, source, { pluginHooks: owner.plugin, uninstall: opts['--uninstall'], uninstallMemory: ['native', 'none'].includes(memory?.choice) ? null : memory, memoryChoice: opts['--memory'], addJobs: opts['--add-job'], jobs: opts['--scheduler-jobs'] ? await jsonFile(opts['--scheduler-jobs']) : {} }); }
   catch (error) {

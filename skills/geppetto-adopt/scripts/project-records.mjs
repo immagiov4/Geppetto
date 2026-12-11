@@ -25,10 +25,27 @@ async function readOptional(path) {
   try { return await readFile(path, { encoding: 'utf8', signal: commandSignal() }); } catch (error) { if (error.code === 'ENOENT') return ''; throw error; }
 }
 
-export function worktreePaths(root, execute = run) {
-  const listing = execute('git', ['-c', 'core.quotePath=false', 'worktree', 'list', '--porcelain'], { cwd: root, timeout: 2500 });
+export function machineProject(project) {
+  const git = run('git', ['-C', project, 'rev-parse', '--path-format=absolute', '--git-dir', '--git-common-dir']);
+  const [gitDir, commonDir] = git.stdout?.trim().split(/\r?\n/) ?? [];
+  if (git.status !== 0 || gitDir === commonDir) return project;
+  const [worktree, kind] = worktreeFields(project, run);
+  return kind === 'bare' ? project : resolve(worktree.slice('worktree '.length));
+}
+
+function worktreeFields(root, execute) {
+  // Windows paths cannot contain line breaks, and Git for Windows 2.35 lacks -z.
+  const windows = process.platform === 'win32';
+  const args = ['-c', 'core.quotePath=false', 'worktree', 'list', '--porcelain'];
+  if (!windows) args.push('-z');
+  const listing = execute('git', args, { cwd: root, timeout: 2500 });
+  if (!windows && listing.status === 129) throw new Error('Update Git to a version that supports git worktree list --porcelain -z.');
   if (listing.status !== 0) throw new Error(listing.error?.code ?? 'Git worktree discovery failed');
-  return listing.stdout.split(/\r?\n/).filter(line => line.startsWith('worktree ')).map(line => line.slice(9)).map(path => path.startsWith('"') ? JSON.parse(path) : path);
+  return listing.stdout.split(windows ? /\r?\n/ : '\0');
+}
+
+export function worktreePaths(root, execute = run) {
+  return worktreeFields(root, execute).filter(field => field.startsWith('worktree ')).map(field => field.slice('worktree '.length));
 }
 /** Immutable imports make repeated/concurrent migration safe and leave the originals intact. */
 async function recoverProjectRecords(root) {

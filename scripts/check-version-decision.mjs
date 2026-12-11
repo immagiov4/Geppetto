@@ -3,7 +3,7 @@
 // yes: the head version is higher than the base, manifests agree and CHANGELOG has it.
 // no: the version stays as on the base, and the reason says why.
 import { readFileSync } from 'node:fs';
-import { pathToFileURL } from 'node:url';
+import { isMain } from '../skills/geppetto-adopt/scripts/common.mjs';
 import { versions, checkChangelog } from './version.mjs';
 
 const MIN_REASON_CHARS = 10;
@@ -42,7 +42,7 @@ export function checkVersionDecision({ body, baseVersion, headVersions, changelo
   return null;
 }
 
-if (import.meta.url === pathToFileURL(process.argv[1] ?? '').href) {
+if (isMain(import.meta.url)) {
   try {
     const event = JSON.parse(readFileSync(process.env.GITHUB_EVENT_PATH, 'utf8'));
     const pr = event.pull_request;

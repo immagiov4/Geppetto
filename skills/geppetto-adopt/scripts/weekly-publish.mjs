@@ -7,6 +7,7 @@ import { projectDataPath } from './project-records.mjs';
 import { learningCommand } from './learn-runner.mjs';
 import { weeklyTrialBudget } from './weekly-report.mjs';
 import { runWeeklyHost } from './weekly-trial.mjs';
+import { upgradeEnabled } from './weekly-upgrade.mjs';
 import { installTimeout, installWeeklyRelease } from './weekly-release.mjs';
 
 export const geppettoRepository = 'immagiov4/geppetto';
@@ -30,8 +31,8 @@ function timeLeft(deadline, limit) {
   return remaining;
 }
 
-export function proposalRemote(project) {
-  const git = args => gitOutput(project, args, { execute: runWeeklyHost, timeout: 15_000, detail: false });
+export function proposalRemote(project, deadline = Infinity) {
+  const git = args => gitOutput(project, args, { execute: runWeeklyHost, timeout: timeLeft(deadline, 15_000), detail: false });
   if (!git(['remote']).split(/\r?\n/).includes('origin')) {
     return { local: true, base: git(['rev-parse', '--verify', 'HEAD^{commit}']), url: project };
   }
@@ -188,9 +189,41 @@ async function finishDelivery(cwd, git, checkpoint, pending, runDeadline = Infin
   const lookup = runWeeklyHost('gh', ['release', 'view', tag, '--repo', remote.repository, '--json', 'url'], { cwd });
   const release = lookup.status === 0 ? JSON.parse(lookup.stdout).url :
     gh(['release', 'create', tag, '--verify-tag', '--title', 'Geppetto ' + version, '--notes', result.reason]);
-  await installWeeklyRelease({ cwd, version, merged, execute: (program, args, directory, timeout) => deliveryCommand(program, args, directory, timeLeft(runDeadline, timeout)) });
-  await unlink(pending);
+  await finishInstallation(pending, checkpoint, {
+    cwd, version, merged, resolveRemote: project => proposalRemote(project, runDeadline),
+    execute: (program, args, directory, timeout) => deliveryCommand(program, args, directory, timeLeft(runDeadline, timeout)),
+  });
   return { pr, release };
+}
+
+/** Keep the release checkpoint until every opted-in copy has caught up. */
+export async function finishInstallation(pending, checkpoint, options) {
+  const previous = checkpoint.upgrades ?? [];
+  const key = item => JSON.stringify([item.project, item.target]);
+  const receipts = new Map(previous.map(item => [key(item), item]));
+  const save = () => atomicJson(pending, { ...checkpoint, upgrades: [...receipts.values()] }, { mode: 0o600 });
+  const upgrades = await installWeeklyRelease({
+    ...options,
+    record: async rows => {
+      for (const row of rows) {
+        const prior = receipts.get(key(row));
+        if (row.acceptance === 'failed' && prior?.pr) row.pr = prior.pr;
+        receipts.set(key(row), row);
+      }
+      await save();
+    },
+  });
+  const seen = new Set(upgrades.map(key));
+  for (const row of previous) {
+    if (seen.has(key(row))) continue;
+    const local = await jsonFile(resolve(row.project, '.geppetto/install.json'), {});
+    if (!local.installations?.[row.target]?.plugin && await upgradeEnabled(row.project)) receipts.set(key(row), { ...row, acceptance: 'missing-installation', reason: undefined });
+    else receipts.delete(key(row));
+  }
+  if (previous.length) await save();
+  const waiting = [...receipts.values()].filter(item => !['installed', 'disabled'].includes(item.acceptance));
+  if (waiting.length) throw new Error('Standalone project upgrades pending. See weekly-metrics/pending-delivery.json.');
+  await unlink(pending);
 }
 
 export async function resumeWeeklyDelivery(project, runDeadline = Infinity) {

@@ -2,7 +2,12 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { fixture, git, invoke, put } from './helpers.mjs';
 import { handleEvent } from '../skills/geppetto-adopt/scripts/hook.mjs';
-import { projectRecords } from '../skills/geppetto-adopt/scripts/project-records.mjs';
+import { projectRecords, worktreePaths } from '../skills/geppetto-adopt/scripts/project-records.mjs';
+
+test('Unix worktree discovery rejects ambiguous paths when Git lacks -z', { skip: process.platform === 'win32' }, () => {
+  const legacyGit = (_, args) => args.includes('-z') ? { status: 129 } : { status: 0, stdout: 'worktree /repo/line\nbreak\nHEAD abc\n\n' };
+  assert.throws(() => worktreePaths('/repo', legacyGit), /worktree list --porcelain -z/);
+});
 
 test('native hook pairs completed calls once and drops command arguments', async t => {
   const cwd = fixture(t);

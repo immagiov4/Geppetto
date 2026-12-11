@@ -46,7 +46,7 @@ export const implementationDelegate = event => delegationTool(event) === 'delega
 export const modifyingTool = event => nativeFileTool(event) || implementationDelegate(event) ||
   (shellTool.test(toolName(event)) && commandSegments(toolCommand(event)).some(writesFromShell));
 const words = command => (command.match(/(?:[^\s"']+|"(?:\\.|[^"\\])*"|'[^']*')+/g) ?? []).map(word => word.replace(/"((?:\\.|[^"\\])*)"|'([^']*)'/g, (_, double, single) => double === undefined ? single : double.replace(/\\(["\\])/g, '$1')));
-const valueFlags = new Set(['-C', '--git-dir', '--work-tree', '--prefix', '--cwd', '--registry', '--dir', '--repo', '-R', '--hostname', '--header', '-H', '--method', '-X', '--jq', '-q', '--template', '-t', '--field', '-F', '--raw-field', '-f', '--input', '--cache', '--preview', '-p', '--json', '--limit', '-L', '--branch', '-b', '--commit', '-c', '--job', '-j', '--body-file', '--body', '--record-turn', '--session', '--turn', '--match-head-commit', '--subject', '--author-email']);
+const valueFlags = new Set(['-C', '--git-dir', '--work-tree', '--prefix', '--cwd', '--registry', '--dir', '--repo', '-R', '--hostname', '--head', '--header', '-H', '--method', '-X', '--jq', '-q', '--template', '-t', '--field', '-F', '--raw-field', '-f', '--input', '--cache', '--preview', '-p', '--json', '--limit', '-L', '--branch', '-b', '--commit', '-c', '--job', '-j', '--body-file', '--body', '--record-turn', '--session', '--turn', '--match-head-commit', '--subject', '--author-email']);
 export function commandArgs(command, { strictPrefix = false, argumentFlags = valueFlags } = {}) {
   const tokens = words(command), executable = tokens.shift()?.split(/[\\/]/).at(-1)?.replace(/\.exe$/i, ''), positional = [], flags = new Map();
   for (let i = 0; i < tokens.length; i++) {
@@ -59,6 +59,37 @@ export function commandArgs(command, { strictPrefix = false, argumentFlags = val
   return { executable, positional, flags };
 }
 export const commandSegments = command => (command.match(/(?:[<>]&[\d-]+|>\||[^"';&|\r\n]|"(?:\\.|[^"\\])*"|'[^']*')+/g) ?? ['']);
+// Match direct publication commands, never prose or a read-only preview.
+export function publicationTarget(event) {
+  if (delegationTool(event) === 'pull_request_create') return event.tool_input?.head || 'HEAD';
+  if (!shellTool.test(toolName(event))) return;
+  const targets = [];
+  const gitValues = new Set(['-C', '-c', '--git-dir', '--work-tree', '--repo', '--receive-pack', '--exec', '-o', '--push-option']);
+  for (const command of commandSegments(toolCommand(event))) {
+    const parsed = commandArgs(command);
+    const executable = parsed.executable?.toLowerCase();
+    const { positional, flags } = executable === 'git'
+      ? commandArgs(command.replace(/\s+\d*>>?\s*(?:"[^"]*"|'[^']*'|\S+)/g, ''), { argumentFlags: gitValues }) : parsed;
+    if (['--dry-run', '--help', '-h'].some(flag => flags.has(flag))) continue;
+    if (executable === 'gh' && positional[0] === 'pr' && positional[1] === 'create') {
+      targets.push(flags.get('--head') || flags.get('-H') || 'HEAD');
+    }
+    if (executable === 'git' && positional[0] === 'push' && !flags.has('-n') && !flags.has('--delete') && !flags.has('-d')) {
+      if (['--all', '--branches', '--mirror', '--tags'].some(flag => flags.has(flag))) return null;
+      const refs = positional.slice(2);
+      if (!refs.length) targets.push('HEAD');
+      for (let i = 0; i < refs.length; i++) {
+        const ref = refs[i].replace(/^\+/, '');
+        if (ref === ':') return null;
+        if (ref === 'tag') { targets.push('refs/tags/' + refs[++i]); continue; }
+        if (ref.startsWith(':')) continue;
+        targets.push(ref.split(':')[0]);
+      }
+    }
+  }
+  // Ambiguous or multiple sources need separate delivery decisions.
+  return targets.length > 1 ? null : targets[0];
+}
 const nullTarget = /^(?:\/dev\/null|nul:?|\$null)$/i;
 const quotedNullTarget = /^(?:\/dev\/null|nul:?)$/i;
 function writesFromShell(command) {

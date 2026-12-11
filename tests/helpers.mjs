@@ -23,9 +23,9 @@ export function restoreEnv(snapshot) {
 export const get = (dir, path) => readFileSync(resolve(dir, path), 'utf8');
 export function invoke(script, args = [], { cwd = repo, home = cwd, input = '', env = {}, memoryChoice } = {}) {
   // Installation fixtures use a fake native scheduler, never the host's real jobs.
-  const temporary = basename(script) === 'install.mjs' ? mkdtempSync(resolve(tmpdir(), 'geppetto-scheduler-')) : null;
+  const temporary = basename(script) === 'install.mjs' && !args.includes('--project-files-only') ? mkdtempSync(resolve(tmpdir(), 'geppetto-scheduler-')) : null;
   try {
-    if (basename(script) === 'install.mjs' && !args.includes('--memory')) {
+    if (temporary && !args.includes('--memory')) {
       if (memoryChoice === undefined) {
         const configured = [home, cwd].some(root => {
           try { const memory = JSON.parse(get(root, '.geppetto/config.json')).memory; return memory?.choice || memory?.repo || memory?.localPath; }

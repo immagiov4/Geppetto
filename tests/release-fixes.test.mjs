@@ -1,13 +1,28 @@
 import { projectDataPath } from '../skills/geppetto-adopt/scripts/project-records.mjs';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { existsSync } from 'node:fs';
+import { existsSync, symlinkSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { createHash } from 'node:crypto';
 import { fixture, put, get, git, invoke, config, repo, reviewFixture } from './helpers.mjs';
 import { handleEvent, recordReview, recordTurn } from '../skills/geppetto-adopt/scripts/hook.mjs';
 
 
+
+test('a linked plugin runs its CLI and the version gate still reports invalid PR events', t => {
+  const cwd = fixture(t), alias = resolve(cwd, 'linked plugin');
+  symlinkSync(repo, alias, process.platform === 'win32' ? 'junction' : 'dir');
+  put(cwd, 'AGENTS.md', '# Project\n');
+  const gate = invoke(resolve(alias, 'skills/geppetto-adopt/scripts/gate-agents.mjs'), [], { cwd });
+  assert.equal(gate.status, 0, gate.stderr);
+  assert.match(gate.stdout, /Agents OK/);
+  put(cwd, 'event.json', {});
+  const version = invoke(resolve(alias, 'scripts/check-version-decision.mjs'), [], {
+    cwd, env: { GITHUB_EVENT_PATH: resolve(cwd, 'event.json') },
+  });
+  assert.equal(version.status, 1);
+  assert.match(version.stderr, /Not a pull_request event/);
+});
 
 const decision = { requirements: { changes: false }, feedback: { applies: false }, frustration: { applies: false } };
 const jsonl = rows => rows.map(row => JSON.stringify(row) + '\n').join('');
@@ -65,7 +80,7 @@ test('tracked diffs over one MiB remain gated, recordable and invalidated by fur
   await recordTurn(root, event.session_id, event.turn_id, decision);
   const source = Array.from({ length: 40000 }, (_, i) => `export const syntheticValue${i} = ${i};\n`).join(''); put(root, 'app.mjs', source);
   const bytes = git(root, ['diff', '--binary', 'HEAD'], { maxBuffer: 8 * 1024 * 1024 }).stdout; assert.ok(Buffer.byteLength(bytes) > 1024 * 1024);
-  const stop = () => handleEvent({ ...event, hook_event_name: 'Stop' }, { codexHome: nativeHome });
+  const stop = () => handleEvent({ ...event, hook_event_name: 'Stop', review_checkpoint: 'delivery' }, { codexHome: nativeHome });
   const record = () => recordReview(root, 'HEAD', 'passed', {
     session: event.session_id, turn: event.turn_id, codexHome: nativeHome,
     evidence: reviewFixture(t, root, 'passed', 'HEAD', nativeHome),

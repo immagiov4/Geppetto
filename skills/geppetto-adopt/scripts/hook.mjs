@@ -23,7 +23,7 @@ import { memorySettings } from './memory-config.mjs';
 import { memoryCatalog } from './memory-index.mjs';
 import { nativeMemoryEvent, handleMemoryEvent, memorySyncGate } from './memory-hook.mjs';
 import { placeholderReason } from './gate-sections.mjs';
-import { turnPolicy, decisionFields, toolCommand, nativeFileTool, implementationDelegate, modifyingTool, reviewDispatch, reviewResult, commandArgs, userTurnDecision } from './turn-checks.mjs';
+import { turnPolicy, decisionFields, toolCommand, nativeFileTool, implementationDelegate, modifyingTool, publicationTarget, reviewDispatch, reviewResult, commandArgs, userTurnDecision } from './turn-checks.mjs';
 import { beginReviewFeedback, checkpointHint, checkpoints, confirmReviewFeedback, feedbackReminder, logReviewFeedback, matchesReviewRead, pendingReviewFeedback, readReviewFeedback, receiveReviewFeedback, requestReviewFeedback, resetReviewFeedback, resolveReviewFeedback, reviewToolFailed } from './review-feedback.mjs';
 import { isAntigravityEvent, normalizeAntigravityEvent, handleAntigravityEvent } from './antigravity.mjs';
 function sectionFeedback(body, cwd, runCommand) {
@@ -624,12 +624,13 @@ async function reviewSnapshot(root, base, policy, watch = new Set()) {
     }
     if (watched) spans[name][1] = snapshot.length * fingerprintLineLength;
   }
+  const hasUntracked = patch.length > 0;
   if (watch !== 'dirty' && stagedPaths.length) {
     patch += `index\0${await scopedDiffDigest(root, ['--cached', 'HEAD'], stagedPaths, staged, '')}\n`;
   }
   const hash = watch !== 'dirty' && changedPaths.length
     ? await scopedDiffDigest(root, [base], changedPaths, changed, patch) : digest(patch);
-  return { hash, snapshot: snapshot.length ? `${snapshot.join('\n')}\n` : '', ...(watch === 'dirty' || watch.size ? { spans } : {}) };
+  return { hash, hasUntracked, snapshot: snapshot.length ? `${snapshot.join('\n')}\n` : '', ...(watch === 'dirty' || watch.size ? { spans } : {}) };
 }
 function withoutPaths(state, paths) {
   const ranges = paths.map(path => state.spans?.[path]).filter(range => range && range[0] < range[1]).sort(([a], [b]) => a - b);
@@ -686,17 +687,18 @@ async function verifiedReview(root, base, outcome, directory, session, codexHome
         call.exit_code !== 0 || typeof threads[index] !== 'string' || !threads[index]) fail();
     const response = await readFile(resolve(directory, call.stage + '.json'), 'utf8');
     const result = JSON.parse(response);
-    const expectedStage = strategy === 'lenses' ? call.stage : undefined;
+    const expectedStage = strategy === 'lenses' || metrics.runtime === 'opencode' ? call.stage : undefined;
     let assignedIds;
     if (expectedStage === 'verify-1' || expectedStage === 'verify-2') {
       if (!Array.isArray(result?.decisions) || !result.decisions.length ||
           !result.decisions.every(decision => typeof decision?.id === 'string')) fail();
       assignedIds = result.decisions.map(decision => decision.id).sort();
     }
-    if (digest(response) !== call.response_sha256 ||
-        !await completedReviewSession(codexHome, threads[index], call, response, seal, expectedStage, expectedShards, assignedIds)) fail();
-    responses[call.stage] = result;
     const events = (await readFile(resolve(directory, call.stage + '.events.jsonl'), 'utf8')).trim().split('\n').map(JSON.parse);
+    if (digest(response) !== call.response_sha256 ||
+        !await completedReviewSession(codexHome, threads[index], call, response, seal, expectedStage, expectedShards, assignedIds, metrics.runtime, events, fingerprint)) fail();
+    responses[call.stage] = result;
+    if (metrics.runtime === 'opencode') continue;
     if (!events.some(event => event.type === 'thread.started' && event.thread_id === threads[index]) ||
         !events.some(event => event.type === 'turn.completed' && event.usage && Number(event.usage.output_tokens) > 0) ||
         events.some(event => ['turn.failed', 'error'].includes(event.type))) fail();
@@ -759,19 +761,19 @@ async function verifiedReview(root, base, outcome, directory, session, codexHome
 }
 
 export async function recordReview(root, base, outcome, { session, turn, evidence, reason, codexHome = nativeReviewHome(), onFindings } = {}) {
-  const external = ['not-mine', 'pre-existing'].includes(outcome);
-  if (!external && !['passed', 'findings'].includes(outcome)) throw new UsageError('Review outcome must be passed, findings, not-mine or pre-existing.');
+  const exception = ['not-mine', 'pre-existing', 'waived'].includes(outcome);
+  if (!exception && !['passed', 'findings'].includes(outcome)) throw new UsageError('Review outcome must be passed, findings, waived, not-mine or pre-existing.');
   base = gitOutput(root, ['rev-parse', '--verify', `${base}^{commit}`]);
-  if (external && (!session || evidence || typeof reason !== 'string' || /[\r\n]/.test(reason) || placeholderReason(reason))) {
-    throw new UsageError('An external change needs the active session and a meaningful one-line --reason.');
+  if (exception && (!session || evidence || typeof reason !== 'string' || /[\r\n]/.test(reason) || placeholderReason(reason))) {
+    throw new UsageError('A review exception needs the active session and a meaningful one-line --reason.');
   }
-  if (!external && (!evidence || reason !== undefined)) throw new UsageError('Independent review recording requires --evidence <review-output-directory>.');
+  if (!exception && (!evidence || reason !== undefined)) throw new UsageError('Independent review recording requires --evidence <review-output-directory>.');
   const state = session ? await readTurnState(root, session, turn) : null;
   if (session && (!state || (turn && state.turn !== turn))) throw new UsageError('Review recording needs a matching active session and turn.');
   const policy = await reviewPolicy(root);
   const current = await reviewSnapshot(root, base, policy);
-  if (external) {
-    if (state.base !== base) throw new UsageError('Use the comparison base printed by Stop.');
+  if (exception) {
+    if (state.base !== base) throw new UsageError('Use the comparison base printed by the review check.');
     const record = { hash: current.hash, base, ts: new Date().toISOString(), outcome, reason: redact(reason.trim()),
       provenance: 'active-turn', harness: state.harness ?? null, sessionId: session, turnId: state.turn, epoch: state.epoch };
     await appendRecord(root, 'reviews', record);
@@ -800,6 +802,84 @@ export async function recordReview(root, base, outcome, { session, turn, evidenc
   else await append();
   return record;
 }
+function reviewReason(session, state) {
+  const script = fileURLToPath(import.meta.url).replaceAll('\\', '/');
+  return `Code changed without an independent review: run $geppetto-verify. Record the completed review before fixing findings: node "${script}" --record-review --base ${state.base} --outcome <passed|findings> --evidence <review-output-directory> --session ${JSON.stringify(session)} --turn ${JSON.stringify(state.turn)}. For external changes use --outcome not-mine --reason <reason>. Only for an explicit maintainer waiver use --outcome waived --reason <decision>.`;
+}
+
+async function evaluateReview(root, state, policy, startup) {
+  const session = recordContext.getStore()?.sessionId;
+  const watched = new Set(Object.keys(startup));
+  const reviews = await localRecords(root, 'reviews', { currentWorktree: true });
+  const records = [];
+  for (const record of reviews) if (record.provenance === 'active-turn' && record.evidence?.kind === 'review-runner' && await exists(resolve(root, '.geppetto/hook-state', `review-${record.base}-${record.hash}.json`))) records.push(record);
+  const last = records.at(-1);
+  const current = await reviewSnapshot(root, last?.base ?? state.base, policy, watched);
+  const attributed = new Set(state.attributed);
+  const preExisting = state.spans ? [...watched].filter(name =>
+    !attributed.has(name) && digest(current.spans?.[name] ? current.snapshot.slice(...current.spans[name]) : '') === startup[name]) : [];
+  const lines = await changedLines(root, withoutPaths(state, preExisting), withoutPaths(current, preExisting));
+  const reviewed = last && await jsonFile(resolve(root, '.geppetto/hook-state', `review-${last.base}-${last.hash}.json`), null);
+  const sinceReview = reviewed == null ? lines : await changedLines(root, reviewed, current.snapshot);
+  let status = 'below-threshold';
+  if (records.some(record => record.base === last.base && record.hash === current.hash)) status = 'reviewed';
+  else if (policy.enabled && lines >= policy.threshold && sinceReview >= policy.threshold) status = 'block';
+  if (status === 'block') for (const record of records.slice(0, -1).reverse()) {
+    if (await jsonFile(resolve(root, '.geppetto/hook-state', `review-${record.base}-${record.hash}.json`), null) === current.snapshot && (await reviewSnapshot(root, record.base, policy)).hash === record.hash) { status = 'reviewed'; break; }
+  }
+  if (status === 'block') {
+    const external = reviews.filter(row => row.provenance === 'active-turn' && row.sessionId === session &&
+      row.base === state.base && ['not-mine', 'pre-existing', 'waived'].includes(row.outcome));
+    if (external.length) {
+      const comparison = last?.base && last.base !== state.base ? await reviewSnapshot(root, state.base, policy) : current;
+      const match = external.findLast(row => row.hash === comparison.hash);
+      if (match) status = match.outcome === 'waived' ? 'waived' : 'external-change';
+    }
+  }
+  return { status, lines, sinceReview, hash: current.hash, hasUntracked: current.hasUntracked };
+}
+
+// Compare the Git index at commit time and the outgoing tree at publication.
+async function checkPublishedCommit(root, state, policy, target, review) {
+  if (target === null) { review.status = 'unresolved-target'; return; }
+  const staged = target === ':index';
+  const resolved = staged ? null : run('git', ['rev-parse', '--verify', '--end-of-options', target + '^{commit}'], { cwd: root });
+  if (resolved && resolved.status !== 0) {
+    review.status = 'unresolved-target';
+    return;
+  }
+  const revision = staged ? [] : [resolved.stdout.trim()];
+  // A working copy can include unrelated changes, even when tracked files match.
+  const sameTrackedFiles = run('git', ['diff', '--quiet', ...revision, '--'], { cwd: root }).status === 0;
+  if (sameTrackedFiles && (review.status !== 'block' || !review.hasUntracked)) return;
+  const args = staged ? ['--cached', state.base] : [state.base, ...revision];
+  const changes = gitOutput(root, ['diff', '--no-renames', '--relative', '--numstat', '-z', ...args, '--'], { trim: false });
+  const paths = new Set(), included = [];
+  let lines = 0;
+  for (const entry of changes.split('\0').filter(Boolean)) {
+    const [added, deleted, ...rest] = entry.split('\t'), name = rest.join('\t');
+    paths.add(name);
+    if (name.startsWith('.geppetto/') || [...policy.docGlobs, ...policy.testGlobs].some(glob => matchesGlob(name, glob))) continue;
+    included.push(name);
+    lines += Number(added) + Number(deleted) || 0;
+  }
+  if (lines < policy.threshold) {
+    if (review.status === 'block') Object.assign(review, { status: 'below-threshold', lines, hash: undefined });
+    return;
+  }
+  const hash = await scopedDiffDigest(root, args, included, paths, '');
+  if (hash === review.hash) return;
+  const session = recordContext.getStore()?.sessionId;
+  const matches = (await localRecords(root, 'reviews', { currentWorktree: true })).filter(row =>
+    row.provenance === 'active-turn' && row.base === state.base && row.hash === hash);
+  const approved = matches.findLast(row => row.evidence?.kind === 'review-runner' ||
+    row.sessionId === session && ['waived', 'not-mine', 'pre-existing'].includes(row.outcome));
+  let status = 'block';
+  if (approved?.evidence && await exists(resolve(root, '.geppetto/hook-state', `review-${state.base}-${hash}.json`))) status = 'reviewed';
+  else if (approved && !approved.evidence) status = approved.outcome === 'waived' ? 'waived' : 'external-change';
+  Object.assign(review, { status, hash, lines });
+}
+
 async function completionEvent(event, reviewArchive, home, checkMemory) {
   const kind = event.hook_event_name;
   if (process.env.GEPPETTO_LEARNING_CHILD === '1' || !event.session_id || !['UserPromptSubmit', 'PreToolUse', 'PostToolUse', 'Stop'].includes(kind)) return {};
@@ -841,12 +921,18 @@ async function completionEvent(event, reviewArchive, home, checkMemory) {
       (event.newHumanPrompt || !checkpoint || (checkpoint.userMessage && !completesPendingMessage(state, checkpoint))))) {
     await ignoreLocalFiles(root, ['/turns.jsonl', '/reviews.jsonl', '/hook-state/', '/hook-events.jsonl']);
     if (hermes && kind !== 'UserPromptSubmit') return {};
-    const base = gitProject ? gitOutput(root, ['rev-parse', 'HEAD']) : '';
+    const reviewScope = digest(JSON.stringify([policy.docGlobs, policy.testGlobs]));
+    const sameScope = state?.reviewScope === reviewScope;
+    const base = sameScope ? state.base : gitProject ? gitOutput(root, ['rev-parse', 'HEAD']) : '';
     const prior = event.turn_id ? currentDecision(await jsonFile(decisionPath(root, event.session_id, event.turn_id), null)) : null;
     fresh = !prior;
     const turnStartedAt = Date.now();
-    const review = hermes ? { worktree: '', snapshot: '' }
-      : { worktree: await worktreeFingerprint(root), ...await reviewSnapshot(root, base, policy, watched) };
+    // A follow-up prompt or a local commit must not reset the session's review baseline.
+    const review = hermes ? { worktree: '', snapshot: '' } : {
+      worktree: await worktreeFingerprint(root), reviewScope,
+      ...(sameScope ? { snapshot: state.snapshot, spans: state.spans, attributed: state.attributed }
+        : await reviewSnapshot(root, base, policy, watched)),
+    };
     state = { harness: event.harness, turnStartedAt, reviewArchive, transcript_path: event.transcript_path ? resolve(event.cwd ?? root, event.transcript_path) : state?.transcript_path, turn: event.turn_id ?? randomUUID(), previousTurnId: state?.turn ?? null, epoch: prior?.epoch ?? 'initial', userEpoch: prior?.userEpoch, userDecisionIndex: prior?.userDecisionIndex ?? 0, initialMessagePending: !prior, promptCursor: state?.promptCursor, base, ...await learningBaselines(root, home, gitProject), ...review };
     await atomicJson(statePath, state);
   }
@@ -931,7 +1017,22 @@ async function completionEvent(event, reviewArchive, home, checkMemory) {
     const learning = await learningGate(root, state, statePath, event, staged, home);
     if (learning.decision) return learning;
   }
-  if (['PreToolUse', 'PostToolUse'].includes(kind)) return editingEvent(root, state, statePath, event, decisionsPolicy);
+  if (['PreToolUse', 'PostToolUse'].includes(kind)) {
+    const result = await editingEvent(root, state, statePath, event, decisionsPolicy);
+    if (kind !== 'PreToolUse' || !policy.enabled || result.hookSpecificOutput?.permissionDecision === 'deny') return result;
+    if (reviewDispatch(event)) return { hookSpecificOutput: { hookEventName: kind,
+      additionalContext: 'A delegate report alone is advisory. For a recordable review, have the delegate run run_review.py and return the evidence directory.' } };
+    const target = publicationTarget(event);
+    if (target === undefined) return result;
+    const review = await evaluateReview(root, state, policy, startup);
+    await checkPublishedCommit(root, state, policy, target, review);
+    await logHookEvent(root, { hook: 'deliveryReview', phase: kind, ...review }, event);
+    if (review.status === 'unresolved-target') return { hookSpecificOutput: { hookEventName: kind,
+      permissionDecision: 'deny', permissionDecisionReason: 'Publish one locally resolvable source revision at a time for review.' } };
+    if (review.status === 'block') return { hookSpecificOutput: { hookEventName: kind,
+      permissionDecision: 'deny', permissionDecisionReason: reviewReason(event.session_id, state) } };
+    return result;
+  }
   if (kind !== 'Stop') return {};
   if (policy.enabled === false) {
     const staged = currentDecision(await jsonFile(decisionPath(root, event.session_id, state.turn), null));
@@ -939,33 +1040,14 @@ async function completionEvent(event, reviewArchive, home, checkMemory) {
     if (classifyFeedback && state.feedbackJob && !feedback.decision && !(await checkMemory()).decision) await persistTurn(root, state, event, { status: 'not-enforced' }, staged);
     return feedback;
   }
-  const reviews = await localRecords(root, 'reviews', { currentWorktree: true });
-  const records = [];
-  for (const record of reviews) if (record.provenance === 'active-turn' && record.evidence?.kind === 'review-runner' && await exists(resolve(root, '.geppetto/hook-state', `review-${record.base}-${record.hash}.json`))) records.push(record);
-  const last = records.at(-1);
-  const current = await reviewSnapshot(root, last?.base ?? state.base, policy, watched);
-  const attributed = new Set(state.attributed);
-  const preExisting = state.spans ? [...watched].filter(name =>
-    !attributed.has(name) && digest(current.spans?.[name] ? current.snapshot.slice(...current.spans[name]) : '') === startup[name]) : [];
-  const lines = await changedLines(root, withoutPaths(state, preExisting), withoutPaths(current, preExisting));
-  const reviewed = last && await jsonFile(resolve(root, '.geppetto/hook-state', `review-${last.base}-${last.hash}.json`), null);
-  const sinceReview = reviewed == null ? lines : await changedLines(root, reviewed, current.snapshot);
-  let status = 'below-threshold';
-  if (records.some(record => record.base === last.base && record.hash === current.hash)) status = 'reviewed';
-  else if (policy.enabled && lines >= policy.threshold && sinceReview >= policy.threshold) status = 'block';
-  if (status === 'block') for (const record of records.slice(0, -1).reverse()) {
-    if (await jsonFile(resolve(root, '.geppetto/hook-state', `review-${record.base}-${record.hash}.json`), null) === current.snapshot && (await reviewSnapshot(root, record.base, policy)).hash === record.hash) { status = 'reviewed'; break; }
-  }
-  if (status === 'block') {
-    const external = reviews.filter(row => row.provenance === 'active-turn' && row.sessionId === event.session_id &&
-      row.base === state.base && ['not-mine', 'pre-existing'].includes(row.outcome));
-    if (external.length) {
-      const comparison = last?.base && last.base !== state.base ? await reviewSnapshot(root, state.base, policy) : current;
-      if (external.some(row => row.hash === comparison.hash)) status = 'external-change';
-    }
-  }
+  const current = await evaluateReview(root, state, policy, startup);
+  if (event.review_checkpoint === 'delivery' && current.status !== 'block') await checkPublishedCommit(root, state, policy, 'HEAD', current);
+  const { lines, sinceReview } = current;
+  let { status } = current;
+  if (status === 'block' && event.review_checkpoint !== 'delivery') status = 'deferred';
   if (event.harness !== 'codex' && status === 'block' && /(?:Independent review blocked|Revisione indipendente bloccata):\s*\S.+/i.test(event.last_assistant_message ?? '')) status = 'blocker';
-  const staged = currentDecision(await jsonFile(decisionPath(root, event.session_id, state.turn), null)); const reasons = status === 'block' ? [`Code changed without an independent review: run $geppetto-verify. Record the completed review runner output before fixing findings: node "${fileURLToPath(import.meta.url).replaceAll('\\', '/')}" --record-review --base ${state.base} --outcome <passed|findings> --evidence <review-output-directory> --session ${JSON.stringify(event.session_id)} --turn ${JSON.stringify(state.turn)}. Fixes below the configured threshold reuse that review. For externally introduced changes only, use --outcome not-mine --reason <reason> instead of review evidence.${event.harness !== 'codex' ? ' State the concrete blocker if review is unavailable.' : ''}`] : [];
+  const staged = currentDecision(await jsonFile(decisionPath(root, event.session_id, state.turn), null));
+  const reasons = status === 'block' ? [reviewReason(event.session_id, state)] : [];
   const strict = event.harness === 'codex';
   if (strict && status === 'block' && overrideFor(state, 'stop')) { status = 'override'; reasons.length = 0; }
   let block = reasons.length > 0 && (strict || !event.stop_hook_active); const blockPath = `${statePath}.${digest(state.turn + ':' + state.epoch)}.blocked`;
@@ -976,7 +1058,7 @@ async function completionEvent(event, reviewArchive, home, checkMemory) {
   await logHookEvent(root, { hook: 'reviewGate', status, disposition: block ? (first ? 'denied' : 'retry-denied') : status === 'second-stop' ? 'unresolved' : status, retry, lines, sinceReview, hash: current.hash }, event);
   const feedback = block ? {} : await feedbackAtStop(staged);
   if (!block && !feedback.decision && !(await checkMemory()).decision) await persistTurn(root, state, event, { status, lines, sinceReview, hash: current.hash }, staged);
-  let review_blocked = false; try { review_blocked = !['reviewed', 'below-threshold', 'external-change'].includes(status) && (await readFile(blockPath, 'utf8')) === 'block'; } catch (error) { if (error.code !== 'ENOENT') throw error; }
+  let review_blocked = false; try { review_blocked = !['reviewed', 'below-threshold', 'external-change', 'waived', 'deferred'].includes(status) && (await readFile(blockPath, 'utf8')) === 'block'; } catch (error) { if (error.code !== 'ENOENT') throw error; }
   return { ...(block ? { decision: 'block', reason: [...reasons, ...(strict ? [`For an explicit override, run ${overrideCommand(event, state, 'stop')} with the real reason.`] : [])].join('\n') } : feedback), review_blocked }; }); }
 async function persistTurn(root, state, event, review, staged) {
   staged ??= currentDecision(await jsonFile(decisionPath(root, event.session_id, state.turn), null));
@@ -1031,7 +1113,7 @@ async function dispatch(event, { runCommand = run, now = Date.now, home, codexHo
     await logReads(event, { home });
     if (event.hook_event_name === 'Stop' && event.session_id && !event.stop_hook_active) await captureResources(event, { home, runCommand });
   }
-  if (review.hookSpecificOutput?.permissionDecision === 'deny') return review;
+  if (review.hookSpecificOutput?.permissionDecision === 'deny' || event.hook_event_name === 'PreToolUse' && review.hookSpecificOutput?.additionalContext) return review;
   const memorySync = await checkMemory();
   if (event.hook_event_name === 'Stop' && memorySync.decision) {
     return { ...memorySync, reason: [review.reason, memorySync.reason].filter(Boolean).join('\n\n') };
@@ -1120,7 +1202,47 @@ async function handleWithEvidence(event, options) {
     return {};
   }
 }
+async function deliveryCheck(session, phase) {
+  const root = await projectRoot('.'), state = currentState(await readTurnState(root, session));
+  const policy = await reviewPolicy(root);
+  if (!policy.enabled) return 0;
+  if (!state) throw new UsageError('Review check needs an active session.');
+  const startup = await jsonFile(turnStatePath(root, session) + '.startup-review.json', {});
+  return recordContext.run({ sessionId: session, turnId: state.turn }, async () => {
+    const current = await evaluateReview(root, state, policy, startup);
+    const targets = phase === 'pre-push'
+      ? readFileSync(0, 'utf8').trim().split(/\r?\n/).map(row => row.split(' ')[1]).filter(sha => sha && !/^0+$/.test(sha))
+      : [phase === 'pre-commit' ? ':index' : 'HEAD'];
+    for (const target of new Set(targets)) {
+      const review = { ...current };
+      if (phase !== 'verify' || review.status !== 'block') await checkPublishedCommit(root, state, policy, target, review);
+      await logHookEvent(root, { hook: 'deliveryReview', phase, target, ...review }, { session_id: session, turn_id: state.turn });
+      if (review.status === 'unresolved-target') throw new UsageError('The outgoing commit cannot be resolved for review.');
+      if (review.status === 'block') {
+        if (phase === 'pre-commit') {
+          console.error('Geppetto: independent review required before push. You can amend this commit after review. Only skip review if the maintainer explicitly authorizes this change.');
+          return 0;
+        }
+        console.error(reviewReason(session, state));
+        return 1;
+      }
+      if (phase === 'verify') console.log(JSON.stringify(review));
+    }
+    return 0;
+  });
+}
+
 export const main = async args => {
+  if (args.length === 2 && args[0] === '--git-review' && ['pre-commit', 'pre-push'].includes(args[1])) {
+    const session = process.env.GEPPETTO_SESSION_ID || process.env.CODEX_THREAD_ID;
+    if (!session) return 0;
+    try { return await deliveryCheck(session, args[1]); }
+    catch (error) {
+      if (args[1] === 'pre-push') throw error;
+      console.error('Geppetto: review status unavailable. Run --check-review before push.');
+      return 0;
+    }
+  }
   const nativeHarness = args.length === 2 && args[0] === '--harness' && ['codex', 'claude', 'antigravity'].includes(args[1]) ? args[1] : undefined;
   if (!args.length || nativeHarness) {
     let rawEvent;
@@ -1133,7 +1255,10 @@ export const main = async args => {
       return 0;
     }
   }
-  const opts = parseArgs(args, { flags: ['--current-turn', '--record-review'], values: ['--base', '--outcome', '--record-turn', '--session', '--turn', '--evidence', '--reason'] });
+  const opts = parseArgs(args, { flags: ['--current-turn', '--record-review', '--check-review'], values: ['--base', '--outcome', '--record-turn', '--session', '--turn', '--evidence', '--reason'] });
+  if (opts['--check-review'] && opts['--session'] && !opts._.length && Object.keys(opts).every(key => ['_', '--check-review', '--session'].includes(key))) {
+    return deliveryCheck(opts['--session'], 'verify');
+  }
   if (opts['--current-turn'] && opts['--session'] && Object.keys(opts).every(key => ['_', '--current-turn', '--session'].includes(key)) && !opts._.length) {
     const state = currentState(await readTurnState(await projectRoot('.'), opts['--session']));
     if (!state) throw new UsageError('No matching active session for the requirements screen.');
@@ -1144,7 +1269,7 @@ export const main = async args => {
     let value; try { value = JSON.parse(opts['--record-turn'] === '-' ? readFileSync(0, 'utf8') : opts['--record-turn']); } catch { throw new UsageError('Turn decision must be JSON.'); }
     console.log(JSON.stringify(await recordTurn(await projectRoot('.'), opts['--session'], opts['--turn'], value))); return 0;
   }
-  if (!opts['--record-review'] || !opts['--base'] || !opts['--outcome'] || opts._.length) throw new UsageError('Usage: hook.mjs --record-review --base <ref> --outcome <passed|findings|not-mine|pre-existing> --evidence <review-output-directory> or --reason <reason>');
+  if (!opts['--record-review'] || !opts['--base'] || !opts['--outcome'] || opts._.length) throw new UsageError('Usage: hook.mjs --record-review --base <ref> --outcome <passed|findings|waived|not-mine|pre-existing> --evidence <review-output-directory> or --reason <reason>');
   const review = await recordReview(await projectRoot('.'), opts['--base'], opts['--outcome'], {
     session: opts['--session'], turn: opts['--turn'], evidence: opts['--evidence'], reason: opts['--reason'], onFindings: console.error,
   });

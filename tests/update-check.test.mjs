@@ -102,6 +102,8 @@ test('startup chooses the running harness and flags missing Codex approval evide
     /Codex hook trust.*--target codex --user/);
   const day = Math.floor(Date.now() / 86_400_000);
   await writeFile(join(geppetto, 'update-status.json'), JSON.stringify({ epoch: day, version, sha: 'a'.repeat(40) }));
+  // A missing health record starts detached repair in the synthetic home.
+  await writeFile(join(geppetto, 'health.json'), JSON.stringify({ v: 1, writtenAt: new Date().toISOString(), checks: {} }));
   const event = { cwd: home, session_id: 'direct-hooks', hook_event_name: 'SessionStart' };
   const direct = invoke('hook.mjs', ['--harness', 'codex'], { cwd: home, home, input: JSON.stringify(event) });
   assert.equal(direct.status, 0, direct.stderr);

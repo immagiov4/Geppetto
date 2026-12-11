@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.38.0
+
+- With the Git hooks enabled, agents can commit and amend while a review runs. Git reminds them at commit time and checks outgoing revisions before a push. Clients that report tool calls also check pull requests. A maintainer can waive review for one exact change (#63, #64).
+- Install skills and a local plugin for OpenCode. The review runner can use OpenCode sessions as evidence (#69).
+- Projects with a standalone copy can opt in to weekly update pull requests. The installer prepares them in a separate checkout and waits for the project to install the update (#42).
+- Run Geppetto commands and hooks through Windows junctions and directory symlinks (#72).
+
 ## 0.37.2
 
 - `SessionStart` and resource-metrics capture no longer inject turn-recording instructions or create `.geppetto/hook-state/` in repositories that have not adopted Geppetto (missing `.geppetto/config.json`), matching the completion gate's adoption boundary (#73).
