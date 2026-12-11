@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.38.1
+
+- Weekly skill maintenance now sends Codex a sample of recent resource measurements and counts unread pages. Large project histories could previously exceed the input limit and leave the project without a weekly report.
+- Update the Geppetto plugins for Claude Code, Codex and Antigravity. If `install.mjs --check-update` reports untrusted Codex hooks, rerun the installer to approve them.
+
 ## 0.38.0
 
 - With the Git hooks enabled, agents can commit and amend while a review runs. Git reminds them at commit time and checks outgoing revisions before a push. Clients that report tool calls also check pull requests. A maintainer can waive review for one exact change (#63, #64).

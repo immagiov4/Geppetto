@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
 const fixtureHome = mkdtempSync(join(tmpdir(), 'geppetto-test-home-'));
-const removeHome = () => rmSync(fixtureHome, { recursive: true, force: true });
+const removeHome = () => rmSync(fixtureHome, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
 process.once('exit', removeHome);
 for (const signal of ['SIGINT', 'SIGTERM']) process.once(signal, () => { removeHome(); process.kill(process.pid, signal); });
 
