@@ -53,9 +53,13 @@ function toolResponse(event) {
 /** A delegated read matches only the review launched in this session. */
 export function matchesReviewRead(event, feedback) {
   const name = delegationTool(event);
-  if (name === 't3_thread_read') return Boolean(feedback?.childThreadId && event.tool_input?.threadId === feedback.childThreadId);
-  if (name !== 'task_status') return true;
   const result = toolResponse(event);
+  if (name === 'wait_agent') return !result.timed_out && !result.timedOut;
+  if (name === 't3_thread_read' || name === 't3_thread_wait') {
+    if (!feedback?.childThreadId || event.tool_input?.threadId !== feedback.childThreadId) return false;
+    return name === 't3_thread_read' || (result.status === 'completed' && !result.timedOut);
+  }
+  if (name !== 'task_status') return true;
   return Boolean(feedback?.taskId && event.tool_input?.taskId === feedback.taskId &&
     (result?.workState ? result.workState === 'result_available' : result?.status === 'completed') &&
     (!result.latestTerminalStatus || result.latestTerminalStatus === 'completed'));

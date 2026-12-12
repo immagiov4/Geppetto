@@ -174,6 +174,22 @@ test('native file writes gate, while shell reads and recording commands remain a
   for (const command of ['node hook.mjs --record-turn - --session session', 'echo "x > y"', 'rg "Set-Content" .', 'rg "writeFileSync" .', 'gh run view 42 2>&1']) assert.deepEqual(await send('PreToolUse', { tool_name: 'Bash', tool_input: { command } }), {});
 });
 
+test('roleless native delegation checks the turn without inferring a review from prose', async t => {
+  const { send, edit, record } = project(t);
+  await send('UserPromptSubmit');
+  const spawn = { tool_name: 'spawn_agent', tool_input: { task_name: 'review', message: 'Review and implement' } };
+  assert.ok(denied(await send('PreToolUse', spawn)));
+  assert.equal(record(decision).status, 0);
+  assert.match((await send('PreToolUse', spawn)).hookSpecificOutput.additionalContext, /run_review\.py/);
+  assert.deepEqual(await send('PostToolUse', spawn), {});
+  const wait = { tool_name: 'wait_agent', tool_response: { timed_out: true } };
+  assert.deepEqual(await send('PostToolUse', wait), {});
+  assert.deepEqual(await edit(), {});
+  const result = await send('PostToolUse', { ...wait, tool_response: { timed_out: false } });
+  assert.match(result.hookSpecificOutput.additionalContext, /Scope Checkpoint/);
+  assert.ok(denied(await send('PreToolUse', spawn)));
+});
+
 test('implementation delegation requests a decision once per epoch and accepts the recorded decision', async t => {
   const { cwd, send, record } = project(t);
   const delegate = (turn_id, tool_name, role) => send('PreToolUse', {
@@ -336,6 +352,23 @@ const launchReview = (id, fields = {}) => t3Tool('delegate_task', { role: 'revie
   tool_use_id: id, tool_response: { taskId: id, childThreadId: `child-${id}` }, ...fields,
 });
 const feedback = { applies: true, on: 'Review found a missing transition.', action: 'Confirmed the failed transition at its owner.' };
+
+test('only a completed tracked T3 wait rearms the review decision', async t => {
+  const { send, edit, record } = project(t);
+  await send('UserPromptSubmit');
+  assert.equal(record(decision).status, 0);
+  await send('PostToolUse', launchReview('one'));
+  assert.equal(record({ feedback: { applies: false } }).status, 0);
+  const wait = (threadId, status) => send('PostToolUse', {
+    tool_name: 'mcp__t3_code_direct__t3_thread_wait', tool_input: { threadId },
+    tool_response: { structuredContent: { threadId, status, timedOut: status === 'running' } },
+  });
+  assert.deepEqual(await wait('child-one', 'running'), {});
+  assert.deepEqual(await wait('other', 'completed'), {});
+  assert.deepEqual(await edit(), {});
+  assert.match((await wait('child-one', 'completed')).hookSpecificOutput.additionalContext, /Scope Checkpoint/);
+  assert.ok(denied(await edit()));
+});
 
 test('async delegated review survives a wakeup and asks once across edits and delegated follow-ups', async t => {
   const { cwd, send, edit, record } = project(t);

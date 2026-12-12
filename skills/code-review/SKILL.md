@@ -15,6 +15,8 @@ Inspect available programs and delegation interfaces, including Claude Code, Cod
 
 This procedure calls for independent reviewers in fresh contexts through the permitted delegation interface or runner. Use the task's authorized model and settings unless a separate reviewer selection was approved; a runner's default model is not a requirement to switch models. Preserve explicit prohibitions on delegation and distinguish them from a harness rule that permits delegation when a skill requests it.
 
+Check the [review gate](../geppetto-adopt/assets/templates/hooks/README.md#review-gate) before choosing a runtime. When `--record-review` requires evidence, only the bundled runner's output directory qualifies. If you cannot launch further reviewers, return your observations to the parent agent and flag the pending review so it can run the procedure.
+
 The bundled runner automates Codex and OpenCode invocations and requires Python 3.11 or newer. For another runtime, use its existing execution or delegation interface with the same isolated material and review stages.
 
 ## Constrained-session handoff

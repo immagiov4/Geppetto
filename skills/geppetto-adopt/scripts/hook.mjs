@@ -23,7 +23,7 @@ import { memorySettings } from './memory-config.mjs';
 import { memoryCatalog } from './memory-index.mjs';
 import { nativeMemoryEvent, handleMemoryEvent, memorySyncGate } from './memory-hook.mjs';
 import { placeholderReason } from './gate-sections.mjs';
-import { turnPolicy, decisionFields, toolCommand, nativeFileTool, implementationDelegate, modifyingTool, publicationTarget, reviewDispatch, reviewResult, commandArgs, userTurnDecision } from './turn-checks.mjs';
+import { turnPolicy, decisionFields, toolCommand, toolName, nativeFileTool, implementationDelegate, modifyingTool, publicationTarget, reviewDispatch, reviewResult, commandArgs, userTurnDecision } from './turn-checks.mjs';
 import { beginReviewFeedback, checkpointHint, checkpoints, confirmReviewFeedback, feedbackReminder, logReviewFeedback, matchesReviewRead, pendingReviewFeedback, readReviewFeedback, receiveReviewFeedback, requestReviewFeedback, resetReviewFeedback, resolveReviewFeedback, reviewToolFailed } from './review-feedback.mjs';
 import { isAntigravityEvent, normalizeAntigravityEvent, handleAntigravityEvent } from './antigravity.mjs';
 function sectionFeedback(body, cwd, runCommand) {
@@ -519,7 +519,7 @@ async function editingEvent(root, state, statePath, event, policy) {
     const needed = !staged || state.epoch === 'initial' || state.epoch === state.userEpoch ? policy.checks : policy.checks.filter(check => check.id === 'feedback');
     await logHookEvent(root, { hook: 'turnGate', status: 'block', disposition: 'denied', retry: !first,
       checks: needed.map(check => check.id), ...operation, ...(credentialsBlocked && { reason: 'credentials' }) }, event);
-    return { hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: `${credentialsBlocked ? 'Semantic screening is blocked by OpenRouter credentials. Fix the key or ask the user to authorize skipping. ' : ''}${foundationReminder} Before ${delegated ? 'delegating implementation' : 'editing'}, record ${needed.map(check => check.id).join(', ')} with ${recordCommand(event.session_id, state.turn)} from the project root. ${needed.map(turnCheckPrompt).join(' ')} ${repeatBlock ? `To record an explicit override, run ${overrideCommand(event, state, 'edit')} with the real reason. ` : ''}Use the SessionStart schema or Turn record in "${fileURLToPath(new URL('../assets/templates/hooks/README.md', import.meta.url))}".` } };   }
+    return { hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: `${credentialsBlocked ? 'Semantic screening is blocked by OpenRouter credentials. Fix the key or ask the user to authorize skipping. ' : ''}${foundationReminder} Before ${delegated ? 'delegating work' : 'editing'}, record ${needed.map(check => check.id).join(', ')} with ${recordCommand(event.session_id, state.turn)} from the project root. ${needed.map(turnCheckPrompt).join(' ')} ${repeatBlock ? `To record an explicit override, run ${overrideCommand(event, state, 'edit')} with the real reason. ` : ''}Use the SessionStart schema or Turn record in "${fileURLToPath(new URL('../assets/templates/hooks/README.md', import.meta.url))}".` } };   }
   if (policy.checks.length) {
     const disposition = override ? 'override' : needsDecision ? 'unchecked' : 'decision';
     await logHookEvent(root, { hook: 'turnGate', status: 'allow', disposition, ...operation }, event);
@@ -1020,8 +1020,8 @@ async function completionEvent(event, reviewArchive, home, checkMemory) {
   if (['PreToolUse', 'PostToolUse'].includes(kind)) {
     const result = await editingEvent(root, state, statePath, event, decisionsPolicy);
     if (kind !== 'PreToolUse' || !policy.enabled || result.hookSpecificOutput?.permissionDecision === 'deny') return result;
-    if (reviewDispatch(event)) return { hookSpecificOutput: { hookEventName: kind,
-      additionalContext: 'A delegate report alone is advisory. For a recordable review, have the delegate run run_review.py and return the evidence directory.' } };
+    if (reviewDispatch(event) || toolName(event) === 'spawn_agent') return { hookSpecificOutput: { hookEventName: kind,
+      additionalContext: 'For review, run run_review.py here or have an authorized delegate run it and return the evidence directory. A report alone is advisory.' } };
     const target = publicationTarget(event);
     if (target === undefined) return result;
     const review = await evaluateReview(root, state, policy, startup);

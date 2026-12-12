@@ -1,3 +1,5 @@
+// Direct node --test runs need the same isolation as npm test.
+import './setup.mjs';
 import { mkdtempSync, mkdirSync, writeFileSync, rmSync, readFileSync, realpathSync } from 'node:fs';
 import { rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
