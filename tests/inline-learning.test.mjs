@@ -133,6 +133,32 @@ function commitMemoryLesson(memory, path) {
   assert.equal(commit.status, 0, commit.stderr);
 }
 
+test('Codex can verify a change to its personal instructions without admitting other external files', async t => {
+  const home = fixture(t);
+  const path = resolve(home, 'AGENTS.md');
+  put(home, 'AGENTS.md', 'Personal rule.\n');
+  put(home, 'other.md', 'Unrelated.\n');
+  const previous = process.env.CODEX_HOME;
+  process.env.CODEX_HOME = home;
+  t.after(() => { process.env.CODEX_HOME = previous; });
+  const { cwd, send } = await setup(t);
+  const save = path => invoke('hook.mjs', ['--record-turn', JSON.stringify({
+    learning: { outcome: 'lesson', path, reason: 'The personal rule applies across projects.' },
+  }), '--session', 'same', '--turn', 'turn'], { cwd, env: { CODEX_HOME: home } });
+  assert.equal(save(resolve(home, 'other.md')).status, 2);
+  const result = save(path);
+  assert.equal(result.status, 0, result.stderr);
+  assert.match((await send('Stop')).reason, /did not change/);
+  rmSync(path);
+  assert.match((await send('Stop')).reason, /could not be verified/);
+  put(home, 'AGENTS.md', 'Personal rule.\nCheck the saved file.\n');
+  assert.notEqual((await send('Stop')).decision, 'block');
+  const events = get(cwd, projectDataPath(cwd, 'hook-events.jsonl'));
+  assert.match(events, /"hook":"learningOutcome"/);
+  assert.match(events, /\$CODEX_HOME\/AGENTS\.md/);
+  assert.doesNotMatch(events, /Personal rule/);
+});
+
 test('a configured memory bucket can own a lesson and unchanged external owners still need evidence', async t => {
   const { cwd, record } = await setup(t);
   const memory = fixture(t);
