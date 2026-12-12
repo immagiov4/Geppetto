@@ -1,3 +1,4 @@
+import './setup.mjs';
 import { test } from 'node:test';
 import { readFileSync } from 'node:fs';
 import { strict as assert } from 'node:assert';

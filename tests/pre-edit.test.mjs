@@ -174,10 +174,12 @@ test('native file writes gate, while shell reads and recording commands remain a
   for (const command of ['node hook.mjs --record-turn - --session session', 'echo "x > y"', 'rg "Set-Content" .', 'rg "writeFileSync" .', 'gh run view 42 2>&1']) assert.deepEqual(await send('PreToolUse', { tool_name: 'Bash', tool_input: { command } }), {});
 });
 
-test('roleless native delegation checks the turn without inferring a review from prose', async t => {
+for (const [task_name, message] of [['review', 'Review and implement'], ['count', 'Count the files']])
+test(`roleless native delegation uses the same turn and feedback checks for "${message}"`, async t => {
   const { cwd, send, edit, record } = project(t);
   await send('UserPromptSubmit');
-  const spawn = { tool_name: 'spawn_agent', tool_use_id: 'native', tool_input: { task_name: 'review', message: 'Review and implement' } };
+  const spawn = { tool_name: 'spawn_agent', tool_use_id: 'native', tool_input: { task_name, message } };
+  assert.equal(reviewResult(spawn, turnPolicy({})), false);
   assert.ok(denied(await send('PreToolUse', spawn)));
   assert.equal(record(decision).status, 0);
   assert.match((await send('PreToolUse', spawn)).hookSpecificOutput.additionalContext, /run_review\.py/);
