@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.38.2
+
+- Codex can verify a change to your personal `AGENTS.md` without copying the rule into a project.
+- Codex now checks the turn decision before a native agent starts. T3 launches and waits appear in delegation metrics, and a completed wait for the review thread prompts the agent to assess the findings.
+- The review instructions explain when to return the runner's output directory. Tests now keep their signals out of the surrounding Git project.
+- Update the Geppetto plugins for Claude Code, Codex and Antigravity. If `install.mjs --check-update` reports untrusted Codex hooks, rerun the installer to approve them.
+
 ## 0.38.1
 
 - Weekly skill maintenance now sends Codex a sample of recent resource measurements and counts unread pages. Large project histories could previously exceed the input limit and leave the project without a weekly report.

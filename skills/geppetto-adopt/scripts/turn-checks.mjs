@@ -1,11 +1,13 @@
 import { UsageError } from './common.mjs';
 import { readFileSync } from 'node:fs';
 export const defaultTurnChecks = JSON.parse(readFileSync(new URL('./turn-checks.json', import.meta.url), 'utf8'));
+const delegatedResults = '^(wait_agent|Task|Agent|task_result|invoke_subagent|task_status|t3_thread_read|t3_thread_wait)$';
 const legacyRearmTools = new Map([
   ['^(Bash|exec_command|shell_command|shell)$', '^(Bash|PowerShell|exec_command|shell_command|shell|run_command)$'],
   ['^(Bash|exec_command|shell_command|shell|run_command)$', '^(Bash|PowerShell|exec_command|shell_command|shell|run_command)$'],
-  ['^(wait_agent|Task|Agent|task_result)$', '^(wait_agent|Task|Agent|task_result|invoke_subagent|task_status|t3_thread_read)$'],
-  ['^(wait_agent|Task|Agent|task_result|invoke_subagent)$', '^(wait_agent|Task|Agent|task_result|invoke_subagent|task_status|t3_thread_read)$'],
+  ['^(wait_agent|Task|Agent|task_result)$', delegatedResults],
+  ['^(wait_agent|Task|Agent|task_result|invoke_subagent)$', delegatedResults],
+  ['^(wait_agent|Task|Agent|task_result|invoke_subagent|task_status|t3_thread_read)$', delegatedResults],
 ]);
 const upgradeRearm = rules => Array.isArray(rules)
   ? rules.map(rule => rule && typeof rule.tool === 'string' && legacyRearmTools.has(rule.tool)
@@ -40,9 +42,9 @@ const nativeFileWriter = /^(write|edit|multiedit|apply_patch|(?:mcp__\w+__)?(?:w
 const shellTool = /^(bash|powershell|exec_command|shell_command|shell|run_command)$/i;
 const fileCommands = /^(?:set-content|add-content|clear-content|out-file|new-item|remove-item|move-item|copy-item|rename-item|rm|rmdir|mkdir|mv|cp|touch|tee|truncate|del|erase|ren)$/i;
 export const nativeFileTool = event => nativeFileWriter.test(toolName(event));
-// T3 validates role names. Research, design, test and review can start without an implementation decision.
-export const implementationDelegate = event => delegationTool(event) === 'delegate_task' &&
-  [undefined, 'general', 'implementation'].includes(event.tool_input?.role);
+// Native agents have no structured role. Apply the same turn check as an untyped T3 task.
+export const implementationDelegate = event => toolName(event) === 'spawn_agent' ||
+  (delegationTool(event) === 'delegate_task' && [undefined, 'general', 'implementation'].includes(event.tool_input?.role));
 export const modifyingTool = event => nativeFileTool(event) || implementationDelegate(event) ||
   (shellTool.test(toolName(event)) && commandSegments(toolCommand(event)).some(writesFromShell));
 const words = command => (command.match(/(?:[^\s"']+|"(?:\\.|[^"\\])*"|'[^']*')+/g) ?? []).map(word => word.replace(/"((?:\\.|[^"\\])*)"|'([^']*)'/g, (_, double, single) => double === undefined ? single : double.replace(/\\(["\\])/g, '$1')));
@@ -120,7 +122,8 @@ export const reviewResult = (event, policy) => reviewDispatch(event) || commandS
   if (words(command).some(token => ['--help', '-h'].includes(token))) return false;
   return policy.rearmOn.some(rule => {
     const name = delegationTool(event);
-    if (!new RegExp(rule.tool).test(['task_status', 't3_thread_read'].includes(name) ? name : toolName(event))) return false;
+    const pattern = new RegExp(rule.tool);
+    if (!pattern.test(toolName(event)) && !(['task_status', 't3_thread_read', 't3_thread_wait'].includes(name) && pattern.test(name))) return false;
     if (!rule.gh && !rule.script) return !rule.command || new RegExp(rule.command).test(command);
     if (rule.script) return /^(python(?:3)?|py)$/.test(executable) && !flags.has('-c') && !flags.has('-m') && new RegExp(rule.script).test(positional[0] ?? '');
     const subcommand = rule.gh.split(' ');

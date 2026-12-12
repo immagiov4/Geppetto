@@ -9,6 +9,22 @@ test('Unix worktree discovery rejects ambiguous paths when Git lacks -z', { skip
   assert.throws(() => worktreePaths('/repo', legacyGit), /worktree list --porcelain -z/);
 });
 
+test('namespaced T3 launches and waits record delegate time without task text', async t => {
+  const cwd = fixture(t);
+  put(cwd, '.geppetto/config.json', { hooks: { learnNudge: { enabled: false } } });
+  for (const key of ['delegate_task', 't3_thread_wait', 'task_status']) {
+    const event = { cwd, session_id: 'session', turn_id: 'turn', tool_use_id: key,
+      tool_name: 'mcp__t3_code_direct__' + key, tool_input: { task: 'private brief' } };
+    await handleEvent({ ...event, hook_event_name: 'PreToolUse' }, { home: cwd, now: () => 10 });
+    await handleEvent({ ...event, hook_event_name: 'PostToolUse' }, { home: cwd, now: () => 35 });
+  }
+  const rows = await projectRecords(cwd, 'metrics');
+  assert.deepEqual(rows.map(row => [row.kind, row.key, row.durationMs]), [
+    ['delegate', 'delegate_task', 25], ['delegate', 't3_thread_wait', 25], ['delegate', 'task_status', 25],
+  ]);
+  assert.doesNotMatch(JSON.stringify(rows), /private brief/);
+});
+
 test('native hook pairs completed calls once and drops command arguments', async t => {
   const cwd = fixture(t);
   put(cwd, '.geppetto/config.json', { hooks: { learnNudge: { enabled: false } } });

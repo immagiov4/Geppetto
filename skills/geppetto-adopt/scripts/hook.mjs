@@ -23,7 +23,7 @@ import { memorySettings } from './memory-config.mjs';
 import { memoryCatalog } from './memory-index.mjs';
 import { nativeMemoryEvent, handleMemoryEvent, memorySyncGate } from './memory-hook.mjs';
 import { placeholderReason } from './gate-sections.mjs';
-import { turnPolicy, decisionFields, toolCommand, nativeFileTool, implementationDelegate, modifyingTool, publicationTarget, reviewDispatch, reviewResult, commandArgs, userTurnDecision } from './turn-checks.mjs';
+import { turnPolicy, decisionFields, toolCommand, toolName, nativeFileTool, implementationDelegate, modifyingTool, publicationTarget, reviewDispatch, reviewResult, commandArgs, userTurnDecision } from './turn-checks.mjs';
 import { beginReviewFeedback, checkpointHint, checkpoints, confirmReviewFeedback, feedbackReminder, logReviewFeedback, matchesReviewRead, pendingReviewFeedback, readReviewFeedback, receiveReviewFeedback, requestReviewFeedback, resetReviewFeedback, resolveReviewFeedback, reviewToolFailed } from './review-feedback.mjs';
 import { isAntigravityEvent, normalizeAntigravityEvent, handleAntigravityEvent } from './antigravity.mjs';
 function sectionFeedback(body, cwd, runCommand) {
@@ -59,21 +59,38 @@ async function learningFiles(root) {
   }
   return files;
 }
-async function learningBaselines(root, home, gitProject = true) {
+async function personalInstructions() {
+  const path = resolve(nativeReviewHome(), 'AGENTS.md');
+  try {
+    await rejectSymlinks(path);
+    if ((await lstat(path)).isFile()) return { path, hash: digest(await readFile(path, { signal: commandSignal() })) };
+  } catch (error) {
+    if (error.code === 'ENOENT') return { path, hash: null };
+    if (!error.message?.endsWith('Reconcile symbolic link before writing')) console.error('Geppetto personal instructions unavailable:', error.code);
+  }
+  return null;
+}
+async function learningBaselines(root, home, gitProject, harness) {
   const memoryRoot = (await memorySettings(root, home))?.localPath;
   return {
+    codexInstructions: harness === 'codex' ? await personalInstructions() : null,
     learningFiles: gitProject ? await learningFiles(root) : null,
     memoryRoot,
     memoryLearningFiles: memoryRoot && run('git', ['rev-parse', '--is-inside-work-tree'], { cwd: memoryRoot }).status === 0
       ? await learningFiles(memoryRoot) : null,
   };
 }
-async function learningOwner(root, path, home) {
+async function learningOwner(root, path, state, home) {
   const absolute = resolve(root, path);
   const memory = await memorySettings(root, home);
   const owner = memory?.localPath && contained(memory.localPath, absolute) ? memory.localPath :
     contained(root, absolute) ? root : null;
-  if (!owner || !contained(owner, absolute)) throw new UsageError('Use a project owner or a file in the configured memory repository.');
+  const personal = state.codexInstructions?.path;
+  if (!owner && personal && !relative(personal, absolute) && !relative(personal, resolve(nativeReviewHome(), 'AGENTS.md'))) {
+    await rejectSymlinks(personal);
+    return { absolute: personal, personal: true };
+  }
+  if (!owner || !contained(owner, absolute)) throw new UsageError('Use a project owner, a permitted memory file or the active Codex personal AGENTS.md.');
   const name = relative(owner, absolute).replaceAll('\\', '/');
   if (!name || name.split('/').some(part => part.toLowerCase() === '.git')) throw new UsageError('Learning owner must be a file outside Git metadata.');
   await rejectSymlinks(absolute);
@@ -96,7 +113,7 @@ const episodeLearning = (state, staged) => (staged?.userEpoch === state.userEpoc
   staged?.pendingMessage === state.pendingMessage ? staged?.learningOutcome : undefined) ??
   (state.learningPendingMessage === state.pendingMessage ? state.learningOutcome : undefined);
 
-async function validateLearning(root, existingOutcome, learning, bindSignal = false) {
+async function validateLearning(root, existingOutcome, learning, state) {
   if (!learning || typeof learning !== 'object' || Array.isArray(learning)) throw new UsageError('learning must be an object.');
   const unknown = Object.keys(learning).find(key => !learningFields.includes(key));
   if (unknown !== undefined) throw new UsageError(`Unknown learning.${unknown} field. Accepted fields: ${learningFields.join(', ')}.`);
@@ -108,9 +125,9 @@ async function validateLearning(root, existingOutcome, learning, bindSignal = fa
       (typeof learning.path !== 'string' || !learning.path.trim())) throw new UsageError('learning.path needs its owner path.');
   if (['lesson', 'covered'].includes(learning.outcome)) {
     try {
-      const { absolute, owner, name } = await learningOwner(root, learning.path);
+      const { absolute, owner, name, personal } = await learningOwner(root, learning.path, state);
       if (!(await lstat(absolute)).isFile()) throw new UsageError('The owner must be a file.');
-      learning = { ...learning, path: owner === root ? name : absolute.replaceAll('\\', '/') };
+      learning = { ...learning, path: personal ? absolute : owner === root ? name : absolute.replaceAll('\\', '/') };
     } catch (error) {
       if (['ENOENT', 'ENOTDIR'].includes(error.code)) throw new UsageError('learning.path must name an existing file.');
       if (error.message?.endsWith('Reconcile symbolic link before writing')) throw new UsageError('learning.path must avoid symbolic links and junctions.');
@@ -124,7 +141,7 @@ async function validateLearning(root, existingOutcome, learning, bindSignal = fa
     if (!isDeepStrictEqual(recorded, learning)) throw new UsageError('learning already has an outcome for this user message.');
     return existingOutcome;
   }
-  if (bindSignal && learning.key && learning.outcome !== 'blocked') {
+  if (state.harness === 'hermes' && learning.key && learning.outcome !== 'blocked') {
     let signalId = null;
     try { signalId = (await signalArchive(root)).find(row => row.key === learning.key && row.status === 'open')?.id ?? null; }
     catch (error) { console.error('Geppetto learning signal diagnostic:', redact(error.message)); }
@@ -135,6 +152,7 @@ async function validateLearning(root, existingOutcome, learning, bindSignal = fa
 async function finishLearning(root, state, statePath, event, learning, staged) {
   if (!learning) return;
   const { signalId, ...outcome } = learning;
+  if (outcome.path && resolve(root, outcome.path) === state.codexInstructions?.path) outcome.path = '$CODEX_HOME/AGENTS.md';
   const ts = new Date().toISOString();
   if (learning.outcome === 'blocked') {
     const decision = userTurnDecision({ decisions: staged?.decisions.slice(staged.userDecisionIndex ?? 0) }), source = decision?.frustration?.applies || decision?.feedback?.applies ? 'user' : 'agent';
@@ -144,7 +162,7 @@ async function finishLearning(root, state, statePath, event, learning, staged) {
   else if (learning.key) {
     const signal = (await signalArchive(root)).find(row => row.key === learning.key); if (!signal || signal.status !== 'open') throw new UsageError('Learning key must name an open signal.');
     if (signalId !== undefined && signalId !== signal.id) throw new UsageError('Learning key no longer identifies the signal recorded in this turn.');
-    await resolveSignals(root, [learning.key], { reference: `${event.session_id}:${state.turn}`, reason: learning.reason, paths: learning.path ? [learning.path] : [], through: { [learning.key]: signal.id } });
+    await resolveSignals(root, [learning.key], { reference: `${event.session_id}:${state.turn}`, reason: learning.reason, paths: outcome.path ? [outcome.path] : [], through: { [learning.key]: signal.id } });
   }
   state.learningRecorded = true; await atomicJson(statePath, state);
   await logHookEvent(root, { hook: 'learningOutcome', ...redactValue(outcome), userEpoch: state.userEpoch ?? 'initial', ts, modelCalls: 0 }, event);
@@ -157,8 +175,12 @@ async function learningGate(root, state, statePath, event, staged, home) {
   const outcome = currentAssessment?.learningOutcome ?? state.learningOutcome;
   const frustration = currentAssessment?.decisions.slice(currentAssessment.userDecisionIndex ?? 0).some(row => row.decision.frustration?.applies);
   let reason = frustration && !outcome ? 'Frustration needs a learning outcome in this turn.' : '';
-  if (outcome?.outcome === 'lesson') {
-    const { absolute, owner, name } = await learningOwner(root, outcome.path, home);
+  if (outcome?.outcome === 'lesson' && resolve(root, outcome.path) === state.codexInstructions?.path) {
+    const current = await personalInstructions();
+    if (!current?.hash || relative(current.path, state.codexInstructions.path) || current.hash === state.codexInstructions.hash)
+      reason = 'The personal lesson owner did not change or could not be verified in this user turn.';
+  } else if (outcome?.outcome === 'lesson') {
+    const { absolute, owner, name } = await learningOwner(root, outcome.path, state, home);
     const baseline = owner === root ? state.learningFiles : owner === state.memoryRoot ? state.memoryLearningFiles : null;
     if (!baseline || digest(await readFile(absolute)) === baseline[name]) reason = 'The lesson owner did not change in this user turn.';
     else if (!(name in baseline) && run('git', ['check-ignore', '-q', '--', name], { cwd: owner }).status === 0) reason = 'The lesson owner is ignored by Git; write the lesson in a shared file.';
@@ -176,7 +198,7 @@ async function learningGate(root, state, statePath, event, staged, home) {
   const first = (strict || !event.stop_hook_active) && await claimFile(marker);
   const block = strict || first;
   await logHookEvent(root, { hook: 'learningGate', status: block ? 'block' : 'second-stop', disposition: block ? (first ? 'denied' : 'retry-denied') : 'unresolved', retry, reason, modelCalls: 0 }, event);
-  return block ? { decision: 'block', reason: `${reason} Edit the project instruction or configured memory owner, then record ${recordCommand(event.session_id, state.turn)} with {"learning":{"outcome":"lesson|covered|one-off|blocked","path":"<owner>","reason":"<why>","key":"<signal-key when blocked or closing a signal>"}}. A lesson names a file changed now; covered names an existing rule; one-off explains why it cannot recur; blocked names the inaccessible owner and requires a key.${strict ? ` For an explicit override, run ${overrideCommand(event, state, 'stop')} with the real reason.` : ''}` } : {};
+  return block ? { decision: 'block', reason: `${reason} Update the responsible instruction or memory file, then record ${recordCommand(event.session_id, state.turn)} with {"learning":{"outcome":"lesson|covered|one-off|blocked","path":"<owner>","reason":"<why>","key":"<signal-key when blocked or closing a signal>"}}. A lesson names a file changed now; covered names an existing rule; one-off explains why it cannot recur; blocked names the inaccessible owner and requires a key.${strict ? ` For an explicit override, run ${overrideCommand(event, state, 'stop')} with the real reason.` : ''}` } : {};
 }
 async function sessionStart(event, options) {
   let memory = await handleMemoryEvent(event, options); if (!event.session_id) return memory; const root = await projectRoot(event.cwd ?? '.');
@@ -283,7 +305,7 @@ export async function recordTurn(root, session, turn, input) {
   }
   const { checks } = turnPolicy(await jsonFile(resolve(root, '.geppetto/config.json'), {}));
   const path = decisionPath(root, session, turn), previous = currentDecision(await jsonFile(path, null));
-  const outcome = hasLearning ? await validateLearning(root, episodeLearning(state, previous), learning, state.harness === 'hermes') : undefined;
+  const outcome = hasLearning ? await validateLearning(root, episodeLearning(state, previous), learning, state) : undefined;
   if (hasLearning && Object.keys(value).length === 0) {
     const statePath = turnStatePath(root, session, state.turn === (await readTurnState(root, session))?.turn ? undefined : turn);
     state.learningOutcome = outcome;
@@ -519,7 +541,7 @@ async function editingEvent(root, state, statePath, event, policy) {
     const needed = !staged || state.epoch === 'initial' || state.epoch === state.userEpoch ? policy.checks : policy.checks.filter(check => check.id === 'feedback');
     await logHookEvent(root, { hook: 'turnGate', status: 'block', disposition: 'denied', retry: !first,
       checks: needed.map(check => check.id), ...operation, ...(credentialsBlocked && { reason: 'credentials' }) }, event);
-    return { hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: `${credentialsBlocked ? 'Semantic screening is blocked by OpenRouter credentials. Fix the key or ask the user to authorize skipping. ' : ''}${foundationReminder} Before ${delegated ? 'delegating implementation' : 'editing'}, record ${needed.map(check => check.id).join(', ')} with ${recordCommand(event.session_id, state.turn)} from the project root. ${needed.map(turnCheckPrompt).join(' ')} ${repeatBlock ? `To record an explicit override, run ${overrideCommand(event, state, 'edit')} with the real reason. ` : ''}Use the SessionStart schema or Turn record in "${fileURLToPath(new URL('../assets/templates/hooks/README.md', import.meta.url))}".` } };   }
+    return { hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: `${credentialsBlocked ? 'Semantic screening is blocked by OpenRouter credentials. Fix the key or ask the user to authorize skipping. ' : ''}${foundationReminder} Before ${delegated ? 'delegating work' : 'editing'}, record ${needed.map(check => check.id).join(', ')} with ${recordCommand(event.session_id, state.turn)} from the project root. ${needed.map(turnCheckPrompt).join(' ')} ${repeatBlock ? `To record an explicit override, run ${overrideCommand(event, state, 'edit')} with the real reason. ` : ''}Use the SessionStart schema or Turn record in "${fileURLToPath(new URL('../assets/templates/hooks/README.md', import.meta.url))}".` } };   }
   if (policy.checks.length) {
     const disposition = override ? 'override' : needsDecision ? 'unchecked' : 'decision';
     await logHookEvent(root, { hook: 'turnGate', status: 'allow', disposition, ...operation }, event);
@@ -933,7 +955,7 @@ async function completionEvent(event, reviewArchive, home, checkMemory) {
       ...(sameScope ? { snapshot: state.snapshot, spans: state.spans, attributed: state.attributed }
         : await reviewSnapshot(root, base, policy, watched)),
     };
-    state = { harness: event.harness, turnStartedAt, reviewArchive, transcript_path: event.transcript_path ? resolve(event.cwd ?? root, event.transcript_path) : state?.transcript_path, turn: event.turn_id ?? randomUUID(), previousTurnId: state?.turn ?? null, epoch: prior?.epoch ?? 'initial', userEpoch: prior?.userEpoch, userDecisionIndex: prior?.userDecisionIndex ?? 0, initialMessagePending: !prior, promptCursor: state?.promptCursor, base, ...await learningBaselines(root, home, gitProject), ...review };
+    state = { harness: event.harness, turnStartedAt, reviewArchive, transcript_path: event.transcript_path ? resolve(event.cwd ?? root, event.transcript_path) : state?.transcript_path, turn: event.turn_id ?? randomUUID(), previousTurnId: state?.turn ?? null, epoch: prior?.epoch ?? 'initial', userEpoch: prior?.userEpoch, userDecisionIndex: prior?.userDecisionIndex ?? 0, initialMessagePending: !prior, promptCursor: state?.promptCursor, base, ...await learningBaselines(root, home, gitProject, event.harness), ...review };
     await atomicJson(statePath, state);
   }
   const context = recordContext.getStore();
@@ -970,7 +992,8 @@ async function completionEvent(event, reviewArchive, home, checkMemory) {
         state.userEpoch = `user-${checkpoint.userMessage}`; state.epoch = state.userEpoch; if (context) context.epoch = state.epoch;
         if (!completedPendingRow || state.learningPendingMessage !== checkpoint.userPosition) delete state.learningOutcome;
         delete state.learningPendingMessage; delete state.learningRecorded;
-        Object.assign(state, await learningBaselines(root, home));
+        Object.assign(state, await learningBaselines(root, home, gitProject, event.harness));
+        if (completedPendingRow && state.pendingInstructions !== undefined) state.codexInstructions = state.pendingInstructions;
         state.userDecisionIndex = prior?.userEpoch === state.userEpoch ? prior.userDecisionIndex : prior?.decisions.length ?? 0;
         if (prior && completedPendingRow && prior.pendingMessage === checkpoint.userPosition) {
           const last = prior.decisions.at(-1);
@@ -986,6 +1009,8 @@ async function completionEvent(event, reviewArchive, home, checkMemory) {
       if (feedbackChanged || JSON.stringify(checkpoint.cursor) !== JSON.stringify(state.promptCursor) || state.messageError ||
           state.pendingMessage !== pendingMessage || state.notificationWake !== notificationWake) {
         state.promptCursor = checkpoint.cursor; delete state.messageError;
+        if (pendingMessage === undefined) delete state.pendingInstructions;
+        else if (event.harness === 'codex' && state.pendingMessage !== pendingMessage) state.pendingInstructions = await personalInstructions();
         state.pendingMessage = pendingMessage; state.notificationWake = notificationWake;
         await atomicJson(statePath, state);
       }
@@ -1020,8 +1045,8 @@ async function completionEvent(event, reviewArchive, home, checkMemory) {
   if (['PreToolUse', 'PostToolUse'].includes(kind)) {
     const result = await editingEvent(root, state, statePath, event, decisionsPolicy);
     if (kind !== 'PreToolUse' || !policy.enabled || result.hookSpecificOutput?.permissionDecision === 'deny') return result;
-    if (reviewDispatch(event)) return { hookSpecificOutput: { hookEventName: kind,
-      additionalContext: 'A delegate report alone is advisory. For a recordable review, have the delegate run run_review.py and return the evidence directory.' } };
+    if (reviewDispatch(event) || toolName(event) === 'spawn_agent') return { hookSpecificOutput: { hookEventName: kind,
+      additionalContext: 'For review, run run_review.py here or have an authorized delegate run it and return the evidence directory. A report alone is advisory.' } };
     const target = publicationTarget(event);
     if (target === undefined) return result;
     const review = await evaluateReview(root, state, policy, startup);
@@ -1113,12 +1138,13 @@ async function dispatch(event, { runCommand = run, now = Date.now, home, codexHo
     await logReads(event, { home });
     if (event.hook_event_name === 'Stop' && event.session_id && !event.stop_hook_active) await captureResources(event, { home, runCommand });
   }
-  if (review.hookSpecificOutput?.permissionDecision === 'deny' || event.hook_event_name === 'PreToolUse' && review.hookSpecificOutput?.additionalContext) return review;
+  if (review.hookSpecificOutput?.permissionDecision === 'deny') return review;
   const memorySync = await checkMemory();
   if (event.hook_event_name === 'Stop' && memorySync.decision) {
     return { ...memorySync, reason: [review.reason, memorySync.reason].filter(Boolean).join('\n\n') };
   }
   const learning = review.decision === 'block' ? {} : await learningEvent({ ...event, review_blocked }, now, { runCommand });
+  if (event.hook_event_name === 'PreToolUse' && review.hookSpecificOutput?.additionalContext) return review;
   const native = await nativeMemoryEvent(event, { home });
   if (event.hook_event_name === 'UserPromptSubmit') return {};
   if (event.hook_event_name === 'PostToolUse') {

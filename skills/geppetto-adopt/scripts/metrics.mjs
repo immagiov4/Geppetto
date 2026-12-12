@@ -5,7 +5,7 @@ import { unlink } from 'node:fs/promises';
 import { appendRecord, claimFile, recordContext } from './common.mjs';
 import { logHookEvent } from './hook-events.mjs';
 import { redactValue } from './signal.mjs';
-import { commandArgs, commandSegments, toolCommand, toolName } from './turn-checks.mjs';
+import { commandArgs, commandSegments, delegationTool, toolCommand, toolName } from './turn-checks.mjs';
 
 const minimumCommandMs = 5000;
 const defaultSuite = /(?:^|[ :_-])(?:tests?|pytest|unittest|vitest|jest|check|lint|build|typecheck)(?:$|[ :_.-])/i;
@@ -20,7 +20,8 @@ export function metricOperation(event, config) {
   const tool = toolName(event);
   const prAction = structuredPrAction(event);
   if (prAction) return { kind: 'command', key: 'github pr ' + prAction, always: true };
-  if (/^(?:Agent|Task|spawn_agent|delegate_task|wait_agent|task_result|t3_thread_wait|invoke_subagent)$/i.test(tool)) return { kind: 'delegate', key: tool.toLowerCase() };
+  const delegate = delegationTool(event);
+  if (/^(?:Agent|Task|spawn_agent|delegate_task|wait_agent|task_result|task_status|t3_thread_wait|invoke_subagent)$/i.test(delegate)) return { kind: 'delegate', key: delegate.toLowerCase() };
   if (!/^(?:Bash|PowerShell|shell|exec_command|run_command)$/i.test(tool) || event.tool_input?.run_in_background || event.tool_input?.IsDaemon) return;
   const command = toolCommand(event);
   if (typeof command !== 'string' || !command.trim()) return;

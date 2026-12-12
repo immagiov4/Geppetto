@@ -1,6 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { resolve } from 'node:path';
+import { spawnSync } from 'node:child_process';
 import { symlink } from 'node:fs/promises';
 import { fixture, put, git, reviewFixture } from './helpers.mjs';
 import { appendRecord } from '../skills/geppetto-adopt/scripts/common.mjs';
@@ -19,6 +20,24 @@ function repositories(t) {
   check(root, ['worktree', 'add', '-q', '-b', 'other', other]);
   return { root, other, check };
 }
+
+test('fixtures inside an enclosing checkout cannot read or append its signals', async t => {
+  const { root } = repositories(t);
+  await appendRecord(root, 'signals', { key: 'parent', session: 'real', status: 'open' });
+  const result = spawnSync(process.execPath, ['--import', './tests/setup.mjs', '--input-type=module', '-e', `
+    import { mkdtempSync } from 'node:fs';
+    import { tmpdir } from 'node:os';
+    import { join } from 'node:path';
+    import { appendRecord } from './skills/geppetto-adopt/scripts/common.mjs';
+    import { signalArchive } from './skills/geppetto-adopt/scripts/signal.mjs';
+    const fixture = mkdtempSync(join(tmpdir(), 'nested-'));
+    await appendRecord(fixture, 'signals', { key: 'child', session: 'test', status: 'open' });
+    console.log(JSON.stringify((await signalArchive(fixture)).map(row => row.key)));
+  `], { windowsHide: true, encoding: 'utf8', env: { ...process.env, TMPDIR: root, TMP: root, TEMP: root } });
+  assert.equal(result.status, 0, result.stderr);
+  assert.deepEqual(JSON.parse(result.stdout), ['child']);
+  assert.deepEqual((await signalArchive(root)).map(row => row.key), ['parent']);
+});
 
 test('worktree evidence is shared and survives removal of its originating checkout', async t => {
   const { root, other, check } = repositories(t);
