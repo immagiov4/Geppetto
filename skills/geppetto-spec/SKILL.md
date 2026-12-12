@@ -1,9 +1,15 @@
 ---
 name: geppetto-spec
-description: "Plan a change before coding. Inspect current behavior, define what changes across entry points, and agree on how to test it. Use for feature plans, design discussions, or changes to an agreed outcome."
+description: "Create or check a Geppetto Spec before implementing or delegating software changes, even for an approved plan, a refactor, a fix or a project without Git. Trace affected callers, implicit requirements and proof."
 ---
 
 # Specify
+
+Before implementing or delegating a software change, find the **Geppetto Spec** for this unit. A request states intent. Approval settles the decisions it covers. A ticket, analysis, consultant report, task list or `Requirements map` can supply evidence, but none alone establishes that the affected paths were checked. Read-only analysis can end without a spec. When asked to proceed, start here.
+
+If no current spec covers the unit, write a section titled `Geppetto Spec` in the conversation or a working document. Include a `Requirements map` through `$requirements-blast-radius`. Connect the intended outcome to the actual architecture, what must change or stay intact, and how to prove it. A heading alone is insufficient. Complete the local or full route below before writing implementation code or its tests. This applies with or without Git, installation or hooks.
+
+Reuse an explicitly identified Geppetto Spec only after checking its scope, source evidence and decisions against the current files. Fill gaps and amend stale parts before building. Pass the spec or a readable reference and the covered unit to each implementer. If the reference is missing or inaccessible, obtain it or prepare the spec yourself. Keep settled decisions unless the evidence challenges them.
 
 If `~/.geppetto/integrations.md` has a section for this skill, read it.
 
@@ -11,13 +17,13 @@ If `~/.geppetto/integrations.md` has a section for this skill, read it.
 
 **Question it.** If either person says “for now”, “one file” or “we'll see”, or leaves scale, budget or access unstated, name the concrete consequence and ask for a specific answer. As fallback, ask: Who depends on this at what scale? What are two viable alternatives? For each, what are its pros, cons and risks (failure, detection, affected scope, reversal cost)? What observation would disprove the assumption? How will we inspect it? Record the approved choice and answers in the [turn record](../geppetto-adopt/assets/templates/hooks/README.md#turn-record). Until then, record the affected paths or `"pending"` if scope is unknown. Use `foundations.documentation` for audience, page structure, navigation and visuals. Start minimal-change procedures once foundations are settled.
 
-**Local fix.** For one located owner, no contract or UI change, and no new dependency, use the [local-fix route](references/local-fix.md). Record the owner, invariant and focused proof, then hand off to `$geppetto-build`. Load principle skills for unresolved concerns. Otherwise follow the full path.
+**Local fix.** Confirm the impact first. A defect with one existing owner, unchanged contracts and UI, and no new dependency qualifies for the [compact Geppetto Spec](references/local-fix.md). Otherwise follow the full path.
 
 ## Full path
 
 Keep the spec short and concrete. State decisions, user flows and observable outcomes. Avoid line-by-line Given/When/Then descriptions that spell out the implementation.
 
-0. **Scout the live capability (read-only).** Follow the [capability scout](references/capability-scout.md) against the live code in this same planning session before proposing a design. Reuse a supplied or earlier requirements map. Invoke `$requirements-blast-radius` when a substantial change has a missing or incomplete map. Follow delivery paths and lifecycle boundaries, and record discovery gaps. Complete when owners, shared entry points, existing outcomes and discovery gaps are mapped with citations.
+0. **Scout the live capability (read-only).** Follow the [capability scout](references/capability-scout.md) and `$requirements-blast-radius` before choosing an implementation. Investigate beyond the proposed edits. For example, when a limit changes, follow the value from input to consumers and search independently for the old value, equivalent units and fallback defaults. Record each relevant hit as changed or preserved with a reason, source location and check. Complete when the map covers owners, callers, parallel paths, lifecycle boundaries and discovery gaps.
 
 1. **Challenge the approach.** The user owns the outcome. Restate it in their words and challenge both their suggested approach and your first idea. Test the premise and proposed mechanism against the scouted code or measurements, citing `path:line` for code. Separate **physics** (hard invariants, data safety) from **convention** (inherited process or stale constraints to reverse), and name what overlapping mechanism or surface to **delete or collapse** before adding. Compare two or three viable approaches under the same constraints. For each, say how it can fail, how you would detect it and what it costs to reverse. Run a pre-mortem. Imagine the change shipped and failed a month later. Map each likely cause to a design choice, test or open decision. Recommend one approach, say which parts of the request carry risk and why, and keep the reasons you rejected the others. Complete when the recommendation cites repository evidence and every pre-mortem cause maps to a design choice, test or open decision.
 

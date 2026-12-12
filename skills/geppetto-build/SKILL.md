@@ -1,9 +1,11 @@
 ---
 name: geppetto-build
-description: "Build product behaviour test-first at its existing owner. Use to implement a specified unit, fix a reproducible defect or promote a prototype to product."
+description: "Implement a unit covered by a current Geppetto Spec, starting with a failing behaviour test. If given only a request, analysis or approved plan, use geppetto-spec first."
 ---
 
 # Build
+
+Before the first implementation edit or delegation, identify the unit in a current [Geppetto Spec](../geppetto-spec/SKILL.md). Check its `Requirements map` against the live callers and intended outcome. If all you have is an approved analysis, a delegated brief or an incomplete map, run `$geppetto-spec` first, even without Git. If a new dependency or conflicting rule emerges during work, amend the affected scope before continuing.
 
 If `~/.geppetto/integrations.md` has a section for this skill, read it.
 

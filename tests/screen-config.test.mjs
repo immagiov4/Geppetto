@@ -86,8 +86,14 @@ test('the requirements gate prompts for the full spec with default and legacy po
     const event = { cwd, session_id: 'spec-routing', turn_id: 'spec-turn' };
     const startup = await handleEvent({ ...event, hook_event_name: 'SessionStart' }, { home });
     const edit = await handleEvent({ ...event, hook_event_name: 'PreToolUse', tool_name: 'Edit', tool_input: {} }, { home });
-    for (const prompt of [startup.hookSpecificOutput.additionalContext, edit.hookSpecificOutput.permissionDecisionReason]) {
+    const delegate = await handleEvent({ ...event, session_id: 'delegate', hook_event_name: 'PreToolUse',
+      tool_name: 'spawn_agent', tool_input: { message: 'Apply the approved simplifications.' } }, { home });
+    for (const prompt of [startup.hookSpecificOutput.additionalContext, edit.hookSpecificOutput.permissionDecisionReason, delegate.hookSpecificOutput.permissionDecisionReason]) {
       assert.match(prompt, /requirements: [^\n]*\$geppetto-spec/);
+      assert.match(prompt, /Geppetto Spec[^\n]*before[^\n]*implement[^\n]*delegat/i);
+      assert.match(prompt, /even (?:for|when)[^\n]*approved/i);
+      assert.match(prompt, /\$geppetto-spec[^\n]*before recording/i);
+      assert.match(prompt, /true for cross-owner refactors/i);
       assert.match(prompt, /Step 0[^\n]*requirements\.screenRun/);
     }
   }

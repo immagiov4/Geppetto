@@ -236,10 +236,13 @@ ${foundationReminder} Review and tool results preserve the current turn decision
   return { hookSpecificOutput: { hookEventName: 'SessionStart', additionalContext: [memory.hookSpecificOutput?.additionalContext, text].filter(Boolean).join('\n') } }; }
 const foundationReminder = 'Resolve foundations.documentation for documentation design and foundations.observability for new or changed behaviour through $geppetto-spec. For every new or changed foundation, apply $geppetto-spec and set requirements.foundation to pending until the user decision is recorded. Then supply its foundations.<key> or project-relative Markdown decision record in an adr/ directory. For substantial work with no foundation, set requirements.foundation to false. For behaviour changes, name the affected metrics and expected budgets.';
 function turnCheckPrompt({ id, question, skill }) {
+  const instruction = id === 'requirements' && skill === 'geppetto-spec'
+    ? 'Open $geppetto-spec before recording. Use true for cross-owner refactors even when behaviour stays the same. Create or verify a Geppetto Spec before implementing or delegating, even for approved work. Local fixes use a compact spec.'
+    : `If true, open and follow $${skill} before recording.`;
   const screening = id === 'requirements'
-    ? ' Run the semantic screen through Step 0 ($requirements-blast-radius) when project or user settings enable source sharing, or for an unconfigured verified public GitHub origin with a key. Attach the current session, turn, worktree and HEAD receipt as requirements.screenRun. If explicit source sharing requires a missing key or scoring reports a credential failure, stop and ask how to restore credentials or get authorization to skip.'
+    ? ' Run the Step 0 semantic screen ($requirements-blast-radius) for substantial work when sharing is enabled or a verified public GitHub origin has a key and no configured choice. Attach the current session, turn, worktree and HEAD receipt as requirements.screenRun. If explicit source sharing requires a missing key or scoring reports a credential failure, stop and ask how to restore credentials or get authorization to skip.'
     : '';
-  return `${id}: ${question} If true, open and follow $${skill} before recording. Supply meaningful one-line ${decisionFields(id).slice(1).join(' and ')}.${screening}`;
+  return `${id}: ${question} ${instruction} If true, supply meaningful one-line ${decisionFields(id).slice(1).join(' and ')}.${screening}`;
 }
 function recordCommand(session, turn, executable = 'node', powerShell = false) {
   const normalize = path => process.platform === 'win32' ? path.replaceAll('\\', '/') : path;
