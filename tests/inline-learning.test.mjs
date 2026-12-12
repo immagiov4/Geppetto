@@ -134,7 +134,7 @@ function commitMemoryLesson(memory, path) {
 }
 
 test('Codex can verify a change to its personal instructions without admitting other external files', async t => {
-  const home = fixture(t);
+  const home = resolve(fixture(t), process.platform === 'win32' ? 'Codex' : 'Codex\\Home');
   const path = resolve(home, 'AGENTS.md');
   put(home, 'AGENTS.md', 'Personal rule.\n');
   put(home, 'other.md', 'Unrelated.\n');
@@ -146,7 +146,7 @@ test('Codex can verify a change to its personal instructions without admitting o
     learning: { outcome: 'lesson', path, reason: 'The personal rule applies across projects.' },
   }), '--session', 'same', '--turn', 'turn'], { cwd, env: { CODEX_HOME: home } });
   assert.equal(save(resolve(home, 'other.md')).status, 2);
-  const result = save(path);
+  const result = save(process.platform === 'win32' ? path.toLowerCase() : path);
   assert.equal(result.status, 0, result.stderr);
   assert.match((await send('Stop')).reason, /did not change/);
   rmSync(path);
@@ -157,6 +157,29 @@ test('Codex can verify a change to its personal instructions without admitting o
   assert.match(events, /"hook":"learningOutcome"/);
   assert.match(events, /\$CODEX_HOME\/AGENTS\.md/);
   assert.doesNotMatch(events, /Personal rule/);
+});
+
+test('finishing a partial message keeps personal instruction evidence from that message only', async t => {
+  const home = fixture(t);
+  const previous = process.env.CODEX_HOME;
+  process.env.CODEX_HOME = home;
+  t.after(() => { process.env.CODEX_HOME = previous; });
+  const path = resolve(home, 'AGENTS.md');
+  put(home, 'AGENTS.md', 'Original.\n');
+  const { cwd, send } = await setup(t, false);
+  const event = { transcript_path: resolve(fixture(t), 'chat.jsonl') };
+  put(cwd, event.transcript_path, message('Initial message'));
+  await send('UserPromptSubmit', event);
+  await appendFile(event.transcript_path, message('Preserve the draft.').slice(0, -1));
+  await send('UserPromptSubmit', event);
+  put(home, 'AGENTS.md', 'Preserve the draft.\n');
+  const result = invoke('hook.mjs', ['--record-turn', JSON.stringify({
+    learning: { outcome: 'lesson', path, reason: 'Protect the draft across projects.' },
+  }), '--session', 'same', '--turn', 'turn'], { cwd, env: { CODEX_HOME: home } });
+  assert.equal(result.status, 0, result.stderr);
+  await appendFile(event.transcript_path, '\n');
+  assert.notEqual((await send('Stop', event)).decision, 'block');
+  assert.match(get(cwd, projectDataPath(cwd, 'hook-events.jsonl')), /"hook":"learningOutcome"/);
 });
 
 test('a configured memory bucket can own a lesson and unchanged external owners still need evidence', async t => {

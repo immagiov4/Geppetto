@@ -85,9 +85,10 @@ async function learningOwner(root, path, state, home) {
   const memory = await memorySettings(root, home);
   const owner = memory?.localPath && contained(memory.localPath, absolute) ? memory.localPath :
     contained(root, absolute) ? root : null;
-  if (!owner && absolute === state.codexInstructions?.path && absolute === resolve(nativeReviewHome(), 'AGENTS.md')) {
-    await rejectSymlinks(absolute);
-    return { absolute };
+  const personal = state.codexInstructions?.path;
+  if (!owner && personal && !relative(personal, absolute) && !relative(personal, resolve(nativeReviewHome(), 'AGENTS.md'))) {
+    await rejectSymlinks(personal);
+    return { absolute: personal, personal: true };
   }
   if (!owner || !contained(owner, absolute)) throw new UsageError('Use a project owner, a permitted memory file or the active Codex personal AGENTS.md.');
   const name = relative(owner, absolute).replaceAll('\\', '/');
@@ -124,9 +125,9 @@ async function validateLearning(root, existingOutcome, learning, state) {
       (typeof learning.path !== 'string' || !learning.path.trim())) throw new UsageError('learning.path needs its owner path.');
   if (['lesson', 'covered'].includes(learning.outcome)) {
     try {
-      const { absolute, owner, name } = await learningOwner(root, learning.path, state);
+      const { absolute, owner, name, personal } = await learningOwner(root, learning.path, state);
       if (!(await lstat(absolute)).isFile()) throw new UsageError('The owner must be a file.');
-      learning = { ...learning, path: owner === root ? name : absolute.replaceAll('\\', '/') };
+      learning = { ...learning, path: personal ? absolute : owner === root ? name : absolute.replaceAll('\\', '/') };
     } catch (error) {
       if (['ENOENT', 'ENOTDIR'].includes(error.code)) throw new UsageError('learning.path must name an existing file.');
       if (error.message?.endsWith('Reconcile symbolic link before writing')) throw new UsageError('learning.path must avoid symbolic links and junctions.');
@@ -176,7 +177,7 @@ async function learningGate(root, state, statePath, event, staged, home) {
   let reason = frustration && !outcome ? 'Frustration needs a learning outcome in this turn.' : '';
   if (outcome?.outcome === 'lesson' && resolve(root, outcome.path) === state.codexInstructions?.path) {
     const current = await personalInstructions();
-    if (!current?.hash || current.path !== state.codexInstructions.path || current.hash === state.codexInstructions.hash)
+    if (!current?.hash || relative(current.path, state.codexInstructions.path) || current.hash === state.codexInstructions.hash)
       reason = 'The personal lesson owner did not change or could not be verified in this user turn.';
   } else if (outcome?.outcome === 'lesson') {
     const { absolute, owner, name } = await learningOwner(root, outcome.path, state, home);
@@ -992,6 +993,7 @@ async function completionEvent(event, reviewArchive, home, checkMemory) {
         if (!completedPendingRow || state.learningPendingMessage !== checkpoint.userPosition) delete state.learningOutcome;
         delete state.learningPendingMessage; delete state.learningRecorded;
         Object.assign(state, await learningBaselines(root, home, gitProject, event.harness));
+        if (completedPendingRow && state.pendingInstructions !== undefined) state.codexInstructions = state.pendingInstructions;
         state.userDecisionIndex = prior?.userEpoch === state.userEpoch ? prior.userDecisionIndex : prior?.decisions.length ?? 0;
         if (prior && completedPendingRow && prior.pendingMessage === checkpoint.userPosition) {
           const last = prior.decisions.at(-1);
@@ -1007,6 +1009,8 @@ async function completionEvent(event, reviewArchive, home, checkMemory) {
       if (feedbackChanged || JSON.stringify(checkpoint.cursor) !== JSON.stringify(state.promptCursor) || state.messageError ||
           state.pendingMessage !== pendingMessage || state.notificationWake !== notificationWake) {
         state.promptCursor = checkpoint.cursor; delete state.messageError;
+        if (pendingMessage === undefined) delete state.pendingInstructions;
+        else if (event.harness === 'codex' && state.pendingMessage !== pendingMessage) state.pendingInstructions = await personalInstructions();
         state.pendingMessage = pendingMessage; state.notificationWake = notificationWake;
         await atomicJson(statePath, state);
       }
@@ -1134,12 +1138,13 @@ async function dispatch(event, { runCommand = run, now = Date.now, home, codexHo
     await logReads(event, { home });
     if (event.hook_event_name === 'Stop' && event.session_id && !event.stop_hook_active) await captureResources(event, { home, runCommand });
   }
-  if (review.hookSpecificOutput?.permissionDecision === 'deny' || event.hook_event_name === 'PreToolUse' && review.hookSpecificOutput?.additionalContext) return review;
+  if (review.hookSpecificOutput?.permissionDecision === 'deny') return review;
   const memorySync = await checkMemory();
   if (event.hook_event_name === 'Stop' && memorySync.decision) {
     return { ...memorySync, reason: [review.reason, memorySync.reason].filter(Boolean).join('\n\n') };
   }
   const learning = review.decision === 'block' ? {} : await learningEvent({ ...event, review_blocked }, now, { runCommand });
+  if (event.hook_event_name === 'PreToolUse' && review.hookSpecificOutput?.additionalContext) return review;
   const native = await nativeMemoryEvent(event, { home });
   if (event.hook_event_name === 'UserPromptSubmit') return {};
   if (event.hook_event_name === 'PostToolUse') {

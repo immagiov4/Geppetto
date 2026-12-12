@@ -122,7 +122,8 @@ export const reviewResult = (event, policy) => reviewDispatch(event) || commandS
   if (words(command).some(token => ['--help', '-h'].includes(token))) return false;
   return policy.rearmOn.some(rule => {
     const name = delegationTool(event);
-    if (!new RegExp(rule.tool).test(['task_status', 't3_thread_read', 't3_thread_wait'].includes(name) ? name : toolName(event))) return false;
+    const pattern = new RegExp(rule.tool);
+    if (!pattern.test(toolName(event)) && !(['task_status', 't3_thread_read', 't3_thread_wait'].includes(name) && pattern.test(name))) return false;
     if (!rule.gh && !rule.script) return !rule.command || new RegExp(rule.command).test(command);
     if (rule.script) return /^(python(?:3)?|py)$/.test(executable) && !flags.has('-c') && !flags.has('-m') && new RegExp(rule.script).test(positional[0] ?? '');
     const subcommand = rule.gh.split(' ');

@@ -175,13 +175,15 @@ test('native file writes gate, while shell reads and recording commands remain a
 });
 
 test('roleless native delegation checks the turn without inferring a review from prose', async t => {
-  const { send, edit, record } = project(t);
+  const { cwd, send, edit, record } = project(t);
   await send('UserPromptSubmit');
-  const spawn = { tool_name: 'spawn_agent', tool_input: { task_name: 'review', message: 'Review and implement' } };
+  const spawn = { tool_name: 'spawn_agent', tool_use_id: 'native', tool_input: { task_name: 'review', message: 'Review and implement' } };
   assert.ok(denied(await send('PreToolUse', spawn)));
   assert.equal(record(decision).status, 0);
   assert.match((await send('PreToolUse', spawn)).hookSpecificOutput.additionalContext, /run_review\.py/);
   assert.deepEqual(await send('PostToolUse', spawn), {});
+  const metrics = get(cwd, projectDataPath(cwd, 'metrics.jsonl')).trim().split('\n').map(JSON.parse);
+  assert.deepEqual(metrics.map(row => row.key), ['spawn_agent']);
   const wait = { tool_name: 'wait_agent', tool_response: { timed_out: true } };
   assert.deepEqual(await send('PostToolUse', wait), {});
   assert.deepEqual(await edit(), {});
@@ -363,6 +365,9 @@ test('only a completed tracked T3 wait rearms the review decision', async t => {
     tool_name: 'mcp__t3_code_direct__t3_thread_wait', tool_input: { threadId },
     tool_response: { structuredContent: { threadId, status, timedOut: status === 'running' } },
   });
+  const tool_name = 'mcp__t3_code_direct__t3_thread_wait';
+  const custom = turnPolicy({ turnChecks: { rearmOn: [{ tool: '^' + tool_name + '$' }] } });
+  assert.equal(reviewResult({ tool_name }, custom), true);
   assert.deepEqual(await wait('child-one', 'running'), {});
   assert.deepEqual(await wait('other', 'completed'), {});
   assert.deepEqual(await edit(), {});
