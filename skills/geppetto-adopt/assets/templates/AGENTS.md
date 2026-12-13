@@ -18,7 +18,7 @@ Context is a budget: load the relevant owner through the map below. Memory that 
 
 - PRs and tickets that introduce or change behaviour include `## Inspectability` through `$geppetto-x-ray`. CI checks the unconditional sections configured in `.geppetto/config.json`.
 - Each feature document declares its own observability. Follow `.geppetto/config.json` for significant test declarations and required sections.
-- Substantial changes start with a Requirements map through `$geppetto-spec`.
+- Before implementing or delegating any software change, create or verify an explicit Geppetto Spec through `$geppetto-spec`, even for approved work or without Git.
 - Specifications for new or changed behaviour design its inspectability through `$geppetto-x-ray` before implementation.
 - Product work starts with a failing behaviour test through `$geppetto-build`; exploratory prototypes declare their exemption.
 - Completion requires current-revision evidence and a decision for every finding through `$geppetto-verify`.
@@ -33,8 +33,8 @@ Load a row when its condition applies. Skill names resolve through the harness's
 | When | Where |
 | --- | --- |
 | Adopting, updating or removing Geppetto | `$geppetto-adopt` |
-| Planning behaviour or steering changes the outcome | `$geppetto-spec` |
-| Implementing a specified unit | `$geppetto-build` |
+| Planning a change or given only a request, analysis or task | `$geppetto-spec` |
+| Implementing a unit covered by a current Geppetto Spec | `$geppetto-build` |
 | Before a PR, on review findings or checking completion | `$geppetto-verify` |
 | Recurring friction, remembered lessons or skill curation | `$geppetto-learn` |
 | Injected memory listing, page suggestions, durable knowledge or authorized memory changes | `$geppetto-memory` |

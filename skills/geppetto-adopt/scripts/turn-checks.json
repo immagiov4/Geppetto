@@ -2,7 +2,7 @@
   "checks": [
     {
       "id": "requirements",
-      "question": "Does this software product request substantially change behavior or agreed requirements? Also check whether this work introduces or changes a foundation under geppetto-spec. Exclude tiny localized edits, standalone documentary research, prose work and tasks unrelated to product development.",
+      "question": "Is this substantial software work or a new or changed foundation? Use false for a verified local fix, standalone research, prose or unrelated work.",
       "skill": "geppetto-spec"
     },
     {

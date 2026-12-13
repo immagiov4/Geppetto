@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.38.3
+
+- Geppetto now asks agents to check the specification before acting on an approved plan or delegated task. The spec maps affected callers, shared limits and behaviour to preserve, even in projects without Git. A local fix can use a single row after checking its scope.
+- Update the Geppetto plugins for Claude Code, Codex and Antigravity. If `install.mjs --check-update` reports untrusted Codex hooks, rerun the installer to approve them.
+
 ## 0.38.2
 
 - Codex can verify a change to your personal `AGENTS.md` without copying the rule into a project.

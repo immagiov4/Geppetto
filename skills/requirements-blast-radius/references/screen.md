@@ -4,13 +4,13 @@ Semantic screening is on by default for substantial changes, always alongside le
 
 ## Run
 
-Python 3.10+ and Git are sufficient. Run the command upfront while building the requirements map. On a typical repository of about 1,000 files, allow roughly 25–45 seconds with keep-alive connection pooling and adaptive concurrency recovery after rate limits. Supply a plain-text request, the repository/revision, an external cache directory and an external output path:
+The screen needs Python 3.10+ and a Git commit. Without a commit, follow the [local discovery instructions](../SKILL.md) and record the coverage gap in the map. Otherwise run the command upfront while building the requirements map. On a typical repository of about 1,000 files, allow roughly 25–45 seconds with keep-alive connection pooling and adaptive concurrency recovery after rate limits. Supply a plain-text request, the repository/revision, an external cache directory and an external output path:
 
 ```sh
 python <skill>/scripts/screen.py --repo <repo> --ref HEAD --request-file <request.txt> --mode decisions --cache <cache-dir> --output <ranked.json> --session <session-id>
 ```
 
-The bundled screen resolves the active native turn from the session ID. Add `--turn` when mapping an explicitly identified turn.
+Without an active Geppetto turn, omit `--session` and `--turn` and keep the output with the spec. The bundled screen resolves the active native turn from the session ID. Add `--turn` when mapping an explicitly identified turn.
 
 Record the install answer with `python <skill>/scripts/screen.py --user --share-source yes` (or `no`). Use `--repo <repo> --share-source no` to override the default locally. Provider runs record a `screenRun` ID and disposition without storing request text or source in the hook journal. Inventory-only and grep stay local. Only regular Git blobs from the selected commit are read; review current uncommitted work separately. Source suffixes and test-directory exclusions are explicit in `SOURCE_SUFFIXES` and `TEST_PARTS`. Run once with `--inventory-only` to inspect the manifest, including excluded paths, before provider calls. Add `--source-suffix .ext` for another source language; adjust the test layout classifier when needed. Completeness is relative to this explicitly enumerated source inventory. Submodules require a separate authorized scan.
 
