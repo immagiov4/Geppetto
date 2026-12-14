@@ -10,6 +10,6 @@ The command inventories current hook keys and hashes, writes only selected enabl
 
 Synthetic CLI tests cover scoped approval, persistence, idempotence, unrelated settings, disabled/managed hooks, changed definitions, failed discovery and transport failures. A separate installed-CLI trial uses a temporary Codex home and harmless hook definitions; it must demonstrate untrusted → trusted → modified without touching personal approvals or starting a model turn.
 
-## Observability
+## Inspectability
 
 The command reports selected keys, commands, hashes, enabled state and trust status; JSON output retains warnings and the approval result. Missing Codex, unsupported APIs, discovery errors, changed selections and failed verification exit unsuccessfully. Approval status describes the definition Codex hashes, not the integrity of every script that definition may invoke or proof that a lifecycle event fired.
