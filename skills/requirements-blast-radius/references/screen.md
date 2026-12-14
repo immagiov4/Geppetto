@@ -26,7 +26,7 @@ Large files are divided into complete fixed character windows, with no content t
 
 The JSON result contains the revision, file and chunk counts, ranking, originating lines, errors and wall time. Its sibling manifest lists each file hash and byte count. The supervisor prints chunks scored and total to stderr every ten seconds, including while requests are in flight. While scoring, the worker measures successful uncached chunks per second. It updates the deadline as throughput changes, allowing one additional wave at the observed rate for the tail. The first 120 seconds cover startup and calibration and are the minimum automatic budget. `--timeout-seconds` instead enforces an explicit wall-clock limit. A partial scan exits nonzero with `complete: false`. If the deadline expires, the supervisor stops the worker and its subprocesses, writes a `timed-out` receipt with the latest progress and the reason the budget ran out, then exits successfully. Attach its `screenRun` to the active turn and continue with lexical search and caller tracing. Source exclusions and provider failures remain discovery gaps until resolved.
 
-## Observability
+## Inspectability
 
 A credentials failure exits with code 1. Its result has `complete: false`, and both the result and the hook journal record `status: "failed"`, `stage: "credentials"` and the reason. The reason names the configured scope for a missing key or the HTTP status for a rejected key. The turn gate refuses these receipts. After a credentials decision is refused, repeated edits remain blocked until a valid decision or an explicit edit override is recorded.
 

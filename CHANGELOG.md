@@ -2,6 +2,7 @@
 
 ## 0.38.4
 
+- Specs and feature documents now use one Inspectability section. During a heading migration, the section gate checks the new heading once and keeps unrelated requirements.
 - Turn entry now checks files in small batches to reduce delays in large projects. If a Codex prompt exceeds the hook deadline, check `hook-events.jsonl` for the failed turn and retry the prompt.
 - Update the Geppetto plugins for Claude Code, Codex and Antigravity. If `install.mjs --check-update` reports untrusted Codex hooks, rerun the installer to approve them.
 

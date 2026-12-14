@@ -89,7 +89,7 @@ Use `report.md`, `findings.json` and `metrics.json`. When verification runs, `ve
 
 When this procedure is the configured review engine, run `node "<adopt>/scripts/hook.mjs" --check-review --session <id>` from the project root. Replace `<adopt>` with the installed `geppetto-adopt` skill directory and `<id>` with the active session ID. Follow its record command with `--evidence <output>` after review completes and before editing findings. Preserve runner artifacts and use `git diff --binary --no-ext-diff <base> --` for the tracked patch, with all relevant untracked files in `after/` and the manifest. Each native session for a sharded review also binds the declared count with `Review shards: <K>` immediately after the stage line. The [review gate](../geppetto-adopt/assets/templates/hooks/README.md#review-gate) owns the record contract. For a constrained-session self-review, retain `independent review pending` and state `Independent review blocked: <concrete reason>` in the reply.
 
-## Observability
+## Inspectability
 
 Check actual reads in events against claimed coverage. Recorded usage measures one run; an empty result describes only the scope and evidence actually reached.
 

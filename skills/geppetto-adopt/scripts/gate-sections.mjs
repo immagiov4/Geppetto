@@ -39,7 +39,13 @@ export function checkSections(text, required, file = '<stdin>') {
   const contentLines = markdownLines(text, { keepCode: true });
   const sections = markdownHeadings(lines);
   const errors = [];
-  for (const title of required) {
+  const diagnostics = sections.filter(h => h.level === 2 && ['inspectability', 'observability'].includes(headingIdentity(h.title)));
+  const canonical = required.some(title => headingIdentity(title) === 'inspectability') ||
+    diagnostics.some(h => headingIdentity(h.title) === 'inspectability');
+  if (canonical && diagnostics.length > 1) errors.push(`${file}:${diagnostics[1].line + 1}: Combine diagnostics in a single ## Inspectability section`);
+  // Migration PRs combine base and incoming requirements for the same section.
+  const titles = required.map(title => canonical && headingIdentity(title) === 'observability' ? 'Inspectability' : title);
+  for (const title of new Set(titles)) {
     const matches = sections.filter(h => headingIdentity(h.title) === headingIdentity(title));
     if (!matches.length) { errors.push(`${file}:1: Missing section: ${title}`); continue; }
     const misplaced = matches.find(h => h.level !== 2);

@@ -53,10 +53,10 @@ async function verify(project) {
   try {
     await writeFile(resolve(temp, 'AGENTS.md'), '# Router\n');
     await writeFile(resolve(temp, 'large.md'), '# Router\nExtra\n');
-    await writeFile(resolve(temp, 'config.json'), JSON.stringify({ sections: { pr: ['Observability'] } }));
+    await writeFile(resolve(temp, 'config.json'), JSON.stringify({ sections: { pr: ['Inspectability'] } }));
     const fixtures = [
-      { name: 'sections-valid-fixture', script: sectionGate, args: ['--pr', '-', '--config', resolve(temp, 'config.json')], input: '## Observability\nNot applicable: spelling only.', expected: 0 },
-      { name: 'sections-invalid-fixture', script: sectionGate, args: ['--pr', '-', '--config', resolve(temp, 'config.json')], input: '```\n## Observability\nLogs\n```', expected: 1 },
+      { name: 'sections-valid-fixture', script: sectionGate, args: ['--pr', '-', '--config', resolve(temp, 'config.json')], input: '## Inspectability\nNot applicable: spelling only.', expected: 0 },
+      { name: 'sections-invalid-fixture', script: sectionGate, args: ['--pr', '-', '--config', resolve(temp, 'config.json')], input: '```\n## Inspectability\nLogs\n```', expected: 1 },
       { name: 'agents-valid-fixture', script: agentGate, args: ['--file', resolve(temp, 'AGENTS.md')], expected: 0 },
       { name: 'agents-invalid-fixture', script: agentGate, args: ['--file', resolve(temp, 'large.md'), '--max-lines', '1'], expected: 1 },
       { name: 'project-agents-pointers', script: agentGate, args: ['--file', resolve(project, 'AGENTS.md')], expected: 0 },

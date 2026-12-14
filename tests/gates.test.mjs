@@ -1,8 +1,33 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { fixture, put, invoke, config } from './helpers.mjs';
+import { fixture, put, get, invoke, config, repo } from './helpers.mjs';
 import { defaultConfig } from '../skills/geppetto-adopt/scripts/common.mjs';
 import { checkSections } from '../skills/geppetto-adopt/scripts/gate-sections.mjs';
+
+test('the feature template, spec and default gate agree on one Inspectability section', () => {
+  const required = defaultConfig().sections.featureDocs;
+  assert.deepEqual(required, ['Inspectability']);
+  for (const path of ['skills/geppetto-adopt/assets/templates/feature-doc.md', 'skills/geppetto-spec/SKILL.md']) {
+    const text = get(repo, path);
+    assert.deepEqual(checkSections(text, required, path), []);
+    assert.doesNotMatch(text, /^## Observability\s*$/im);
+  }
+});
+
+test('a section migration keeps other requirements without requesting both diagnostic headings', () => {
+  const required = ['Observability', 'Rollback', 'Inspectability'];
+  const body = '## 👁️ Inspectability\nFollow the request ID.\n## Rollback\nRevert the release.';
+  assert.deepEqual(checkSections(body, required), []);
+  assert.deepEqual(checkSections('# Observability\n\n' + body, required), []);
+  assert.deepEqual(checkSections(body, ['Observability']), []);
+  assert.match(checkSections('## Inspectability\n', ['Observability']).join(), /Empty section/);
+  assert.match(checkSections(body.replace('Rollback', 'Notes'), required).join(), /Rollback/);
+  assert.match(checkSections(body.replace('Inspectability', 'Observability'), required).join(), /Inspectability/);
+  for (const extra of ['## Observability', '## Inspectability']) {
+    assert.match(checkSections(body + '\n' + extra + '\nMore details.', required).join(), /single.*Inspectability/i);
+    assert.match(checkSections(body + '\n' + extra + '\nMore details.', defaultConfig().sections.pr).join(), /single.*Inspectability/i);
+  }
+});
 
 test('the default PR contract accepts a spelling correction without a diagnostic section', t => {
   const cwd = fixture(t);
@@ -56,7 +81,7 @@ test('PR sections accept content and reject a fenced heading, an empty section, 
 });
 
 test('feature globs include nested files and configuration makes Verification required only when selected', t => {
-  const cwd = fixture(t); put(cwd, 'docs/a.md', '## Observability\nLogs'); put(cwd, 'docs/nested/b.md', '## Observability\nMetrics');
+  const cwd = fixture(t); put(cwd, 'docs/a.md', '## Inspectability\nLogs'); put(cwd, 'docs/nested/b.md', '## Inspectability\nMetrics');
   assert.equal(invoke('gate-sections.mjs', ['--docs', 'docs/**/*.md'], { cwd }).stdout.trim(), 'Sections OK (2 documents)');
   const cfg = config(); cfg.sections.featureDocs.push('Verification'); put(cwd, '.geppetto/config.json', cfg);
   const bad = invoke('gate-sections.mjs', ['--docs', 'docs/**/*.md'], { cwd }); assert.equal(bad.status, 1); assert.match(bad.stderr, /Missing section: Verification/);
