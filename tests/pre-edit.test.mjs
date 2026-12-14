@@ -1,5 +1,11 @@
 import { projectDataPath } from '../skills/geppetto-adopt/scripts/project-records.mjs';
 import { test } from 'node:test';
+import { createHash } from 'node:crypto';
+import nativeFs from 'node:fs';
+import fs from 'node:fs/promises';
+import { syncBuiltinESMExports } from 'node:module';
+import { withCommandDeadline } from '../skills/geppetto-adopt/scripts/common.mjs';
+import { readTurnState } from '../skills/geppetto-adopt/scripts/turn-messages.mjs';
 import assert from 'node:assert/strict';
 import { existsSync, readdirSync, rmdirSync, symlinkSync, unlinkSync } from 'node:fs';
 import { resolve } from 'node:path';
@@ -21,6 +27,104 @@ function project(t, settings = {}, nested = false) {
   return { root, cwd, home, send, edit, record, rows };
 }
 const denied = result => result.hookSpecificOutput?.permissionDecision === 'deny';
+test('a Codex prompt deadline leaves one diagnostic and a retry can start the turn', async t => {
+  const { cwd, send, record } = project(t);
+  const diagnostic = t.mock.method(console, 'error', () => {});
+  for (let i = 0; i < 2; i++) {
+    assert.deepEqual(await withCommandDeadline(0, () => send('UserPromptSubmit', { prompt: 'private text' })), {});
+  }
+  assert.equal(diagnostic.mock.callCount(), 2);
+  const rows = get(cwd, projectDataPath(cwd, 'hook-events.jsonl')).trim().split('\n').map(JSON.parse);
+  const errors = rows.filter(row => row.hook === 'completion' && row.phase === 'UserPromptSubmit');
+  assert.equal(errors.length, 1);
+  assert.equal(errors[0].status, 'error');
+  assert.equal(errors[0].sessionId, 'session');
+  assert.equal(errors[0].turnId, 'turn');
+  assert.match(errors[0].error, /execution budget/);
+  assert.doesNotMatch(JSON.stringify(rows), /private text/);
+  assert.equal(await readTurnState(cwd, 'session'), null);
+  assert.match(record(decision).stderr, /UserPromptSubmit.*hook-events\.jsonl/);
+  assert.match(invoke('hook.mjs', ['--current-turn', '--session', 'session'], { cwd }).stderr, /UserPromptSubmit.*hook-events\.jsonl/);
+  await send('UserPromptSubmit');
+  assert.equal(record(decision).status, 0);
+});
+test('a replaced file is hashed using the length of the opened file', async t => {
+  const { cwd, send } = project(t);
+  const path = resolve(cwd, 'replaced.md'), stat = fs.lstat;
+  put(cwd, 'replaced.md', 'a');
+  const check = t.mock.method(fs, 'lstat', async (file, ...args) => {
+    const entry = await stat(file, ...args);
+    if (file === path && entry.size === 1) put(cwd, 'replaced.md', 'replacement');
+    return entry;
+  });
+  syncBuiltinESMExports();
+  try { await send('UserPromptSubmit'); }
+  finally { check.mock.restore(); syncBuiltinESMExports(); }
+  const { learningFiles } = await readTurnState(cwd, 'session');
+  assert.equal(learningFiles['replaced.md'], createHash('sha256').update('replacement').digest('hex'));
+});
+test('an unreadable empty file fails the whole baseline', async t => {
+  const { cwd, send } = project(t);
+  put(cwd, 'unreadable.md', '');
+  const open = fs.open;
+  const blocked = t.mock.method(fs, 'open', async (file, ...args) => {
+    if (file === resolve(cwd, 'unreadable.md')) throw Object.assign(new Error('permission denied'), { code: 'EACCES' });
+    return open(file, ...args);
+  });
+  syncBuiltinESMExports();
+  try { await assert.rejects(send('UserPromptSubmit'), { code: 'EACCES' }); }
+  finally { blocked.mock.restore(); syncBuiltinESMExports(); }
+  assert.equal(await readTurnState(cwd, 'session'), null);
+});
+test('a growing file cannot extend the turn baseline beyond its initial length', async t => {
+  const { cwd, send } = project(t);
+  const name = 'growing.md', path = resolve(cwd, name), initial = 'a'.repeat(150000);
+  put(cwd, name, initial);
+  put(cwd, 'empty.md', '');
+  const open = fs.open;
+  const streams = t.mock.method(fs, 'open', async (file, ...args) => {
+    const handle = await open(file, ...args);
+    if (file === path) {
+      const stat = handle.stat.bind(handle);
+      handle.stat = async () => {
+        const info = await stat();
+        nativeFs.appendFileSync(path, 'appended');
+        return info;
+      };
+    }
+    return handle;
+  });
+  syncBuiltinESMExports();
+  try { await send('UserPromptSubmit'); }
+  finally { streams.mock.restore(); syncBuiltinESMExports(); }
+  assert.equal(get(cwd, name).length, initial.length + 'appended'.length);
+  const { learningFiles } = await readTurnState(cwd, 'session');
+  assert.equal(learningFiles[name], createHash('sha256').update(initial).digest('hex'));
+  assert.equal(learningFiles['empty.md'], createHash('sha256').digest('hex'));
+});
+test('turn entry overlaps a bounded number of file checks and preserves the learning baseline', async t => {
+  const { cwd, send } = project(t);
+  put(cwd, '.gitignore', 'notes/ignored.md\n');
+  put(cwd, 'notes/ignored.md', 'ignored');
+  const notes = Array.from({ length: 19 }, (_, i) => 'notes/' + String(i).padStart(2, '0') + '.md');
+  for (const name of notes) put(cwd, name, name);
+  const original = fs.lstat;
+  let active = 0, peak = 0;
+  const stat = t.mock.method(fs, 'lstat', async (path, ...args) => {
+    if (!String(path).startsWith(resolve(cwd, 'notes'))) return original(path, ...args);
+    peak = Math.max(peak, ++active);
+    try { return await original(path, ...args); } finally { active--; }
+  });
+  syncBuiltinESMExports();
+  try { await send('UserPromptSubmit'); }
+  finally { stat.mock.restore(); syncBuiltinESMExports(); }
+  assert.ok(peak > 1 && peak < notes.length, 'peak simultaneous checks: ' + peak);
+  const { learningFiles } = await readTurnState(cwd, 'session');
+  assert.deepEqual(Object.keys(learningFiles).filter(name => name.startsWith('notes/')), notes);
+  const hash = data => createHash('sha256').update(data).digest('hex');
+  assert.equal(learningFiles['README.md'], hash('# Fixture'));
+  for (const name of notes) assert.equal(learningFiles[name], hash(name));
+});
 test('F1: PreToolUse and PostToolUse errors fail open with one diagnostic; audit/install validate config', async t => {
   const diagnostic = t.mock.method(console, 'error', () => {});
   for (const broken of ['config', 'state']) {

@@ -63,6 +63,8 @@ Complete `$geppetto-verify` or its configured `code-review` engine to record the
 
 Git streams staged and worktree patches into the fingerprint. When scope exclusions apply, Git reads a temporary attributes file to select paths before generating patches. Collected Git text output, including repository inventories, has no fixed subprocess buffer limit; callers can set an explicit `maxBuffer`. These reads retain their output in memory. A PreToolUse or PostToolUse error allows the tool and emits a redacted diagnostic on stderr. On the first Stop attempt, a deadline error offers a retry or an override command when the hook can identify the active turn and journal the failure. Put the concrete error in the override reason. A repeated deadline failure lets the turn close. These failures write one redacted event per phase and turn epoch, with available identities, to `hook-events.jsonl`. The same journal records the override and its redacted reason. Manual recording commands retain their error exit codes. If the diagnostic itself cannot be persisted, stderr retains its cause.
 
+If Codex reports a completed prompt but `hook.mjs --current-turn --session <id>` finds no turn, check hook activation and look in `hook-events.jsonl` for `hook: "completion"`, `phase: "UserPromptSubmit"` and the session and turn IDs. A deadline error lets Codex continue and records one diagnostic per turn when the journal is available. Retry the prompt and check the turn ID again. Turn entry streams file hashes in batches of up to eight, keeping the 25-second work budget.
+
 The recorder checks the two discovery waves in the order shown below. `K` is the declared shard count in `metrics.json`.
 
 | Packet layout | Profile | Wave 1 | Wave 2 |
