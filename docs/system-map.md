@@ -42,4 +42,4 @@ The Hermes adapter asks the active model to record applicable feedback or frustr
 
 Hermes records edit attribution as unknown because its native adapter does not observe the edit gate. If learning finalization fails, the turn decision remains in the journal and the hook log records the error.
 
-The mapped scripts expose gate diagnostics, audit readiness and hook-event records at their owning boundaries. The [adoption checks](adoption.md#observability) describe their runtime evidence; this map records source ownership, which remains a source-review responsibility.
+The mapped scripts expose gate diagnostics, audit readiness and hook-event records at their owning boundaries. The [adoption checks](adoption.md#inspectability) describe their runtime evidence; this map records source ownership, which remains a source-review responsibility.
