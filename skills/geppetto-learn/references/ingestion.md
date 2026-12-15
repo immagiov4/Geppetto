@@ -18,6 +18,6 @@ Successful PostToolUse memory-page and skill reads append path-only observations
 
 On installation or update, the installer removes the obsolete machine `learn.lock` and `integrations.md.*.tmp` files. Existing learning branches and worktree directories remain intact.
 
-## Observability
+## Inspectability
 
 `learningOutcome` in shared `hook-events.jsonl` records outcome, path or reason, optional key, session/turn and user-message epoch with zero model calls. `learningGate` records an unresolved outcome and whether this Stop blocked or was a repeated Stop. Completion errors retain the diagnostic cause and allow termination. Inspect `signals.jsonl` for blocked evidence, manual references, resolutions and recurrences. File digests stay in checkout-local hook state; source contents stay out of event logs. These events establish recording and mechanical file changes; the lesson's relevance is judged from the actual session and owner.

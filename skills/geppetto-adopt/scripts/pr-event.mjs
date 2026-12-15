@@ -3,7 +3,7 @@ import { mkdtemp, mkdir, writeFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { resolve, posix } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { cli, isMain, parseArgs, UsageError, run, jsonFile } from './common.mjs';
+import { cli, defaultConfig, isMain, parseArgs, UsageError, run, jsonFile } from './common.mjs';
 const gate = fileURLToPath(new URL('./gate-sections.mjs', import.meta.url));
 const filesPerPage = 100; // GitHub's maximum page size.
 const maxChangedFiles = 3000; // GitHub's PR-files endpoint response limit.
@@ -35,7 +35,8 @@ async function contract(base, changed, head, request) {
   let incoming;
   try { incoming = JSON.parse(await request(`/repos/${head.repo.full_name}/contents/.geppetto/config.json?ref=${head.sha}`, { raw: true })); }
   catch (error) { throw new Error(`PR .geppetto/config.json is unreadable: ${error.message}`); }
-  const featureDocs = [...new Set([...(base.sections?.featureDocs ?? ['Observability']), ...(incoming.sections?.featureDocs ?? [])])];
+  const defaults = defaultConfig().sections.featureDocs;
+  const featureDocs = [...new Set([...(base.sections?.featureDocs ?? defaults), ...(incoming.sections?.featureDocs ?? defaults)])];
   return { config: { ...base, sections: { ...base.sections, featureDocs } }, roots: [...new Set([docsRoot(base), docsRoot(incoming)])] };
 }
 async function changedDocs(event, { cwd, request, execute }) {

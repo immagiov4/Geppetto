@@ -6,6 +6,6 @@ The workflow runs on `pull_request_target` with read-only permissions and pinned
 
 Local agent commands resolve scripts from the installed plugin or skill. A plugin project contains `.geppetto/config.json`, this workflow, its router and CLAUDE import. Ownership, authorizations and hook state live in ignored `.geppetto/` runtime files.
 
-## Observability
+## Inspectability
 
 Section checks report the document path, line and missing or empty heading; successful checks report the number of documents. API errors and PR file lists exceeding GitHub's 3,000-file response limit fail the check. Temporary head content is removed after validation. Behaviour tests execute generated workflow commands against synthetic base/package directories, verify SHA refresh and ownership protection, and cover changed-document contracts. GitHub Actions execution remains an integration check on the published revision.

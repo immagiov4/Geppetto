@@ -18,7 +18,7 @@ To receive a pull request for standalone copies on this machine, set `weekly.upg
 
 Exercise new jobs on synthetic inputs before enabling them. Skill curation uses the [bounded learning CLI](ingestion.md). Memory maintenance uses the JSON exchange described below. Read [process execution](../../geppetto-adopt/references/processes.md) before launching tools.
 
-## Observability
+## Inspectability
 
 For a pending Geppetto release, inspect `geppetto/weekly-metrics/pending-delivery.json` under the shared Git directory of the releasing repository. Each `upgrades` entry identifies the local project, target, installed and proposed versions, pull request URL when available, and acceptance state or failure reason. A merged request stays pending until the local manifest reaches the release and its skill hashes match the files. A clean project with no changes to propose records `awaiting-install`. The checkpoint disappears when all participating copies are current or disabled.
 

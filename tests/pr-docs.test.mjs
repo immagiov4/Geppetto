@@ -38,7 +38,7 @@ test('first-adoption docs mode uses defaults and the API transport reads immutab
   t.mock.method(globalThis, 'fetch', async (url, options) => {
     calls.push({ url, options });
     if (url.includes('/pulls/7/files')) return new Response(JSON.stringify([{ filename: 'docs/new.md', status: 'added' }]));
-    return new Response('# Feature\n## Observability\nLogs from the fixture');
+    return new Response('# Feature\n## Inspectability\nLogs from the fixture');
   });
   assert.equal(await main(['--docs', '--event', resolve(check.cwd, 'event.json')], { cwd: check.cwd }), 0);
   assert.match(calls[0].url, /\/repos\/owner\/project\/pulls\/7\/files\?per_page=100&page=1$/);
@@ -72,6 +72,13 @@ test('CI fails closed on API errors and unsafe changed paths', async t => {
   const event = JSON.parse(get(check.cwd, 'event.json')); event.pull_request.changed_files = 3001;
   put(check.cwd, 'event.json', event);
   await assert.rejects(main(['--docs', '--event', resolve(check.cwd, 'event.json')], { cwd: check.cwd, request: async () => assert.fail('truncated lists must fail before fetching') }), /file list is truncated/);
+});
+
+test('removing an explicit feature section list activates the incoming default during migration', async t => {
+  const files = [{ filename: '.geppetto/config.json', status: 'modified' }, { filename: 'features/new.md', status: 'added' }];
+  const check = setup(t, files, { '.geppetto/config.json': '{}', 'features/new.md': '## Observability\nLogs\n## Verification\nCLI' });
+  assert.equal(await check.check(), 1);
+  assert.match(check.results[0].result.stderr, /Missing section: Inspectability/);
 });
 
 test('a PR that changes the docs contract is checked against base and incoming config, read as data', async t => {

@@ -3,7 +3,7 @@ import { weeklyReportNotice } from './weekly-report.mjs';
 import { updateNotice } from './update-check.mjs';
 import { captureResources } from './resource-metrics.mjs';
 import { readFileSync } from 'node:fs';
-import { readFile, writeFile, unlink, lstat, mkdir, mkdtemp, readlink, realpath, rm } from 'node:fs/promises';
+import { open, readFile, writeFile, unlink, lstat, mkdir, mkdtemp, readlink, realpath, rm } from 'node:fs/promises';
 import { resolve, relative, matchesGlob, dirname } from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
@@ -46,15 +46,38 @@ async function worktreeFingerprint(root) {
     if (stat) hash.update(`${name}\0${stat.size}\0${stat.mtimeNs}\0${stat.ctimeNs}\n`);
   } return hash.digest('hex');
 }
+async function learningFile(root, name) {
+  const path = resolve(root, name);
+  if (!contained(root, path) || name.startsWith('.geppetto/hook-state/')) return;
+  try {
+    if (!(await lstat(path)).isFile()) return;
+    await rejectSymlinks(path);
+    const file = await open(path, 'r');
+    try {
+      // Size and read the same opened file, even across a rename or append.
+      const { size } = await file.stat();
+      if (!size) return digest('');
+      const hash = createHash('sha256');
+      const stream = file.createReadStream({ end: size - 1, autoClose: false, signal: commandSignal() });
+      for await (const chunk of stream) hash.update(chunk);
+      return hash.digest('hex');
+    } finally { await file.close(); }
+  } catch (error) {
+    if (error.message?.endsWith('Reconcile symbolic link before writing')) return;
+    if (!['ENOENT', 'ENOTDIR'].includes(error.code)) throw error;
+  }
+}
 async function learningFiles(root) {
-  const files = {};
-  for (const name of gitOutput(root, ['ls-files', '-c', '-o', '--exclude-standard', '-z'], { trim: false }).split('\0').filter(Boolean)) {
+  const files = {}, batchSize = 8;
+  const names = gitOutput(root, ['ls-files', '-c', '-o', '--exclude-standard', '-z'], { trim: false }).split('\0').filter(Boolean);
+  for (let i = 0; i < names.length; i += batchSize) {
     remainingCommandTime();
-    const path = resolve(root, name); if (!contained(root, path) || name.startsWith('.geppetto/hook-state/')) continue;
-    try { if ((await lstat(path)).isFile()) { await rejectSymlinks(path); files[name.replaceAll('\\', '/')] = digest(await readFile(path, { signal: commandSignal() })); } }
-    catch (error) {
-      if (error.message?.endsWith('Reconcile symbolic link before writing')) continue;
-      if (!['ENOENT', 'ENOTDIR'].includes(error.code)) throw error;
+    // Drain in-flight reads before releasing the turn lock, even on failure. Keep Git order.
+    const batch = names.slice(i, i + batchSize);
+    const results = await Promise.allSettled(batch.map(name => learningFile(root, name)));
+    for (const [index, result] of results.entries()) {
+      if (result.status === 'rejected') throw result.reason;
+      if (result.value) files[batch[index].replaceAll('\\', '/')] = result.value;
     }
   }
   return files;
@@ -284,7 +307,7 @@ export async function recordTurn(root, session, turn, input) {
     const active = turn ? currentState(await readTurnState(root, session)) : null;
     if (active) throw new UsageError('Turn mismatch: the requested --turn does not match the active session turn; use the command supplied by PreToolUse.');
     if (!await exists(configPath)) throw new UsageError('This project is not adopted by Geppetto (missing .geppetto/config.json); turn recording is not active here.');
-    throw new UsageError('No active session state found for this session; trigger a turn hook or use the command supplied by PreToolUse.');
+    throw new UsageError('No active session state found for this session. Check hook activation and UserPromptSubmit errors in hook-events.jsonl, then trigger a turn hook or use the command supplied by PreToolUse.');
   }
   turn ??= state.turn;
   if (state.turn !== turn) throw new UsageError('Turn mismatch: the requested --turn does not match the active session turn; use the command supplied by PreToolUse.');
@@ -1194,8 +1217,10 @@ async function handleWithEvidence(event, options) {
   catch (error) {
     const timedOut = error.code === 'GEPPETTO_HOOK_DEADLINE' || commandSignal()?.aborted;
     const phase = event?.hook_event_name;
-    if (!['PreToolUse', 'PostToolUse', 'Stop'].includes(phase) && !(event?.harness === 'hermes' && phase === 'UserPromptSubmit')) throw error;
+    const promptFailure = phase === 'UserPromptSubmit' && (event.harness === 'hermes' || (event.harness === 'codex' && timedOut));
+    if (!['PreToolUse', 'PostToolUse', 'Stop'].includes(phase) && !promptFailure) throw error;
     const diagnostic = error => redact(error.message).replace(/[\r\n]+/g, ' ').slice(0, 500);
+    const message = promptFailure && timedOut ? 'Hook deadline exceeded. ' + diagnostic(error) : diagnostic(error);
     let journalError, stopState, firstError;
     try {
       await withCommandDeadline(2500, async () => {
@@ -1214,7 +1239,7 @@ async function handleWithEvidence(event, options) {
         const marker = statePath + '.' + digest(JSON.stringify([context?.turnId, context?.epoch, phase])) + '.error';
         firstError = await claimFile(marker);
         if (firstError) try {
-          await logHookEvent(root, { hook: 'completion', phase, status: 'error', eligibleEdit: phase === 'PreToolUse' && modifyingTool(event), error: diagnostic(error) }, event);
+          await logHookEvent(root, { hook: 'completion', phase, status: 'error', eligibleEdit: phase === 'PreToolUse' && modifyingTool(event), error: message }, event);
         } catch (cause) { await unlink(marker); throw cause; }
       }, { renew: timedOut });
     } catch (cause) {
@@ -1226,7 +1251,7 @@ async function handleWithEvidence(event, options) {
     }
     if (phase !== 'Stop' || journalError) {
       const fallback = journalError ? ' Journal error: ' + diagnostic(journalError) : '';
-      console.error('Geppetto ' + phase + ' diagnostic: ' + diagnostic(error) + fallback);
+      console.error('Geppetto ' + phase + ' diagnostic: ' + message + fallback);
     }
     return {};
   }
@@ -1290,7 +1315,7 @@ export const main = async args => {
   }
   if (opts['--current-turn'] && opts['--session'] && Object.keys(opts).every(key => ['_', '--current-turn', '--session'].includes(key)) && !opts._.length) {
     const state = currentState(await readTurnState(await projectRoot('.'), opts['--session']));
-    if (!state) throw new UsageError('No matching active session for the requirements screen.');
+    if (!state) throw new UsageError('No matching active session for the requirements screen. Check hook activation and UserPromptSubmit errors in hook-events.jsonl.');
     console.log(JSON.stringify({ session: opts['--session'], turn: state.turn }));
     return 0;
   }
