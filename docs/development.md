@@ -28,6 +28,6 @@ Use a patch for fixes and a minor version for new or removed behaviour; run `nod
 
 Every pull request has a `## Version` section that starts with `Bump: yes` or `Bump: no` and gives the reason. By default each merged PR bumps the version; `no` needs a reason such as repository-only tooling. `scripts/check-version-decision.mjs` (the Version decision workflow) fails the PR when the section is missing, when `yes` comes without a higher version and changelog heading, or when `no` changes the version (improves: releases forgotten after shipped changes; may worsen: one more PR body section to fill).
 
-## Observability
+## Inspectability
 
 The package check reports inventory and pointer errors by file and line; the behaviour suite reports failed public script and hook flows. These local results cover synthetic fixtures on the running Node version. The CI matrix owns Windows/Linux and Node 22/24 coverage; installed hook activation is verified in its target harness through the linked installation procedure.
