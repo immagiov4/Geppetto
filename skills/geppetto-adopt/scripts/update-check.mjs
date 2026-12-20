@@ -522,6 +522,7 @@ export async function checkUpdate({ root, target, user, manifest, plugin, shellQ
       if (active && harness !== 'antigravity' && isNumericVersion(installed?.version) && installed.version !== active.version) {
         const dir = resolve(dirname(active.dir), installed.version);
         if (await exists(dir)) Object.assign(active, await profileReference([], dir), { version: installed.version, status: undefined, detail: undefined });
+        else Object.assign(active, { dir, version: undefined, status: 'missing', detail: undefined });
       }
       if (active && !active.status && !installed) active.status = 'missing';
       if (installed && (harness === 'codex' ? !installed.enabled : installed.enabled === false)) {

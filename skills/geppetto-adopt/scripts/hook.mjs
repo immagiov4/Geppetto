@@ -1183,8 +1183,11 @@ async function dispatch(event, { runCommand = run, now = Date.now, home, codexHo
   if (!isShellTool(event)) return {};
   const input = event.tool_input, eventName = event.hook_event_name ?? 'PreToolUse';
   const cwd = resolve(event.cwd ?? '.', input.cwd ?? input.workdir ?? '.');
-  const commands = commandSegments(toolCommand(event)).map(segment => commandArgs(segment))
-    .filter(({ flags }) => !['--dry-run', '--help', '-h'].some(flag => flags.has(flag)));
+  const gitPushFlags = new Set(['-C', '-c', '--git-dir', '--work-tree', '--repo', '--receive-pack', '--exec', '-o', '--push-option']);
+  const commands = commandSegments(toolCommand(event)).map(segment => {
+    const parsed = commandArgs(segment);
+    return parsed.executable?.toLowerCase() === 'git' ? commandArgs(segment, { argumentFlags: gitPushFlags }) : parsed;
+  }).filter(({ flags }) => !['--dry-run', '--help', '-h'].some(flag => flags.has(flag)));
   const create = commands.find(({ executable, positional, flags }) => executable?.toLowerCase() === 'gh' &&
     positional[0] === 'pr' && positional[1] === 'create' && !flags.has('--repo') && !flags.has('-R'));
   if (create) {
