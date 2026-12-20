@@ -74,25 +74,11 @@ does not prove that the solution is needed.
 
 ## Test the finding against reality
 
-For each finding, trace a path from a supported user action, external input, persisted state, or
-documented internal caller to the reported branch. Verify the relevant invariant in current code.
-Also accept a finding without a frequent product path when it exposes a material security,
-privacy, data-loss, corruption, or reliability risk.
-
-Reject the finding when all known triggers require an artificial state the product cannot create,
-contradict current contracts, rely on pathological or degenerate inputs with no real product impact,
-or have no material consequence. Also reject speculative or vague findings that hypothesize a failure
-without a concrete trigger or observable consequence. Explain the missing path or lack of material
-impact briefly with code, runtime, or contract evidence. Do not dismiss a real material risk as
-"unlikely", and do not treat a reviewer's confidence or speculation as proof.
-
-Match severity to real consequence: keep low-blast-radius nits and theoretical hardening out of
-blockers, and only add complexity when the prevented risk justifies it. Do not add parsers, guards,
-fallbacks, abstractions, or tests "just in case" for rejected or speculative microcases.
+- **Reachable path.** Trace a supported user action, external input, persisted state or documented caller to the reported branch. Check the invariant in the current revision.
+- **Material consequence.** Show who is affected and what can go wrong. Rare paths count when they threaten security, privacy, data integrity or reliability, including data loss or corruption.
+- **Proportionate scope.** Match severity and the cost of the fix to the demonstrated impact and the approved outcome.
 
 ## Classify before fixing
-
-Give every supported finding one classification.
 
 ### Local defect
 
@@ -100,12 +86,7 @@ One existing invariant is violated inside the PR's intended boundary. Fix the in
 owner. Search the same file, callers, sibling implementations, contracts, and meaningful tests for
 the same pattern. Close the supported problem class, not only the example in the comment.
 
-Bound the class by the authoritative invariant, real execution paths, and proportionality to the
-validated contract. Do not expand it to every format or state that can be imagined. Expand to a
-sibling only when it has the same invariant, the same owning boundary, and a demonstrated supported
-path. Record the check and stop when any of those three conditions is absent. If closing a comment
-requires a disproportionate test matrix, new abstractions, or rewriting an owner beyond the stated
-outcome, treat it as a scope-checkpoint stop rather than a local fix.
+Extend the fix to a sibling only when it shares the invariant and owner and has a demonstrated path. Record the check. Route fixes that require broader changes through the scope checkpoint.
 
 ### Contract gap
 
@@ -122,37 +103,20 @@ cases. Run the architecture stop below before making more fixes.
 
 ### Unsupported finding
 
-No plausible supported path or material risk reaches the report, including speculative claims
-without a concrete trigger. Reject it with brief evidence. Check whether the reviewer noticed a
-nearby real problem, but do not invent one to justify a change. A batch dominated by unsupported or
-speculative findings does not lower the evidence bar for remaining items or justify small compromise
-fixes; treat sustained high noise as a signal to stop automatic reviewer re-runs and check with the
-maintainer.
+If the path or impact is missing, reject the claim with brief code, runtime or contract evidence. Evaluate any distinct defect on its own merits. Keep a refuted finding closed unless new evidence challenges the rebuttal. When only refuted claims remain, end automatic review rounds and proceed within the validated contract.
 
 ## Run the scope checkpoint
 
 When Geppetto reports a review round, use the [turn record](../geppetto-adopt/assets/templates/hooks/README.md#turn-record) to report your Scope Checkpoint decision. From round two, include `feedback.checkpoint` when `feedback.applies` is true.
 
-After classifying the current batch, compare the proposed work with the validated contract. Treat
-these as evidence that local fixing must stop:
+Compare supported fixes with the validated contract. Keep bounded adjustments at the existing owner. Apply the architecture stop when local fixes can no longer meet the contract within scope. Check for these signs.
 
-- the fix needs a new cross-module registry, parser, persistence rule, lifecycle, policy, or owner
-  that the approved PR contract did not cover;
-- the same conceptual defect reappears through different representations after a local fix;
-- the change now spans modules or user journeys unrelated to the stated outcome;
-- the PR description no longer explains why the touched systems must change;
-- a reviewer asks the implementation to decide product behavior that no approved contract owns;
-- fixing one case predictably creates another exception at the same boundary;
-- new findings primarily target defensive code, guards, or tests added in earlier review rounds
-  rather than the original PR contract (feedback-induced churn);
-- repeated review rounds fail to converge—continuing to raise marginal or speculative cases—or
-  review-driven scaffolding and tests grow disproportionately to the validated contract without
-  protecting new real invariants.
+- a new cross-module registry, parser, persistence rule, lifecycle, policy or owner outside the approved scope
+- changes to unrelated modules or user journeys that the PR's purpose cannot explain
+- the same defect returning through different representations after a local fix, or one fix creating another exception at the same boundary
+- further work driven by guards or tests added during review that outgrow the invariant they protect
 
-Do not use comment count, changed-line count, or elapsed time as the decision rule. Those numbers
-are warning signs. The stop is justified by a change in the kind of solution required or by
-non-converging review churn.
-A bounded adjustment to an existing owner already covered by the PR is still a local fix.
+Base the decision on the change required, regardless of comment count, diff size or elapsed time. Ask the maintainer only for open product, authorization or contract decisions.
 
 ## Apply the architecture stop
 
@@ -169,21 +133,14 @@ Recommend one default and present the applicable choices from the directions bel
 `(a) recommended vs. (b) alternative` forks (up to 3 per batch when more remain):
 
 - redesign the current PR when the shared change is necessary to meet its original contract;
-- restore or narrow the PR to a coherent deliverable, then move the broader work to a separate
-  issue and PR;
-- reject the review request when it has no supported path or material risk, or stop further review
-  rounds and proceed on the validated contract when remaining findings are low-signal churn.
-
-Ask the maintainer to choose. Do not select a redesign, split work, create an issue, or change a
-product or migration rule by inference. Approval must update the PR contract before an agent
-implements the chosen redesign.
+- restore or narrow the PR to a coherent deliverable, then move the broader work to a separate issue and PR.
 
 If the repository uses pause labels, propose `needs-human-decision` for an unsettled contract and
 `needs-architecture-review` for a structural redesign. Apply a label or post a pause comment only
 when the current request authorizes GitHub mutations. A pause comment must be in the repository's
 required language and contain the evidence and choices above.
 
-Resume only after the maintainer chooses a direction and the PR contract is updated to match it.
+Obtain explicit approval before redesigning, splitting work, creating an issue or changing a product or migration rule. Resume when the PR contract reflects that decision.
 
 ## Dispose of the review batch
 

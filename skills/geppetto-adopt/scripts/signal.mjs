@@ -1,8 +1,8 @@
-import { withTurnLock, turnStatePath, readTurnState } from './turn-messages.mjs';
+import { withTurnLock, turnStatePath, readTurnState, decisionPath } from './turn-messages.mjs';
 import { userTurnDecision } from './turn-checks.mjs';
 import { projectRecords } from './project-records.mjs';
 import { resolve } from 'node:path';
-import { randomUUID, createHash } from 'node:crypto';
+import { randomUUID } from 'node:crypto';
 import { cli, isMain, parseArgs, UsageError, jsonFile, projectRoot, learningPolicy, appendRecord } from './common.mjs';
 export { learningDefaults, learningPolicy } from './common.mjs';
 export const localRecords = projectRecords;
@@ -44,10 +44,10 @@ export async function recordSignal(root, input) {
   if (!/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(input.key ?? '') || !input.session?.trim() || !input.text?.trim()) throw new UsageError('Signal needs a slug key, session and text.');
   if (input.category === 'other' && !input.evidence?.trim()) throw new UsageError('other requires concrete evidence.');
   if (input.attributes !== undefined && (!input.attributes || typeof input.attributes !== 'object' || Array.isArray(input.attributes))) throw new UsageError('Secondary effects must be an attributes object.');
-  const hash = text => createHash('sha256').update(text).digest('hex'), sessionHash = hash(input.session), statePath = turnStatePath(root, input.session);
+  const statePath = turnStatePath(root, input.session);
   const { active, turn } = await withTurnLock(`${statePath}.lock`, async () => {
     const active = (await readTurnState(root, input.session, input.turn)) ?? {}, current = active.turn && (!input.turn || active.turn === input.turn);
-    const decision = current ? await jsonFile(resolve(root, '.geppetto/hook-state', `decision-${sessionHash}-${hash(active.turn)}.json`), {}) : {};
+    const decision = current ? await jsonFile(decisionPath(root, input.session, active.turn), {}) : {};
     if (current && active.userEpoch && active.userEpoch === active.epoch && decision.epoch !== active.epoch) {
       return { active, turn: null };
     }

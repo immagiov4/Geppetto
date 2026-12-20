@@ -101,6 +101,7 @@ test('SessionStart supplies a resolved command and minimal schema once, so an or
   const start = () => invoke(script, [], { cwd: root, input: JSON.stringify({ ...event, hook_event_name: 'SessionStart' }) });
   const result = start(); assert.equal(result.status, 0, result.stderr);
   const text = JSON.parse(result.stdout).hookSpecificOutput?.additionalContext; assert.ok(text);
+  assert.match(text, /plugin cache.*external repository.*blocked.*path.*key.*reason/i);
   assert.match(text, /--record-turn/); assert.match(text, /requirements.*changes.*feedback.*applies.*frustration.*applies/);
   assert.match(text, /what[\s\S]*on.*action[\s\S]*cause.*prevention/); assert.match(text, /startup/);
   assert.doesNotMatch(JSON.stringify(JSON.parse(start().stdout)), /--record-turn/);

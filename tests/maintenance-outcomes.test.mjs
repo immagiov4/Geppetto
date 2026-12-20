@@ -118,6 +118,7 @@ test('weekly curation fits a large resource journal into a Codex request and kee
   put(project, unread, '# Sample');
   put(project, read, '# Used');
   const ts = new Date().toISOString();
+  put(project, '.geppetto/config.json', {});
   put(project, '.geppetto/signals.jsonl', [unread, read].map((path, i) =>
     JSON.stringify({ key: 'lesson-' + i, status: 'resolved', reference: 'abc', paths: [path], ts })).join('\n'));
   put(project, '.geppetto/reads.jsonl', { path: resolve(project, read), kind: 'skill', ts, session: 'one' });
@@ -193,6 +194,8 @@ for (const mode of ['missing', 'optional', 'scope', 'skipped', 'refused-required
 test('curation names unreadable journal evidence and still reports on other projects', t => {
   const home = fixture(t), invalid = fixture(t), valid = fixture(t);
   put(home, '.geppetto/machine.json', { jobs: { 'curate-skills': { status: 'scheduled' } }, projects: { [invalid]: {}, [valid]: {} } });
+  put(invalid, '.geppetto/config.json', {});
+  put(valid, '.geppetto/config.json', {});
   put(invalid, '.geppetto/signals.jsonl', 'invalid journal row');
   put(home, 'node_modules/@openai/codex/bin/codex.js', fakeWeeklyCodex());
   const result = invoke('maintenance.mjs', ['--run', 'curate-skills'], {

@@ -122,6 +122,7 @@ for (const remainingMs of [14 * 60_000, 15 * 60_000]) test('an untimed trial nam
 test('a legacy pending delivery recovers the measured budget from its proposal', async t => {
   const project = fixture(t);
   const estimateEvidence = 'Comparable test runs in the weekly report.';
+  put(project, '.geppetto/config.json', {});
   put(project, '.geppetto/weekly-metrics/pending-delivery.json', {
     pr: 'https://github.com/fixture/project/pull/42', proposal: { ...proposal, estimateEvidence },
     remote: { repository: 'fixture/project' }, result: { adopt: true, before: 100, after: 79 },
@@ -136,6 +137,7 @@ test('a legacy pending delivery recovers the measured budget from its proposal',
 
 test('a delivery recovery receipt retains the default cap even when delivery is still blocked', async t => {
   const project = fixture(t);
+  put(project, '.geppetto/config.json', {});
   put(project, '.geppetto/weekly-metrics/pending-delivery.json', {
     pr: 'https://github.com/fixture/project/pull/42', proposal,
     remote: { repository: 'fixture/project' }, result: { adopt: true, before: 100, after: 79 },

@@ -1,9 +1,11 @@
-import { chmod, copyFile, mkdir, readFile, rename, unlink, writeFile, realpath } from 'node:fs/promises';
+import { chmod, copyFile, lstat, mkdir, readFile, rename, unlink, writeFile, realpath } from 'node:fs/promises';
 import { randomUUID } from 'node:crypto';
 import { constants } from 'node:fs';
 import { resolve, basename, dirname } from 'node:path';
 import { atomicJson, gitOutput, jsonFile, exists, run, UsageError, rejectSymlinks as memoryWritePath } from './common.mjs';
 import { memoryConfiguration } from './memory-config.mjs';
+import { samePath } from './codex-hook-trust.mjs';
+import { worktreePaths } from './project-records.mjs';
 import { bucketCatalog } from './memory-index.mjs';
 export const memoryQuestion = `Which memory should Geppetto use?
 1. Local Git folder (recommended): ~/geppetto-memory, shared by Claude and Codex, with history of every change; link to GitHub later.
@@ -192,9 +194,71 @@ export async function setupMemory(project, machine, { home, memoryChoice, execut
   }
   return ['native', 'none'].includes(memory.choice) ? null : { ...memory, buckets: linked };
 }
-export async function bridgeNativeMemory(project, machine, memory) {
+async function pathState(path) {
+  try { await lstat(path); return 'present'; }
+  catch (error) { return error.code === 'ENOENT' ? 'missing' : 'unknown'; }
+}
+
+// Only discard ownership records. The destination may be shared by other projects.
+export async function pruneNativeMemory(machine) {
+  if (!Object.keys(machine.nativeMemory ?? {}).length) return false;
+  const projects = Object.keys(machine.projects ?? {}), liveWorktrees = [];
+  const discovered = new Map();
+  let worktreeDiscoveryIncomplete = false;
+  for (const project of projects) {
+    const state = await pathState(project);
+    if (state !== 'present') { worktreeDiscoveryIncomplete = true; continue; }
+    const git = await pathState(resolve(project, '.git'));
+    if (git === 'unknown') worktreeDiscoveryIncomplete = true;
+    if (git !== 'present') continue;
+    try {
+      const paths = worktreePaths(project);
+      discovered.set(project, paths);
+      liveWorktrees.push(...paths);
+    } catch { worktreeDiscoveryIncomplete = true; }
+  }
+  let changed = false;
+  for (const [main, entry] of Object.entries(machine.nativeMemory)) {
+    const registered = projects.find(project => samePath(project, main));
+    const mainState = await pathState(main);
+    if (mainState === 'unknown' || (mainState === 'missing' && (registered || worktreeDiscoveryIncomplete))) continue;
+    // Older versions recorded linked checkouts as separate top-level owners.
+    if (!registered && liveWorktrees.some(path => samePath(path, main))) continue;
+    const checkouts = Object.keys(entry.worktrees ?? {});
+    let linked = [];
+    if (mainState === 'present' && checkouts.length) {
+      const git = await pathState(resolve(main, '.git'));
+      if (git === 'unknown') continue;
+      if (git === 'present') {
+        try { linked = discovered.get(registered) ?? worktreePaths(main); }
+        catch { continue; } // The registration may still exist on an offline volume.
+      }
+    }
+    for (const checkout of checkouts) {
+      if (!linked.some(path => samePath(path, checkout)) && await pathState(checkout) === 'missing') {
+        delete entry.worktrees[checkout];
+        changed = true;
+      }
+    }
+    if (!Object.keys(entry.worktrees ?? {}).length) {
+      if (entry.worktrees) delete entry.worktrees;
+      if (!registered && (mainState === 'missing' || !Object.keys(entry).length)) {
+        delete machine.nativeMemory[main];
+        changed = true;
+      }
+    }
+  }
+  return changed;
+}
+
+export async function bridgeNativeMemory(project, machine, memory, main = project) {
   const path = resolve(project, '.claude/settings.local.json');
-  const owned = machine.nativeMemory?.[project];
+  const entry = machine.nativeMemory?.[main];
+  const linked = project !== main;
+  // Older installations used a top-level key for each live checkout.
+  const owned = linked
+    ? entry?.worktrees?.[project] ?? machine.nativeMemory?.[project]
+    : entry?.value ? entry : undefined;
   if (!memory) {
     if (!owned) return;
     await memoryWritePath(path);
@@ -204,7 +268,16 @@ export async function bridgeNativeMemory(project, machine, memory) {
       else settings.autoMemoryDirectory = owned.previous;
       await atomicJson(path, settings);
     }
-    delete machine.nativeMemory[project]; return;
+    if (linked) {
+      delete machine.nativeMemory[project];
+      delete entry?.worktrees?.[project];
+    } else {
+      delete entry.value;
+      delete entry.previous;
+    }
+    if (entry?.worktrees && !Object.keys(entry.worktrees).length) delete entry.worktrees;
+    if (entry && !Object.keys(entry).length) delete machine.nativeMemory[main];
+    return;
   }
   const bucket = memory.buckets.find(name => name.toLowerCase() !== 'preferences');
   if (!bucket || !memory.localPath) return;
@@ -214,6 +287,12 @@ export async function bridgeNativeMemory(project, machine, memory) {
   if (owned && settings.autoMemoryDirectory !== owned.value) throw new Error('Claude autoMemoryDirectory changed; reconcile its ownership before installation.');
   await memoryWritePath(value); await mkdir(value, { recursive: true });
   machine.nativeMemory ??= {};
-  machine.nativeMemory[project] = { previous: owned ? owned.previous : settings.autoMemoryDirectory, value };
+  const record = { previous: owned ? owned.previous : settings.autoMemoryDirectory, value };
+  const owner = machine.nativeMemory[main] ??= {};
+  if (linked) {
+    owner.worktrees ??= {};
+    owner.worktrees[project] = record;
+    delete machine.nativeMemory[project];
+  } else Object.assign(owner, record);
   settings.autoMemoryDirectory = value; await atomicJson(path, settings);
 }

@@ -15,6 +15,7 @@ const readEvent = (root, path) => ({ cwd: root, session_id: 'reads', hook_event_
 
 test('R1: same-session user corrections are retained and qualify immediately without inflating sessions', async t => {
   const root = fixture(t), starts = [], launch = async event => starts.push(event);
+  put(root, '.geppetto/config.json', {});
   await recordSignal(root, observation('same-problem'), { launch });
   put(root, '.geppetto/turns.jsonl', rows([{ sessionId: 'session', turnId: 'correction', feedback: { applies: true } }]));
   for (const text of ['First user correction', 'Further user correction']) {

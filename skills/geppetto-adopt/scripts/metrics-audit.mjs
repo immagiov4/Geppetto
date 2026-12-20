@@ -7,7 +7,7 @@ import { resourceHost, sizeRoot } from './resource-metrics.mjs';
 import { dirname, isAbsolute, relative, resolve, sep } from 'node:path';
 import { appendRecord, cli, exists, isMain, jsonFile, run, userHome, UsageError } from './common.mjs';
 import { weeklyReportState } from './weekly-report.mjs';
-import { projectDataPath, projectRecords, worktreePaths } from './project-records.mjs';
+import { projectDataPath, projectRecords, projectStorage, worktreePaths } from './project-records.mjs';
 
 const auditTimeout = 115000;
 const executeFile = promisify(execFile);
@@ -44,8 +44,8 @@ const waitMs = (start, end) => {
 
 async function auditSizes(project, rows, now, home) {
   const { metrics } = await jsonFile(resolve(project, '.geppetto/config.json'), {});
-  const gitData = projectDataPath(project, '');
-  const gitRoots = gitData === resolve(project, '.geppetto') ? [] : [dirname(gitData), ...worktreePaths(project)];
+  const { directory, git } = projectStorage(project);
+  const gitRoots = git ? [dirname(directory), ...worktreePaths(project)] : [];
   const t3Root = resolve(home, '.t3/worktrees'), containers = new Set();
   const individualRoots = gitRoots.filter(path => {
     const relativePath = relative(t3Root, path);

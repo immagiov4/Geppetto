@@ -10,7 +10,7 @@ export const checkpoints = ['local', 'contract-gap', 'architecture-stop', 'unsup
 export const checkpointHint = `feedback.checkpoint must be one of ${checkpoints.join(', ')} when feedback.applies is true.`;
 export function feedbackReminder(round, awaitingReview = false) {
   const escalation = round > 1 ? `Review round #${round} in the consecutive findings streak${awaitingReview ? ' if this review reports findings' : ''}. Check previously patched areas before repeating the fix and review cycle. ` : '';
-  return `${escalation}Use $receive-work-feedback. Classify each finding as a local defect, contract gap, architecture gap or unsupported. Run the Scope Checkpoint before editing or delegating fixes or another review. If the class or area recurs, apply Architecture Stop and ask the maintainer to choose the next step.${round > 1 ? ` ${checkpointHint}` : ''}`;
+  return `${escalation}Use $receive-work-feedback. Classify each finding as a local defect, contract gap, architecture gap or unsupported. Run the Scope Checkpoint before editing or delegating fixes or another review. Close refuted findings unless new evidence challenges the rebuttal. Apply Architecture Stop when a supported fix exceeds scope. Ask the maintainer only for open product, authorization or contract decisions.${round > 1 ? ` ${checkpointHint}` : ''}`;
 }
 
 const feedbackPath = (root, session) => `${turnStatePath(root, session)}.review-feedback.json`;

@@ -26,7 +26,7 @@ Source procedures live in `skills/`; root manifests expose the plugin. `install.
 | Memory listing and configuration | `memory-hook.mjs`, `memory-config.mjs` |
 | Memory installation and Claude native directory ownership | `memory-setup.mjs` |
 | Cross-machine maintenance registrations | `memory-jobs.mjs` |
-| Shared repository journals, legacy recovery | `project-records.mjs` |
+| Checkout state, shared journals and legacy recovery | `project-records.mjs` |
 | Hook telemetry | `hook-events.mjs` |
 | Evidence keys, categories, merging and proposals | `signal.mjs`, `learning-defaults.json` |
 | Read/outcome reports and companion compilation | `audit.mjs`, `maintenance.mjs` |
@@ -38,7 +38,11 @@ Tests exercise public script and hook flows with temporary repositories and inje
 
 ## Inspectability
 
-The Hermes adapter asks the active model to record applicable feedback or frustration using the canonical turn command. Native completion writes the result to `turns.jsonl`; correlate it with `learningGate` and `turnGate` entries in `hook-events.jsonl` by session and turn ID. For a non-Git Hermes profile these journals are under `.geppetto/`; Git projects use the shared Git Geppetto directory. Hermes completion observes unresolved outcomes but cannot block the response. Ordinary steering does not need a record. Substantive corrections prompt learning even without frustration. A non-Git profile only offers a lesson when its configured Git memory repository can verify the edit. The journal retains the session ID from turn entry even if Hermes rotates the session during inference.
+An adopted project keeps hook state in `.geppetto/hook-state/`. Without adoption, global hooks keep state under `geppetto/` in the checkout's Git directory (`git rev-parse --git-dir`). They leave the working tree clean. Git journals live under `geppetto/` in the shared directory (`git rev-parse --git-common-dir`), so linked worktrees share history while each keeps its own active gates.
+
+Outside Git, adopted projects keep journals in `.geppetto/`. Other folders use `~/.geppetto/ephemeral/` for both state and journals. Each key combines the device, directory identifier and creation time. If the file system returns zero for the identifier, Geppetto uses the canonical path instead. After 30 days of inactivity, cleanup removes `hook-state/` and keeps journals so closed signals stay closed.
+
+The Hermes adapter asks the active model to record applicable feedback or frustration using the canonical turn command. Native completion writes the result to `turns.jsonl`; correlate it with `learningGate` and `turnGate` entries in `hook-events.jsonl` by session and turn ID. Hermes completion observes unresolved outcomes but cannot block the response. Ordinary steering does not need a record. Substantive corrections prompt learning even without frustration. A non-Git profile only offers a lesson when its configured Git memory repository can verify the edit. The journal retains the session ID from turn entry even if Hermes rotates the session during inference.
 
 Hermes records edit attribution as unknown because its native adapter does not observe the edit gate. If learning finalization fails, the turn decision remains in the journal and the hook log records the error.
 

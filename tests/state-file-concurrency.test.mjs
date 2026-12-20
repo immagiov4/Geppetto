@@ -11,9 +11,10 @@ import { learningEvent } from '../skills/geppetto-adopt/scripts/learn-nudge.mjs'
 import { turnStatePath, withTurnLock } from '../skills/geppetto-adopt/scripts/turn-messages.mjs';
 
 test('learning activity releases its real state reader before a session writer replaces the snapshot', { timeout: 15000 }, async t => {
-  const root = fixture(t), session = 'shared-state', path = turnStatePath(root, session), lock = `${path}.lock`;
+  const root = fixture(t), session = 'shared-state';
   const state = { turn: 'parent', userEpoch: 'message', epoch: 'initial' };
   put(root, '.geppetto/config.json', { hooks: { learnNudge: { enabled: true } } });
+  const path = turnStatePath(root, session), lock = `${path}.lock`;
   await atomicJson(path, state);
   let entered, release, contended;
   const opened = new Promise(done => { entered = done; }), held = new Promise(done => { release = done; }), waiting = new Promise(done => { contended = done; });

@@ -1,12 +1,27 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { fixture, git, invoke, put } from './helpers.mjs';
+import { fixture, get, git, invoke, put } from './helpers.mjs';
+import { existsSync, readdirSync } from 'node:fs';
+import { resolve } from 'node:path';
 import { handleEvent } from '../skills/geppetto-adopt/scripts/hook.mjs';
 import { projectRecords, worktreePaths } from '../skills/geppetto-adopt/scripts/project-records.mjs';
 
 test('Unix worktree discovery rejects ambiguous paths when Git lacks -z', { skip: process.platform === 'win32' }, () => {
   const legacyGit = (_, args) => args.includes('-z') ? { status: 129 } : { status: 0, stdout: 'worktree /repo/line\nbreak\nHEAD abc\n\n' };
   assert.throws(() => worktreePaths('/repo', legacyGit), /worktree list --porcelain -z/);
+});
+
+test('non-Git recovery reads old journals without creating or changing local files', async t => {
+  const root = fixture(t);
+  const local = resolve(root, '.geppetto');
+  assert.deepEqual(await projectRecords(root, 'metrics'), []);
+  assert.equal(existsSync(local), false);
+  const row = { key: 'prior', value: 3 };
+  put(local, 'metrics.jsonl', row);
+  assert.deepEqual(await projectRecords(root, 'metrics', { recover: false }), []);
+  assert.deepEqual(await projectRecords(root, 'metrics'), [row]);
+  assert.deepEqual(readdirSync(local), ['metrics.jsonl']);
+  assert.equal(get(local, 'metrics.jsonl'), JSON.stringify(row));
 });
 
 test('namespaced T3 launches and waits record delegate time without task text', async t => {
@@ -58,6 +73,7 @@ test('native hook pairs completed calls once and drops command arguments', async
 test('report merges overlapping host spans while retaining elapsed resource time and decision evidence', async t => {
   const cwd = fixture(t);
   const { metricsAudit } = await import('../skills/geppetto-adopt/scripts/metrics-audit.mjs');
+  put(cwd, '.geppetto/config.json', {});
   const timestamp = '2026-11-18T00:05:05.000Z';
   const span = (startedAt, endedAt, host) => ({ ts: timestamp, kind: 'delegate', key: 'wait_agent', host,
     startedAt, endedAt, durationMs: endedAt - startedAt });

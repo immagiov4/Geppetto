@@ -1,4 +1,5 @@
 import './setup.mjs';
+import { projectDataPath } from '../skills/geppetto-adopt/scripts/project-records.mjs';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtempSync, mkdirSync, cpSync, writeFileSync, readFileSync, rmSync } from 'node:fs';
@@ -88,8 +89,10 @@ test('Hermes requests positive-only decisions on entry and records direct turns 
     bridge('finish', 'standalone');
     const rows = readFileSync(join(root, '.geppetto/turns.jsonl'), 'utf8').trim().split('\n').map(JSON.parse);
     assert.deepEqual(rows.map(row => [row.sessionId, row.turnId, row.userCorrection]), [
-      ['a', 'correction', true], ['a', 'learning-error', true], ['a', 'late-signal', true], ['a', 'standalone', true],
+      ['a', 'correction', true], ['a', 'learning-error', true], ['a', 'late-signal', true],
     ]);
+    const standalone = JSON.parse(readFileSync(projectDataPath(root, 'turns.jsonl'), 'utf8'));
+    assert.deepEqual([standalone.sessionId, standalone.turnId, standalone.userCorrection], ['a', 'standalone', true]);
     assert.deepEqual(rows[0].requirements, correction.requirements);
     assert.equal(rows[0].edited, null, 'Hermes does not observe edits through the turn gate');
     assert.ok(next.learning, 'the next turn recovers the deferred reminder');

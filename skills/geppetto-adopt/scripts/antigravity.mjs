@@ -1,3 +1,4 @@
+import { stateRoot } from './project-records.mjs';
 import { createHash } from 'node:crypto';
 import { mkdir, unlink } from 'node:fs/promises';
 import { dirname, resolve } from 'node:path';
@@ -48,7 +49,7 @@ export function normalizeAntigravityEvent(event) {
 }
 
 const pendingContextPath = (root, sessionId) =>
-  resolve(root, '.geppetto/hook-state', `ag-context-${digest(sessionId)}.json`);
+  resolve(stateRoot(root), 'hook-state', `ag-context-${digest(sessionId)}.json`);
 
 async function queuePendingContext(root, sessionId, text) {
   if (!sessionId || typeof text !== 'string' || !text.trim()) return;
@@ -78,7 +79,7 @@ async function drainPendingContext(root, sessionId) {
 const injectSystemMessage = text => text ? { injectSteps: [{ systemMessage: { systemMessage: text } }] } : {};
 
 const sessionStatePath = (root, sessionId) =>
-  resolve(root, '.geppetto/hook-state', `ag-session-${digest(sessionId)}.json`);
+  resolve(stateRoot(root), 'hook-state', `ag-session-${digest(sessionId)}.json`);
 
 async function readSessionState(root, sessionId) {
   if (!sessionId) return null;
