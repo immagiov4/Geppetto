@@ -27,7 +27,7 @@ Use durable reviewer-accessible attachments, commit permalinks, check runs or ap
 
 Before drafting or revising `## 👁️ Inspectability` and `## 🧪 Testing`, follow the [PR rule in geppetto-x-ray](../geppetto-x-ray/SKILL.md#prs-merge-requests-and-tickets). Report CI and applicable analysis together, tied to the tested head. Link detailed records instead of pasting logs.
 
-Omit `## Merge impact` for routine, reversible changes. Otherwise put it last. Start by naming the existing users or systems affected and what changes for them when this merges. Then explain what a revert restores and what it leaves behind. Use `## ⚠️ Merge impact` for effects that are hard to undo, such as deleted data. Move pre-existing bugs to Details and checks to Testing. Remove generic warnings.
+Use `## Merge impact` only when existing users or systems face a significant change in how a feature works, even if it is reversible. Omit it for bug fixes and routine edits. Put it last. In that section, give **Before → After** for the affected users, then say what they need to do. Explain what a revert restores and what it leaves behind. Use `## ⚠️ Merge impact` for effects that are hard to undo. Keep open bugs in Details, checks in Testing and generic warnings out.
 
 Refine the language with the selected writing skill while preserving required format and evidence. If a decision trail is needed, use the existing show-me-your-work procedure rather than inventing a new log format.
 

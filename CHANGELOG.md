@@ -2,7 +2,7 @@
 
 ## 0.38.5
 
-- PRs, merge requests and tickets now use one rule for Inspectability. It explains where maintainers can follow normal operation and diagnose failures. Author checks and results go in Testing. Merge impact covers concrete effects on existing users or systems and what a revert can restore.
+- PRs, merge requests and tickets now use one rule for Inspectability. It explains where maintainers can follow normal operation and diagnose failures. Author checks and results go in Testing. Merge impact compares significant changes for existing users and explains what they need to do. Bug fixes omit it.
 - Update the Geppetto plugins and rerun the Codex installer to approve the updated hooks.
 
 ## 0.38.4
