@@ -17,7 +17,7 @@ test('Antigravity preflight stops before any other marketplace update', async t 
   t.after(() => restoreEnv(env));
   put(home, '.geppetto/install.json', { installations: { claude: { plugin: true }, codex: { plugin: true }, antigravity: { plugin: true } } });
   for (const name of ['claude', 'codex']) put(home, name + (process.platform === 'win32' ? '.exe' : ''), '');
-  process.env.PATH = home + delimiter + env.PATH;
+  process.env.PATH = home + delimiter + (process.env.PATH ?? '');
   const calls = [];
   const upgrade = () => installWeeklyRelease({ home, version, merged, execute: (_, args) => calls.push(args) });
   await assert.rejects(upgrade(), /Antigravity plugin checkout is missing/);
@@ -33,7 +33,7 @@ test('Antigravity preflight stops before any other marketplace update', async t 
 test('weekly delivery finishes both plugin upgrades before verification and rejects remaining T3 drift', async t => {
   const home = resolve(fixture(t), 'claude-home'), env = { ...process.env };
   t.after(() => restoreEnv(env));
-  process.env.PATH = home + delimiter + env.PATH;
+  process.env.PATH = home + delimiter + (process.env.PATH ?? '');
   process.env.CODEX_HOME = resolve(home, '.codex');
   process.env.CLAUDE_CONFIG_DIR = resolve(home, '.claude');
   const cache = name => resolve(home, '.' + name, 'plugins/cache/geppetto/geppetto', version);
@@ -74,7 +74,7 @@ test('weekly delivery finishes both plugin upgrades before verification and reje
 for (const scope of ['project-only', 'user']) test(scope + ' weekly delivery uses the current verifier against the merged release', async t => {
   const home = fixture(t), project = fixture(t), env = { ...process.env };
   t.after(() => restoreEnv(env));
-  process.env.PATH = home + delimiter + env.PATH;
+  process.env.PATH = home + delimiter + (process.env.PATH ?? '');
   process.env.CLAUDE_CONFIG_DIR = resolve(home, '.claude');
   put(home, process.platform === 'win32' ? 'claude.exe' : 'claude', '');
   const cache = resolve(home, '.claude/plugins/cache/geppetto/geppetto', version);
@@ -123,7 +123,7 @@ test('weekly recovery checks an older installer without the unsupported source f
 test('weekly recovery accepts a newer Claude copy without comparing it to the old release', async t => {
   const home = fixture(t), project = fixture(t), env = { ...process.env }, version = '0.39.0';
   t.after(() => restoreEnv(env));
-  process.env.PATH = home + delimiter + env.PATH;
+  process.env.PATH = home + delimiter + (process.env.PATH ?? '');
   process.env.CLAUDE_CONFIG_DIR = resolve(home, '.claude');
   put(home, process.platform === 'win32' ? 'claude.exe' : 'claude', '');
   const cache = resolve(home, '.claude/plugins/cache/geppetto/geppetto');
@@ -261,7 +261,7 @@ test('one isolated upgrade PR survives retries and stays pending after merge unt
 test('agents plugin updates use the Codex CLI and cache but keep the installer target', async t => {
   const home = fixture(t), env = { ...process.env };
   t.after(() => restoreEnv(env));
-  process.env.PATH = home + delimiter + env.PATH;
+  process.env.PATH = home + delimiter + (process.env.PATH ?? '');
   process.env.CODEX_HOME = resolve(home, 'codex-home');
   const cli = process.platform === 'win32' ? 'codex.exe' : 'codex';
   put(home, cli, '');
