@@ -1,4 +1,4 @@
-import { mkdir, mkdtemp, rename, rm, unlink } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rename, rm, unlink } from 'node:fs/promises';
 import { resolve } from 'node:path';
 import { exists, gitOutput, jsonFile, rejectSymlinks, userHome } from './common.mjs';
 import { learningCommand } from './learn-runner.mjs';
@@ -39,7 +39,10 @@ export async function installWeeklyRelease({ cwd, version, merged, execute, home
     const owners = Object.keys(local.installations ?? {}).filter(target => targets[target]);
     if (owners.length) projects.push({ project, local, owners });
   }
-  for (const target of ['claude', 'codex', 'agents', 'antigravity', 'opencode']) {
+  const installs = [], checks = [];
+  let pluginSource, release;
+  const reference = () => release ??= releaseSource(home, cwd, version, merged, execute);
+  for (const target of ['antigravity', 'claude', 'codex', 'agents', 'opencode']) {
     const harness = target === 'agents' ? 'codex' : target;
     const userAhead = /^\d+\.\d+\.\d+$/.test(manifest.source?.version ?? '') &&
       manifest.source.version.localeCompare(version, 'en', { numeric: true }) > 0;
@@ -48,7 +51,7 @@ export async function installWeeklyRelease({ cwd, version, merged, execute, home
     if (!installed && !projectInstallations.length) continue;
     let source;
     if (!installed?.plugin && !projectInstallations.length) {
-      source = await releaseSource(home, cwd, version, merged, execute);
+      source = await reference();
     } else if (target === 'antigravity') {
       source = resolve(home, '.gemini/config/plugins/geppetto');
       if (!await exists(source)) throw new Error('The registered Antigravity plugin checkout is missing.');
@@ -63,15 +66,21 @@ export async function installWeeklyRelease({ cwd, version, merged, execute, home
       const invoke = args => execute(command.executable, [...command.prefix, ...args], cwd, installTimeout);
       invoke(target === 'claude' ? ['plugin', 'marketplace', 'update', 'geppetto'] : ['plugin', 'marketplace', 'upgrade', 'geppetto']);
       invoke(target === 'claude' ? ['plugin', 'update', plugin] : ['plugin', 'add', plugin]);
-      const toolHome = harness === 'codex' && process.env.CODEX_HOME || resolve(home, '.' + harness);
+      const toolHome = (harness === 'codex' ? process.env.CODEX_HOME : process.env.CLAUDE_CONFIG_DIR) || resolve(home, '.' + harness);
       source = resolve(toolHome, 'plugins/cache/geppetto/geppetto', version);
     }
     if ((await jsonFile(resolve(source, 'plugin.json'), {})).version !== version) throw new Error(`${target} did not install Geppetto ${version}.`);
+    if (installed?.plugin || projectInstallations.length) pluginSource ??= source;
+    installs.push({ target, harness, installed, projectInstallations, source });
+  }
+  // Any installer can approve Codex hooks, so finish all plugin updates first.
+  for (const { target, harness, installed, projectInstallations, source } of installs) {
     if (installed) {
-      const userSource = installed.plugin ? source : await releaseSource(home, cwd, version, merged, execute);
+      const userSource = installed.plugin ? source : await reference();
       const args = [resolve(userSource, 'skills/geppetto-adopt/scripts/install.mjs'), '--target', target, '--user', ...(installed.plugin ? ['--plugin-hooks'] : [])];
-      execute(process.execPath, [...args, '--check-update'], cwd, installTimeout);
       execute(process.execPath, args, cwd, installTimeout);
+      const supportsSource = (await readFile(args[0], 'utf8').catch(() => '')).includes("'--source'");
+      checks.push([...args, '--check-update', ...(supportsSource ? ['--source', await reference()] : [])]);
     }
     if (harness === 'codex' && !installed?.plugin && projectInstallations.length) {
       const { approveCodexHooks } = await import('./install.mjs');
@@ -80,6 +89,13 @@ export async function installWeeklyRelease({ cwd, version, merged, execute, home
       }
     }
   }
+
+  // A stale plugin cannot reliably check its own files or provide the verifier.
+  if (pluginSource) {
+    const source = await reference();
+    checks.unshift([resolve(import.meta.dirname, 'update-check.mjs'), '--verify', '--source', source]);
+  }
+  for (const args of checks) execute(process.execPath, args, cwd, installTimeout);
 
   const upgrades = [];
   for (const { project, local, owners } of projects) {
@@ -91,7 +107,7 @@ export async function installWeeklyRelease({ cwd, version, merged, execute, home
       if (/^\d+\.\d+\.\d+$/.test(installed ?? '') && installed.localeCompare(version, 'en', { numeric: true }) >= 0) {
         result = { acceptance: await installedCopyMatches(project, local, targets) ? 'installed' : 'local-changes' };
       } else {
-        const source = await releaseSource(home, cwd, version, merged, execute);
+        const source = await reference();
         result = await proposeUpgrade({ project, manifest: local, target: targets[0], version, merged, source, execute, resolveRemote });
       }
     } catch (error) {

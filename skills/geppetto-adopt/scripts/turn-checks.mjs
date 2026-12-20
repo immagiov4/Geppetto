@@ -40,6 +40,7 @@ export const delegationTool = event => toolName(event).replace(/^mcp__.+__/, '')
 export const reviewDispatch = event => delegationTool(event) === 'delegate_task' && event.tool_input?.role === 'review';
 const nativeFileWriter = /^(write|edit|multiedit|apply_patch|(?:mcp__\w+__)?(?:write_file|write_text_file|append_file|edit_file|patch_file|create_file|delete_file|move_file))$/i;
 const shellTool = /^(bash|powershell|exec_command|shell_command|shell|run_command)$/i;
+export const isShellTool = event => shellTool.test(toolName(event));
 const fileCommands = /^(?:set-content|add-content|clear-content|out-file|new-item|remove-item|move-item|copy-item|rename-item|rm|rmdir|mkdir|mv|cp|touch|tee|truncate|del|erase|ren)$/i;
 export const nativeFileTool = event => nativeFileWriter.test(toolName(event));
 // Native agents have no structured role. Apply the same turn check as an untyped T3 task.

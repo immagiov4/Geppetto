@@ -9,7 +9,7 @@
       "name": "geppetto",
       "source": "./",
       "description": "Portable engineering skills and deterministic gates.",
-      "version": "0.38.5"
+      "version": "0.39.0"
     }
   ]
 }

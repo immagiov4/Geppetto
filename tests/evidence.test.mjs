@@ -11,11 +11,16 @@ import { learningFileTool } from '../skills/geppetto-adopt/scripts/learner-tools
 import { defaultConfig } from '../skills/geppetto-adopt/scripts/common.mjs';
 import { learningAudit } from '../skills/geppetto-adopt/scripts/audit.mjs';
 import { handleEvent, recordTurn } from '../skills/geppetto-adopt/scripts/hook.mjs';
+function adoptedProject(t) {
+  const root = fixture(t);
+  put(root, '.geppetto/config.json', {});
+  return root;
+}
 const rows = records => records.map(JSON.stringify).join('\n') + '\n';
 const observation = (key, session, extra = {}) => ({ key, session, category: 'efficiency', text: 'Synthetic repeated work', ...extra });
 test('approved defaults preserve ordered assignment and secondary effects remain attributes', async t => {
   assert.deepEqual(defaultConfig().categories.map(row => row.id), ['security', 'verification', 'workflow', 'efficiency', 'communication', 'behavior']);
-  const root = fixture(t), attributes = { episode: 'synthetic-episode', effects: ['frustration', 'rework'], note: 'token=synthetic-secret' };
+  const root = adoptedProject(t), attributes = { episode: 'synthetic-episode', effects: ['frustration', 'rework'], note: 'token=synthetic-secret' };
   const result = invoke('signal.mjs', ['Synthetic episode', '--key', 'episode', '--session', 'one', '--category', 'workflow', '--attributes', JSON.stringify(attributes)], { cwd: root });
   assert.equal(result.status, 0, result.stderr);
   const entry = (await signalArchive(root))[0];
@@ -44,7 +49,7 @@ test('shell read telemetry ignores neighboring writes and listings and records p
 });
 
 test('audit limits read observations by the selected window and includes personal evidence in maintenance', async t => {
-  const root = fixture(t), home = fixture(t), memory = fixture(t);
+  const root = adoptedProject(t), home = fixture(t), memory = fixture(t);
   put(home, '.geppetto/config.json', { memory: { localPath: memory, repo: memory } });
   put(memory, 'index.md', '# Index'); put(memory, 'buckets/preferences/page.md', '# Public'); put(memory, 'buckets/private/page.md', '# Private');
   put(root, '.geppetto/reads.jsonl', rows([{ ts: '2026-10-01T00:00:00Z', path: resolve(memory, 'buckets/preferences/page.md'), session: 'one', kind: 'memory' }]));
@@ -71,7 +76,7 @@ test('replacing categories in config changes validation without changing code', 
 });
 
 test('curation proposes a class only with three other keys across sessions, and merge preserves independent evidence', async t => {
-  const root = fixture(t), launch = async () => {}, category = { id: 'proposed-class', definition: 'A shared class.', score: 'Count supported keys and sessions.' };
+  const root = adoptedProject(t), launch = async () => {}, category = { id: 'proposed-class', definition: 'A shared class.', score: 'Count supported keys and sessions.' };
   for (const [key, session] of [['first', 'one'], ['second', 'two'], ['third', 'two']]) await recordSignal(root, observation(key, session, { category: 'other', evidence: 'fixture.log:1' }), { launch });
   await assert.rejects(maintainEvidence(root, { action: 'category', keys: ['first', 'second'], category, reason: 'Shared class' }), /three/);
   await maintainEvidence(root, { action: 'category', keys: ['first', 'second', 'third'], category, reason: 'All evidence documents a common cause.' });
@@ -83,7 +88,7 @@ test('curation proposes a class only with three other keys across sessions, and 
 });
 
 test('only open keys are offered and one key counts once in each session', async t => {
-  const root = fixture(t), starts = [], launch = async event => starts.push(event);
+  const root = adoptedProject(t), starts = [], launch = async event => starts.push(event);
   await recordSignal(root, observation('redo', 'one'), { launch });
   await recordSignal(root, observation('redo', 'one'), { launch });
   assert.equal((await signalArchive(root)).length, 1); assert.equal(starts.length, 0);
@@ -100,7 +105,7 @@ test('only open keys are offered and one key counts once in each session', async
 });
 
 test('user provenance comes from flagged feedback or frustration, agent threshold and open limit are configurable', async t => {
-  const root = fixture(t), starts = [], launch = async event => starts.push(event);
+  const root = adoptedProject(t), starts = [], launch = async event => starts.push(event);
   await assert.rejects(recordSignal(root, observation('user-fix', 'u', { source: 'user' }), { launch }), /turn record/);
   put(root, '.geppetto/turns.jsonl', rows([{ sessionId: 'u', turnId: 'turn', feedback: { applies: true } }]));
   await recordSignal(root, observation('user-fix', 'u', { turn: 'turn', source: 'user' }), { launch }); assert.equal(starts.length, 0);
@@ -112,21 +117,21 @@ test('user provenance comes from flagged feedback or frustration, agent threshol
 });
 
 test('review feedback on a completed turn retains agent provenance when the user message was unflagged', async t => {
-  const root = fixture(t), starts = [];
+  const root = adoptedProject(t), starts = [];
   put(root, '.geppetto/turns.jsonl', rows([{ sessionId: 'review', turnId: 'old', feedback: { applies: true }, decisions: [{ decision: { feedback: { applies: false }, frustration: { applies: false } } }, { decision: { feedback: { applies: true } } }] }]));
   const entry = await recordSignal(root, observation('review-result', 'review', { turn: 'old' }), { launch: async event => starts.push(event) });
   assert.equal(entry.source, 'agent'); assert.equal(starts.length, 0);
 });
 
 test('agent-discovered observations keep their threshold during a flagged user turn', async t => {
-  const root = fixture(t), starts = [];
+  const root = adoptedProject(t), starts = [];
   put(root, '.geppetto/turns.jsonl', rows([{ sessionId: 'mixed', feedback: { applies: true } }]));
   const entry = await recordSignal(root, observation('agent-discovery', 'mixed', { source: 'agent' }), { launch: async event => starts.push(event) });
   assert.equal(entry.source, 'agent'); assert.equal(starts.length, 0);
 });
 
 test('an unrelated below-threshold key does not relaunch learning for an older pending key', async t => {
-  const root = fixture(t), starts = [], launch = async event => starts.push(event);
+  const root = adoptedProject(t), starts = [], launch = async event => starts.push(event);
   put(root, '.geppetto/turns.jsonl', rows([{ sessionId: 'user', feedback: { applies: true } }]));
   await recordSignal(root, observation('user-pending', 'user'), { launch });
   await recordSignal(root, observation('agent-once', 'agent'), { launch });
@@ -134,7 +139,7 @@ test('an unrelated below-threshold key does not relaunch learning for an older p
 });
 
 test('category boundary lists supported categories and requires concrete evidence for other; legacy metrics remain readable', async t => {
-  const root = fixture(t);
+  const root = adoptedProject(t);
   const bad = invoke('signal.mjs', ['problem', '--key', 'bad', '--session', 's', '--category', 'invented'], { cwd: root });
   assert.equal(bad.status, 2); assert.match(bad.stderr, /security.*verification.*workflow.*efficiency.*communication.*behavior.*other/);
   await assert.rejects(recordSignal(root, observation('misc', 's', { category: 'other' })), /evidence/);
@@ -160,7 +165,7 @@ test('PostToolUse records successful memory and skill reads only, without retain
 });
 
 test('outcome audit reopens evidence recurring after a change and flags changed pages never read since it', async t => {
-  const root = fixture(t), home = fixture(t), path = 'skills/lesson/SKILL.md';
+  const root = adoptedProject(t), home = fixture(t), path = 'skills/lesson/SKILL.md';
   put(root, '.geppetto/signals.jsonl', rows([
     { id: 'a', key: 'redo', session: 'one', category: 'efficiency', source: 'agent', status: 'open', ts: '2026-10-01T00:00:00Z' },
     { key: 'redo', status: 'resolved', reference: 'abc', paths: [path], ts: '2026-10-02T00:00:00Z' },

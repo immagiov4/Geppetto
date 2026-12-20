@@ -1,3 +1,4 @@
+import { stateRoot } from './project-records.mjs';
 import { createReadStream } from 'node:fs';
 import { stat } from 'node:fs/promises';
 import { dirname, resolve } from 'node:path';
@@ -9,8 +10,10 @@ import { randomUUID, createHash } from 'node:crypto';
 
 // Native hooks allow 30 seconds. Leave five seconds for abort, cleanup and output.
 export const hookWorkBudgetMs = 25_000;
-const digest = text => createHash('sha256').update(text).digest('hex'); export const decisionPath = (root, session, turn) => resolve(root, '.geppetto/hook-state', `decision-${digest(session)}-${digest(turn)}.json`);
-export const currentDecision = decision => decision && typeof decision.epoch === 'string' && decision.value && Array.isArray(decision.decisions) && decision.decisions.length ? decision : null; export const turnStatePath = (root, session, turn) => resolve(root, '.geppetto/hook-state', `review-turn-${digest(session)}${turn ? '-' + digest(turn) : ''}.json`);
+const digest = text => createHash('sha256').update(text).digest('hex');
+export const decisionPath = (root, session, turn) => resolve(stateRoot(root), 'hook-state', `decision-${digest(session)}-${digest(turn)}.json`);
+export const currentDecision = decision => decision && typeof decision.epoch === 'string' && decision.value && Array.isArray(decision.decisions) && decision.decisions.length ? decision : null;
+export const turnStatePath = (root, session, turn) => resolve(stateRoot(root), 'hook-state', `review-turn-${digest(session)}${turn ? '-' + digest(turn) : ''}.json`);
 export const promptFingerprint = text => digest(text.trim().replace(/\r\n/g, '\n'));
 export const isT3Notification = text => /^\[T3 Code: [^\r\n]+, not the user\.\]\r?\n\r?\n/.test(text);
 export async function readTurnState(root, session, turn) {

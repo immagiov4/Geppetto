@@ -30,7 +30,7 @@ test('a new user message inside one native turn renews the decisions before the 
 });
 
 
-test('review feedback and tool-result envelopes do not become user corrections', async t => {
+test('review feedback stays separate from user corrections and a refuted repeat can close as unsupported', async t => {
   const cwd=fixture(t);for(const args of [['init','-q'],['config','user.name','Fixture'],['config','user.email','fixture@example.invalid']])git(cwd,args);
   put(cwd,'.geppetto/config.json',{...config(),hooks:{signalLearning:{enabled:false}}});put(cwd,'app.mjs','export const stable=true;');git(cwd,['add','.']);git(cwd,['commit','-qm','Baseline']);
   const transcript=resolve(fixture(t),'session.jsonl');put(cwd,transcript,message('Implement comments.'));
@@ -46,9 +46,21 @@ test('review feedback and tool-result envelopes do not become user corrections',
   assert.equal(blocked?.permissionDecision, 'deny');
   assert.match(blocked.permissionDecisionReason, /Record the feedback decision/);
   await recordTurn(cwd, event.session_id, event.turn_id, {
-    feedback: { applies: true, on: 'A reviewer found a source defect.', action: 'Confirmed the defect in the source.' },
+    feedback: { applies: true, on: 'Guests can post.', action: 'Rejected because posting requires sign-in.' },
   });
   assert.deepEqual(await handleEvent(write),{});
+  await handleEvent({ ...event, hook_event_name: 'PostToolUse', tool_name: 'delegate_task',
+    tool_input: { role: 'review' }, tool_use_id: 'follow-up', tool_response: { taskId: 'follow-up' } });
+  const repeat = await handleEvent({ ...event, hook_event_name: 'PostToolUse', tool_name: 'task_status',
+    tool_input: { taskId: 'follow-up' }, tool_use_id: 'follow-up-result', tool_response: { status: 'completed' } });
+  const reminder = repeat.hookSpecificOutput?.additionalContext ?? '';
+  assert.match(reminder, /Review round #2.*close refuted findings.*new evidence/i);
+  assert.match(reminder, /ask the maintainer only for open product, authorization or contract decisions/i);
+  await recordTurn(cwd, event.session_id, event.turn_id, {
+    feedback: { applies: true, checkpoint: 'unsupported', on: 'Repeated claim that guests can post.',
+      action: 'The request still fails at the sign-in check. No new evidence.' },
+  });
+  assert.deepEqual(await handleEvent(write), {});
   const signal=await recordSignal(cwd,{key:'review-finding',session:event.session_id,category:'verification',text:'A reviewer found a source defect.'});assert.equal(signal.source,'agent');
 });
 

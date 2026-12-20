@@ -1,8 +1,9 @@
+import { stateRoot } from './project-records.mjs';
 import { screenCredentialsMismatch, screenRunMismatch, screenChoiceReminder, screenSourceStatus } from './screen-config.mjs';
 import { weeklyReportNotice } from './weekly-report.mjs';
 import { updateNotice } from './update-check.mjs';
 import { captureResources } from './resource-metrics.mjs';
-import { readFileSync } from 'node:fs';
+import { readFileSync, statSync } from 'node:fs';
 import { open, readFile, writeFile, unlink, lstat, mkdir, mkdtemp, readlink, realpath, rm } from 'node:fs/promises';
 import { resolve, relative, matchesGlob, dirname } from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
@@ -23,7 +24,7 @@ import { memorySettings } from './memory-config.mjs';
 import { memoryCatalog } from './memory-index.mjs';
 import { nativeMemoryEvent, handleMemoryEvent, memorySyncGate } from './memory-hook.mjs';
 import { placeholderReason } from './gate-sections.mjs';
-import { turnPolicy, decisionFields, toolCommand, toolName, nativeFileTool, implementationDelegate, modifyingTool, publicationTarget, reviewDispatch, reviewResult, commandArgs, userTurnDecision } from './turn-checks.mjs';
+import { turnPolicy, decisionFields, toolCommand, toolName, nativeFileTool, implementationDelegate, modifyingTool, publicationTarget, reviewDispatch, reviewResult, isShellTool, commandSegments, commandArgs, userTurnDecision } from './turn-checks.mjs';
 import { beginReviewFeedback, checkpointHint, checkpoints, confirmReviewFeedback, feedbackReminder, logReviewFeedback, matchesReviewRead, pendingReviewFeedback, readReviewFeedback, receiveReviewFeedback, requestReviewFeedback, resetReviewFeedback, resolveReviewFeedback, reviewToolFailed } from './review-feedback.mjs';
 import { isAntigravityEvent, normalizeAntigravityEvent, handleAntigravityEvent } from './antigravity.mjs';
 function sectionFeedback(body, cwd, runCommand) {
@@ -247,10 +248,10 @@ async function sessionStart(event, options) {
     await atomicJson(path, Object.fromEntries(Object.entries(spans ?? {}).map(([name, range]) => [name, digest(snapshot.slice(...range))])));
   });
   const policy = turnPolicy(await jsonFile(resolve(root, '.geppetto/config.json'), {})); if (!policy.checks.length) return memory;
-  await ignoreLocalFiles(root, ['/hook-state/']); await mkdir(resolve(root, '.geppetto/hook-state'), { recursive: true });
+  await ignoreLocalFiles(root, ['/hook-state/']); await mkdir(resolve(stateRoot(root), 'hook-state'), { recursive: true });
   if (!await claimFile(`${turnStatePath(root, event.session_id)}.startup`)) return memory;
   const schema = Object.fromEntries(policy.checks.map(({ id }) => [id, { [decisionFields(id)[0]]: false }]));
-  const text = `Before the first repository edit or implementation delegation after each user message, record decisions from the project root: ${recordCommand(event.session_id)} (active turn resolved automatically; --record-turn - reads JSON stdin). Read-only turns need no record unless frustration applies. Close frustration in this turn: edit the owning rule, then use --record-turn with {"learning":{"outcome":"lesson","path":"AGENTS.md","reason":"<concrete prevention>"}}. Other outcomes: covered with existing rule path, one-off with reason, blocked with inaccessible owner path/reason and key. Installed plugin owners belong in the project instruction file instead. Plain steering needs no outcome.
+  const text = `Before the first repository edit or implementation delegation after each user message, record decisions from the project root: ${recordCommand(event.session_id)} (active turn resolved automatically; --record-turn - reads JSON stdin). Read-only turns need no record unless frustration applies. Close frustration in this turn: edit the owning rule, then use --record-turn with {"learning":{"outcome":"lesson","path":"AGENTS.md","reason":"<concrete prevention>"}}. Other outcomes: covered with existing rule path, one-off with reason. For an inaccessible owner, including a plugin cache or an external repository outside the task's mandate, record blocked with owner path, key and reason. Leave project instructions unchanged for external rules. Plain steering needs no outcome.
 Minimal schema: ${JSON.stringify(schema)}.
 ${policy.checks.map(turnCheckPrompt).join('\n')}
 ${foundationReminder} Review and tool results preserve the current turn decision. Set optional userCorrection to true only if this user message corrects the preceding work, false otherwise; this calibrates audit without text heuristics. For a pure continuation use {"continuation":true}. A new user message still needs evaluation. Review is filled by the gate.`;
@@ -691,7 +692,7 @@ function withoutPaths(state, paths) {
 }
 async function changedLines(root, before, after) {
   if (before === after) return 0;
-  const prefix = resolve(root, '.geppetto/hook-state', randomUUID());
+  const prefix = resolve(stateRoot(root), 'hook-state', randomUUID());
   try {
     await writeFile(`${prefix}.before`, before); await writeFile(`${prefix}.after`, after);
     const result = run('git', ['diff', '--no-index', '--numstat', '--', `${prefix}.before`, `${prefix}.after`], { cwd: root });
@@ -831,7 +832,7 @@ export async function recordReview(root, base, outcome, { session, turn, evidenc
   const verified = await verifiedReview(root, base, outcome, resolve(root, evidence), session, state?.reviewArchive ?? codexHome);
   if ((await reviewSnapshot(root, base, policy)).hash !== current.hash) throw new UsageError('The reviewed diff changed during recording.');
   await ignoreLocalFiles(root, ['/reviews.jsonl', '/hook-state/']);
-  await atomicJson(resolve(root, '.geppetto/hook-state', `review-${base}-${current.hash}.json`), current.snapshot);
+  await atomicJson(resolve(stateRoot(root), 'hook-state', `review-${base}-${current.hash}.json`), current.snapshot);
   const record = { hash: current.hash, base, ts: new Date().toISOString(), outcome, evidence: verified,
     provenance: state ? 'active-turn' : 'external' };
   const identity = state ? { harness: state.harness ?? null, sessionId: session, turnId: state.turn, epoch: state.epoch } : {};
@@ -860,20 +861,20 @@ async function evaluateReview(root, state, policy, startup) {
   const watched = new Set(Object.keys(startup));
   const reviews = await localRecords(root, 'reviews', { currentWorktree: true });
   const records = [];
-  for (const record of reviews) if (record.provenance === 'active-turn' && record.evidence?.kind === 'review-runner' && await exists(resolve(root, '.geppetto/hook-state', `review-${record.base}-${record.hash}.json`))) records.push(record);
+  for (const record of reviews) if (record.provenance === 'active-turn' && record.evidence?.kind === 'review-runner' && await exists(resolve(stateRoot(root), 'hook-state', `review-${record.base}-${record.hash}.json`))) records.push(record);
   const last = records.at(-1);
   const current = await reviewSnapshot(root, last?.base ?? state.base, policy, watched);
   const attributed = new Set(state.attributed);
   const preExisting = state.spans ? [...watched].filter(name =>
     !attributed.has(name) && digest(current.spans?.[name] ? current.snapshot.slice(...current.spans[name]) : '') === startup[name]) : [];
   const lines = await changedLines(root, withoutPaths(state, preExisting), withoutPaths(current, preExisting));
-  const reviewed = last && await jsonFile(resolve(root, '.geppetto/hook-state', `review-${last.base}-${last.hash}.json`), null);
+  const reviewed = last && await jsonFile(resolve(stateRoot(root), 'hook-state', `review-${last.base}-${last.hash}.json`), null);
   const sinceReview = reviewed == null ? lines : await changedLines(root, reviewed, current.snapshot);
   let status = 'below-threshold';
   if (records.some(record => record.base === last.base && record.hash === current.hash)) status = 'reviewed';
   else if (policy.enabled && lines >= policy.threshold && sinceReview >= policy.threshold) status = 'block';
   if (status === 'block') for (const record of records.slice(0, -1).reverse()) {
-    if (await jsonFile(resolve(root, '.geppetto/hook-state', `review-${record.base}-${record.hash}.json`), null) === current.snapshot && (await reviewSnapshot(root, record.base, policy)).hash === record.hash) { status = 'reviewed'; break; }
+    if (await jsonFile(resolve(stateRoot(root), 'hook-state', `review-${record.base}-${record.hash}.json`), null) === current.snapshot && (await reviewSnapshot(root, record.base, policy)).hash === record.hash) { status = 'reviewed'; break; }
   }
   if (status === 'block') {
     const external = reviews.filter(row => row.provenance === 'active-turn' && row.sessionId === session &&
@@ -923,7 +924,7 @@ async function checkPublishedCommit(root, state, policy, target, review) {
   const approved = matches.findLast(row => row.evidence?.kind === 'review-runner' ||
     row.sessionId === session && ['waived', 'not-mine', 'pre-existing'].includes(row.outcome));
   let status = 'block';
-  if (approved?.evidence && await exists(resolve(root, '.geppetto/hook-state', `review-${state.base}-${hash}.json`))) status = 'reviewed';
+  if (approved?.evidence && await exists(resolve(stateRoot(root), 'hook-state', `review-${state.base}-${hash}.json`))) status = 'reviewed';
   else if (approved && !approved.evidence) status = approved.outcome === 'waived' ? 'waived' : 'external-change';
   Object.assign(review, { status, hash, lines });
 }
@@ -1179,21 +1180,35 @@ async function dispatch(event, { runCommand = run, now = Date.now, home, codexHo
   }
   if (event.hook_event_name === 'Stop') return review.decision ? review : learning;
   if (typeof event.tool_name !== 'string' || !event.tool_input) throw new UsageError('Hook input needs tool_name and tool_input');
-  const input = event.tool_input, eventName = event.hook_event_name ?? 'PreToolUse'; const command = toolCommand(event); const cwd = resolve(input.cwd ?? input.workdir ?? event.cwd ?? '.');
-  if (/\bgh\s+pr\s+create\b/.test(command)) {
-    const { flags } = commandArgs(command), bodyFile = flags.get('--body-file') ?? flags.get('-F'), body = flags.get('--body') ?? flags.get('-b');
+  if (!isShellTool(event)) return {};
+  const input = event.tool_input, eventName = event.hook_event_name ?? 'PreToolUse';
+  const cwd = resolve(event.cwd ?? '.', input.cwd ?? input.workdir ?? '.');
+  const gitPushFlags = new Set(['-C', '-c', '--git-dir', '--work-tree', '--repo', '--receive-pack', '--exec', '-o', '--push-option']);
+  const commands = commandSegments(toolCommand(event)).map(segment => {
+    const parsed = commandArgs(segment);
+    return parsed.executable?.toLowerCase() === 'git' ? commandArgs(segment, { argumentFlags: gitPushFlags }) : parsed;
+  }).filter(({ flags }) => !['--dry-run', '--help', '-h'].some(flag => flags.has(flag)));
+  const create = commands.find(({ executable, positional, flags }) => executable?.toLowerCase() === 'gh' &&
+    positional[0] === 'pr' && positional[1] === 'create' && !flags.has('--repo') && !flags.has('-R'));
+  if (create) {
+    const { flags } = create, bodyFile = flags.get('--body-file') ?? flags.get('-F'), body = flags.get('--body') ?? flags.get('-b');
     let feedback;
     if (bodyFile && bodyFile !== '-') {
-      try { feedback = sectionFeedback(readFileSync(resolve(cwd, bodyFile), 'utf8'), cwd, runCommand); }
-      catch (error) { feedback = `Geppetto: PR body file could not be checked (${error.code ?? 'read error'}). Run gate-sections.mjs --pr <file> before creating the PR.`; }
+      try {
+        const file = resolve(cwd, bodyFile);
+        if (!statSync(file).isFile()) throw new Error('Expected a regular file');
+        feedback = sectionFeedback(readFileSync(file, 'utf8'), cwd, runCommand);
+      } catch (error) { feedback = `Geppetto: PR body file could not be checked (${error.code ?? 'read error'}). Run gate-sections.mjs --pr <file> before creating the PR.`; }
     } else if (body !== undefined) feedback = sectionFeedback(body, cwd, runCommand);
     else feedback = 'Geppetto: provide --body-file <file> and run gate-sections.mjs --pr <file> before creating the PR. CI checks the final PR body.';
     return { hookSpecificOutput: { hookEventName: eventName, additionalContext: feedback } };   }
-  if (/\bgit\s+(?:-[^\s]+\s+)*push\b/.test(command)) {
-    const pr = runCommand('gh', ['pr', 'view', '--json', 'body'], { cwd });
+  const push = commands.find(({ executable, positional, flags }) => executable?.toLowerCase() === 'git' && positional[0] === 'push' && !flags.has('-n'));
+  if (push) {
+    const directory = resolve(cwd, push.flags.get('-C') ?? '.');
+    const pr = runCommand('gh', ['pr', 'view', '--json', 'body'], { cwd: directory });
     let feedback = 'Geppetto: current PR body is unavailable. Run gate-sections.mjs --pr <body-file> before pushing; CI checks the final PR body.';
     if (pr.status === 0) {
-      try { const body = JSON.parse(pr.stdout).body; if (typeof body === 'string') feedback = sectionFeedback(body, cwd, runCommand); }
+      try { const body = JSON.parse(pr.stdout).body; if (typeof body === 'string') feedback = sectionFeedback(body, directory, runCommand); }
       catch { feedback = 'Geppetto: gh returned an unreadable PR body; run gate-sections.mjs --pr <body-file>. CI checks the final PR body.'; }
     }
     return { hookSpecificOutput: { hookEventName: eventName, additionalContext: feedback } };   }

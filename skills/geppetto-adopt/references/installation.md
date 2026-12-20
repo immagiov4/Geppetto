@@ -21,7 +21,7 @@ node <adopt>/scripts/install.mjs --target opencode --project <project> --memory 
 node <adopt>/scripts/install.mjs --target opencode --project <project> --memory <choice>
 ```
 
-Omit `--memory <choice>` when reusing a saved preference. Substitute `--user` for `--project <project>` for the default user directory. Use `--check-update` to compare with the published release or `--uninstall` to remove owned files. Resolve local edits before retrying.
+Omit `--memory <choice>` when reusing a saved preference. Substitute `--user` for `--project <project>` for the default user directory. Use `--check-update` to compare with the published release or `--uninstall` to remove owned files. Weekly recovery uses `--check-update --source <release directory>` to check against the pending release without looking up the latest version on GitHub. Resolve local edits before retrying.
 
 OpenCode 2.5.1 discovers [skills](https://opencode.ai/docs/skills/) and the [local plugin](https://opencode.ai/docs/plugins/) under `.opencode/` or `~/.config/opencode/`. Choose one scope per project. With both scopes installed, OpenCode 2.5.1 loads the user plugin and rejects the project plugin as a duplicate. Run `audit.mjs --project <project> --verify` to detect the conflict. Keep `--plugin-hooks` off. Installation leaves `opencode.json(c)` intact. The plugin supplies configured memory context on the first request and reuses it until the session becomes idle. Completed `read` calls contribute to the existing read journal. Edit and stop gates and automatic maintenance registration are unavailable for this target.
 

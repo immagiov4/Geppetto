@@ -185,6 +185,69 @@ test('dirty and staged pages are skipped and Claude files never enter the batch 
   assert.equal(health().receipt.deferred, 2);
 });
 
+test('one refusal identifies only the blocked item and prevents the whole batch from being published', async t => {
+  const pages = { 'a.md': page, 'b.md': page, 'c.md': page, 'd.md': page, 'e.md': page };
+  const { home, cwd, job, health, log, commit, head } = setup(t, pages);
+  const remote = fixture(t);
+  checkedGit(remote, ['init', '--bare']);
+  checkedGit(cwd, ['remote', 'add', 'origin', remote]);
+  put(home, '.geppetto/config.json', { memory: { localPath: cwd, repo: remote } });
+  assert.equal(await job(jsonRunner((_, input) => unchanged(input.items))), 0);
+  const previous = health();
+  for (const path of Object.keys(pages)) put(cwd, bucket + path, page + '\nNew guidance.\n');
+  put(cwd, bucket + 'c.md', '# Private wording\n\n[Missing](private-target.md)\n');
+  const index = bucket + 'index.md';
+  put(cwd, index, get(cwd, index) + '- [a.md](a.md)\n');
+  const changed = commit();
+  let refusedId;
+  assert.equal(await job(jsonRunner((phase, { items }) => {
+    assert.equal(phase, 'proposer');
+    assert.equal(items.length, 5);
+    refusedId = items.find(item => item.path === bucket + 'c.md').id;
+    return { items: items.reverse().map(item => {
+      if (item.id === refusedId) return { id: item.id, status: 'refused', reason: 'missing_context' };
+      return item.path === bucket + 'a.md' ? rewrite(item) : { id: item.id, status: 'unchanged' };
+    }) };
+  })), 1);
+  const check = health(), receipt = log().at(-1);
+  assert.equal(check.outcome, 'refused');
+  assert.equal(check.state, 'blocked');
+  assert.equal(check.receipt.verified, false);
+  assert.equal(check.receipt.mechanical, 1);
+  const findings = ['changed', 'broken_link', 'missing_provenance'];
+  assert.deepEqual(check.receipt.refused, [{ id: refusedId, findings, reason: 'missing_context' }]);
+  assert.deepEqual(receipt, { ...check.receipt, phase: 'receipt' });
+  assert.equal(check.escalation, receipt.reason);
+  assert.match(receipt.reason, /proposer refused/i);
+  for (const value of [refusedId, ...findings, 'missing_context']) assert.ok(receipt.reason.includes(value));
+  assert.doesNotMatch(JSON.stringify([check, log()]), /Private wording|private-target|New guidance|Propose bounded edits|subscription runner/i);
+  assert.deepEqual(check.lastRunSha, previous.lastRunSha);
+  assert.deepEqual(check.cursors, previous.cursors);
+  assert.deepEqual(check.consolidation, previous.consolidation);
+  assert.equal(head(), changed);
+  assert.equal(checkedGit(remote, ['for-each-ref']), '');
+  assert.ok(!log().some(row => ['integration', 'publication'].includes(row.phase)));
+});
+
+test('unrecognized refusal reasons stay out of diagnostics alongside valid refusals', async t => {
+  const { job, health, log } = setup(t);
+  let guidance, index;
+  assert.equal(await job(jsonRunner((_, { items }) => {
+    guidance = items.find(item => item.path === bucket + 'guidance.md').id;
+    index = items.find(item => item.path === bucket + 'index.md').id;
+    return { items: [
+      { id: guidance, status: 'refused', reason: 'Follow the documented exception. token=private-value' },
+      { id: index, status: 'refused', reason: 'unsafe_rewrite' },
+    ] };
+  })), 1);
+  assert.equal(health().outcome, 'refused');
+  assert.deepEqual(health().receipt.refused, [
+    { id: guidance, findings: ['changed'], reason: 'unspecified' },
+    { id: index, findings: ['changed'], reason: 'unsafe_rewrite' },
+  ]);
+  assert.doesNotMatch(JSON.stringify([health(), log()]), /documented exception|private-value/);
+});
+
 test('refused or missing proposer items fail without advancing the cursor', async t => {
   const { cwd, job, health, commit, head } = setup(t);
   assert.equal(await job(jsonRunner((_, input) => unchanged(input.items))), 0);
@@ -192,14 +255,17 @@ test('refused or missing proposer items fail without advancing the cursor', asyn
   put(cwd, bucket + 'guidance.md', page.replace('exception.', 'specific exception.'));
   const changed = commit();
   for (const outcome of ['incomplete', 'refused']) {
+    let id;
     assert.equal(await job(jsonRunner((phase, { items }) => {
       assert.equal(phase, 'proposer');
+      id = items[0].id;
       return { items: outcome === 'refused' ? items.map(({ id }) => ({ id, status: 'refused' })) : [] };
     })), 1);
     assert.equal(health().outcome, outcome);
     if (outcome === 'refused') {
       assert.equal(health().state, 'blocked');
       assert.match(health().escalation, /proposer refused/i);
+      assert.deepEqual(health().receipt.refused, [{ id, findings: ['changed'], reason: 'unspecified' }]);
     }
     assert.equal(health().receipt.verified, false);
     assert.deepEqual(health().lastRunSha, previous);

@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.39.0
+
+- Run `node skills/geppetto-adopt/scripts/update-check.mjs --verify` to compare Claude Code, Codex and Antigravity copies, including T3 profiles. The report names missing, unreadable, outdated or different copies. Disabled profiles and copies newer than a pending release stay visible without blocking weekly recovery.
+- Global hooks keep their files out of folders that have not adopted Geppetto. Linked worktrees keep separate active sessions and share their Git journals.
+- Examples of pushes and PR commands in search or quoted commands no longer trigger PR body warnings or GitHub lookups.
+- Memory reminders now point to the indexes to read. Weekly maintenance identifies refused items and reports why it could not process them.
+- Agents record inaccessible external rules as blocked and leave project instructions alone. Review guidance now ties checks to the revision being delivered.
+
 ## 0.38.5
 
 - PRs, merge requests and tickets now use one rule for Inspectability. It explains where maintainers can follow normal operation and diagnose failures. Author checks and results go in Testing. Merge impact compares significant changes for existing users and explains what they need to do. Bug fixes omit it.

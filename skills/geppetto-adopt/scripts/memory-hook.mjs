@@ -1,5 +1,6 @@
+import { stateRoot } from './project-records.mjs';
 import { createReadStream } from 'node:fs';
-import { lstat, mkdir, readlink, unlink } from 'node:fs/promises';
+import { lstat, mkdir, realpath, readlink, unlink } from 'node:fs/promises';
 import { dirname, relative, resolve } from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
 import { cli, isMain, hookMain, UsageError, projectRoot, remapProjectAlias, userHome, jsonFile, atomicJson, ignoreLocalFiles, contained, claimFile, commandSignal, gitOutput, rejectSymlinks, withCommandDeadline } from './common.mjs';
@@ -123,7 +124,7 @@ async function trackBucketTurn(project, path, localPath, git, event) {
 async function bucketStop(path, localPath, git, event, log) {
   const baseline = await jsonFile(path, null);
   if (baseline?.localPath !== localPath) {
-    await log('error', { diagnostic: 'Memory turn baseline unavailable' });
+    await log(baseline ? 'error' : 'skipped', { diagnostic: 'Memory turn baseline unavailable' });
     return {};
   }
   const current = await memorySnapshot(localPath, git);
@@ -164,7 +165,7 @@ export async function memorySyncGate(event, { home = userHome(), runCommand } = 
     const memory = await memorySettings(project, home);
     if (!memory?.repo || !memory.localPath) return {};
     const { localPath } = memory;
-    const path = resolve(project, '.geppetto/hook-state', digest(event.session_id),
+    const path = resolve(stateRoot(project), 'hook-state', digest(event.session_id),
       `memory-sync-${event.turn_id ? digest(event.turn_id) : 'current'}.json`);
     await rejectSymlinks(path);
     const git = (args, options) => gitOutput(localPath, args, { execute: runCommand, label: `Memory Git ${args[0] === '--no-optional-locks' ? 'status' : args[0]}`, detail: false, ...options });
@@ -186,7 +187,7 @@ export async function nativeMemoryEvent(event, { home = userHome() } = {}) {
   const memory = await memorySettings(project, home);
   if (!memory?.repo || !memory.localPath) return {};
   const session = createHash('sha256').update(event.session_id).digest('hex');
-  const state = resolve(project, '.geppetto/hook-state', session);
+  const state = resolve(stateRoot(project), 'hook-state', session);
   const turnPath = resolve(state, 'native-turn.json');
   if (event.hook_event_name === 'UserPromptSubmit') {
     await ignoreLocalFiles(project, ['/hook-state/', '/hook-events.jsonl']);
@@ -203,8 +204,8 @@ export async function nativeMemoryEvent(event, { home = userHome() } = {}) {
   if (!touched.length) return {};
   const turn = event.turn_id ?? (await jsonFile(turnPath, {})).turn ?? 'session';
   const marker = resolve(state, `native-${createHash('sha256').update(turn).digest('hex')}`);
-  await mkdir(state, { recursive: true });
   await ignoreLocalFiles(project, ['/hook-state/', '/hook-events.jsonl']);
+  await mkdir(state, { recursive: true });
   if (!await claimFile(marker)) return {};
   const inBucket = directory && contained(resolve(memory.localPath, 'buckets'), directory) && touched.some(path => contained(directory, path));
   const text = inBucket ? 'You saved to native memory inside bucket memory; keep the bucket index in step through $geppetto-memory.' : 'You saved to native memory. If it is a durable, generalizable lesson, also save it to bucket memory through $geppetto-memory.';
@@ -215,7 +216,9 @@ export async function nativeMemoryEvent(event, { home = userHome() } = {}) {
 async function sessionContext(memory) {
   const catalog = await memoryCatalog(memory);
   const global = catalog.filter(bucket => bucket.scope === 'global'); const project = catalog.filter(bucket => bucket.scope !== 'global');
-  const parts = [`Memories live here: ${memory.localPath} (${memory.repo}). This is your memory: read and update it through $geppetto-memory. Before other work, read the indexes and pages that may apply to the task, global buckets included. Saving tokens or context never means skipping these reads: pages are short and may hold the maintainer's preferences and decisions for this task; judge their applicability as $geppetto-memory describes.`, 'Global buckets:', ...global.map(bucket => `${bucket.name} — ${bucket.description}`), 'Project buckets:', ...project.map(bucket => `${bucket.name} — ${bucket.description}`)];
+  const rootIndex = resolve(await realpath(memory.localPath), 'index.md');
+  const listing = bucket => `${bucket.name} - ${bucket.description} (buckets/${bucket.name}/index.md)`;
+  const parts = [`Memories live here: ${memory.localPath} (${memory.repo}). This is your memory: read and update it through $geppetto-memory. Start with ${rootIndex}. Before other work, read the indexes and pages that may apply to the task, global buckets included. Saving tokens or context never means skipping these reads: pages are short and may hold the maintainer's preferences and decisions for this task; judge their applicability as $geppetto-memory describes.`, 'Global buckets:', ...global.map(listing), 'Project buckets:', ...project.map(listing)];
   for (const bucket of memory.buckets) {
     let index;
     try { index = await memoryIndex(memory, bucket); }

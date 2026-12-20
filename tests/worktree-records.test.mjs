@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { resolve } from 'node:path';
 import { spawnSync } from 'node:child_process';
-import { symlink } from 'node:fs/promises';
+import { rename, symlink } from 'node:fs/promises';
 import { fixture, put, git, reviewFixture } from './helpers.mjs';
 import { appendRecord } from '../skills/geppetto-adopt/scripts/common.mjs';
 import { localRecords, signalArchive } from '../skills/geppetto-adopt/scripts/signal.mjs';
@@ -48,6 +48,18 @@ test('worktree evidence is shared and survives removal of its originating checko
   assert.equal(records.length, 1); assert.equal(records[0].worktree, other);
   assert.equal(records[0].revision, check(root, ['rev-parse', 'HEAD']).stdout.trim());
   const unrelated = fixture(t); assert.deepEqual(await localRecords(unrelated, 'signals'), []);
+});
+
+test('a replaced linked checkout cannot import unrelated scratch or Git journals', async t => {
+  const { root, other, check } = repositories(t);
+  await rename(other, resolve(other, '../offline'));
+  put(other, 'example', 'unrelated');
+  await appendRecord(other, 'signals', { key: 'private', status: 'open' });
+  assert.equal((await localRecords(other, 'signals'))[0].key, 'private');
+  assert.deepEqual(await localRecords(root, 'signals'), []);
+  check(other, ['init', '-q']);
+  put(other, '.geppetto/signals.jsonl', { key: 'unrelated', status: 'open' });
+  assert.deepEqual(await localRecords(root, 'signals'), []);
 });
 
 test('legacy evidence from all live worktrees is recovered once, without losing later appends', async t => {

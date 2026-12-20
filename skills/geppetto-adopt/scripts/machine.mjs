@@ -4,7 +4,7 @@ import { hostname } from 'node:os';
 import { jsonFile, atomicJson, userHome, defaultConfig, exists, run, filterHooks } from './common.mjs';
 import { machineProject, worktreePaths } from './project-records.mjs';
 import { memorySettings } from './memory-config.mjs';
-import { setupMemory, bridgeNativeMemory } from './memory-setup.mjs';
+import { setupMemory, bridgeNativeMemory, pruneNativeMemory } from './memory-setup.mjs';
 import { memoryJobs } from './memory-jobs.mjs';
 import { scheduleMaintenance, disableMaintenance, maintenanceJobs, refreshMaintenanceLauncher } from './maintenance.mjs';
 import { syncScheduledChecks, updateHealth } from './health.mjs';
@@ -91,15 +91,29 @@ export async function reconcileMachine(project, target, source, { pluginHooks = 
   const lockPath = resolve(directory, 'machine.lock'); const lock = await open(lockPath, 'wx', 0o600);
   try {
     const path = resolve(directory, 'machine.json'); const machine = await jsonFile(path, { projects: {}, hooks: {}, jobs: {} });
+    const pruned = await pruneNativeMemory(machine);
     const harness = target === 'agents' ? 'codex' : target;
     if (uninstall) {
-      if (!machine.projects[main]?.[target]) return machine;
+      if (!machine.projects[main]?.[target]) {
+        if (pruned) await atomicJson(path, machine);
+        return machine;
+      }
+      let lastLocal;
       if (isCheckout) {
+        // Settings are checkout-local even when a sibling keeps the machine registration.
+        const local = await jsonFile(resolve(project, '.geppetto/install.json'), {});
+        lastLocal = !Object.keys(local.installations ?? machine.projects[main]).some(name => name !== target);
+        let siblingInstalled = false;
         for (const checkout of worktreePaths(project)) {
           const sibling = resolve(checkout);
           if (sibling === project) continue;
           const installed = (await jsonFile(resolve(sibling, '.geppetto/install.json'), {})).installations?.[target];
-          if (installed && machineProject(sibling) === main) return machine;
+          if (installed && machineProject(sibling) === main) siblingInstalled = true;
+        }
+        if (siblingInstalled) {
+          if (lastLocal) await bridgeNativeMemory(project, machine, null, main);
+          if (pruned || lastLocal) await atomicJson(path, machine);
+          return machine;
         }
       }
       const remaining = Object.entries(machine.projects).flatMap(([root, targets]) =>
@@ -113,7 +127,8 @@ export async function reconcileMachine(project, target, source, { pluginHooks = 
       }
       if (!remaining.length) delete machine.memory;
       delete machine.projects[main][target];
-      if (!Object.keys(machine.projects[main]).length) { delete machine.projects[main]; await bridgeNativeMemory(project, machine, null); }
+      if (!Object.keys(machine.projects[main]).length) delete machine.projects[main];
+      if (lastLocal ?? !machine.projects[main]) await bridgeNativeMemory(project, machine, null, main);
       if (!Object.values(machine.projects).some(project => project[harness] || (harness === 'codex' && project.agents))) {
         const installed = machine.hooks[harness];
         if (installed?.commands) {
@@ -131,7 +146,7 @@ export async function reconcileMachine(project, target, source, { pluginHooks = 
     if (!await exists(configPath)) await atomicJson(configPath, local);
     machine.projects[main] = { ...machine.projects[main], [target]: source.path };
     const memory = await setupMemory(project, machine, { home, memoryChoice, execute });
-    await bridgeNativeMemory(project, machine, memory);
+    await bridgeNativeMemory(project, machine, memory, main);
     await atomicJson(path, machine);
     // OpenCode discovers the manifest-owned plugin locally and has no scheduled learning runner.
     if (harness === 'opencode') return machine;

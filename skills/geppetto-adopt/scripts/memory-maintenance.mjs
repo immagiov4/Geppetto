@@ -193,7 +193,11 @@ async function runInCheckout({ home, cwd, settings, runId, prior, template, star
       };
       const proposalResult = parseProposal(await ask('proposer', batch.stdin), batch);
       if (!proposalResult) return { outcome: 'incomplete', reason: 'The memory proposer omitted or returned an invalid item.' };
-      if (proposalResult.refused) return { outcome: 'refused', reason: 'The memory proposer refused to assess an item. Check the subscription runner.' };
+      if (proposalResult.refused.length) {
+        details.refused = proposalResult.refused;
+        const items = details.refused.map(({ id, findings, reason }) => `${id} [${findings.join(', ')}] (${reason})`);
+        return { outcome: 'refused', reason: 'The memory proposer refused to assess ' + items.join(', ') + '.' };
+      }
       const proposed = proposalResult.rewrites;
       details.proposed = proposed.length;
       for (const { path, review } of proposed) review.newText = scan.completeIndexRepair(path, review.newText);

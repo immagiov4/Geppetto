@@ -7,6 +7,7 @@ import { redact } from './signal.mjs';
 const MAX_PROPOSER_BYTES = 12 * 1024;
 const MAX_REVIEWER_BYTES = 32 * 1024;
 const MAX_ITEMS = 6;
+const refusalReasons = new Set(['ambiguous_conflict', 'missing_context', 'unsafe_rewrite', 'out_of_scope', 'unreadable_page']);
 const reasonLimit = 400;
 const nonempty = value => typeof value === 'string' && Boolean(value.trim());
 const exactKeys = (value, keys) => value && typeof value === 'object' && !Array.isArray(value) &&
@@ -95,16 +96,17 @@ function validRewrite(op, candidate) {
 }
 
 export function parseProposal(stdout, batch) {
-  const rows = response(stdout, 'items'), seen = new Set(), rewrites = [];
-  let refused = false;
+  const rows = response(stdout, 'items'), seen = new Set(), rewrites = [], refused = [];
   if (rows.length !== batch.byId.size) return null;
   for (const row of rows) {
     const candidate = batch.byId.get(row?.id);
     if (!candidate || seen.has(row.id)) return null;
     seen.add(row.id);
-    if (exactKeys(row, ['id', 'status'])) {
-      if (row.status === 'unchanged') continue;
-      if (row.status === 'refused') { refused = true; continue; }
+    if (row.status === 'unchanged' && exactKeys(row, ['id', 'status'])) continue;
+    if (row.status === 'refused' && (exactKeys(row, ['id', 'status']) || exactKeys(row, ['id', 'status', 'reason']))) {
+      const { id, findings } = candidate.item;
+      refused.push({ id, findings, reason: refusalReasons.has(row.reason) ? row.reason : 'unspecified' });
+      continue;
     }
     if (row.status !== 'rewrite' || !validRewrite(row, candidate)) return null;
     const evidenceIds = new Set(row.claims.flatMap(claim => claim.evidenceIds));

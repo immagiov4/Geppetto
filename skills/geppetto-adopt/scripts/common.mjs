@@ -6,7 +6,7 @@ import { pathToFileURL } from 'node:url';
 import { readFileSync, readdirSync, realpathSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
 import { validateTurnPolicy, defaultTurnChecks } from './turn-checks.mjs';
-import { projectDataPath } from './project-records.mjs';
+import { projectDataPath, stateRoot } from './project-records.mjs';
 export class UsageError extends Error {}
 export const userHome = () => homedir();
 const commandDeadline = new AsyncLocalStorage();
@@ -172,9 +172,12 @@ export function foundationReport(config) {
   if (config.foundations !== undefined && (!config.foundations || typeof config.foundations !== 'object' || Array.isArray(config.foundations)) || Object.entries(choices).some(([name, value]) => !['documentation', 'observability'].includes(name) || value !== null && (typeof value !== 'string' || !value.trim()))) throw new UsageError('foundations needs documentation/observability choices as nonempty strings or null.');
   return { ...choices, unset: Object.keys(choices).filter(name => choices[name] === null) }; }
 export const defaultConfig = () => ({ version: 1, docs: { root: 'docs', style: 'project', referenceRepo: null }, sections: { pr: [], featureDocs: ['Inspectability'], optional: ['Verification'] }, review: { engine: 'code-review' }, unitCoverage: 'behaviour', packs: [], pillars: {}, foundations: { documentation: null, observability: null }, categories: structuredClone(learningDefaults.categories), turnChecks: structuredClone(defaultTurnChecks), hooks: { reviewGate: { ...reviewGateDefaults }, learnNudge: { ...learnNudgeDefaults }, signalLearning: signalLearningDefaults() } });
-export async function ignoreLocalFiles(project, paths) {
+export async function ignoreLocalFiles(project, paths, { adopting = false } = {}) {
+  const local = resolve(project, '.geppetto');
+  const directory = adopting ? local : stateRoot(project);
+  if (paths.includes('/hook-state/')) await rejectSymlinks(resolve(directory, 'hook-state'));
+  if (directory !== local) return;
   const ignorePath = resolve(project, '.geppetto/.gitignore'); for (const path of [dirname(ignorePath), ignorePath]) await rejectSymlinks(path, { ancestors: false });
-  if (paths.includes('/hook-state/')) await rejectSymlinks(resolve(project, '.geppetto/hook-state'));
   await mkdir(dirname(ignorePath), { recursive: true });
   let ignored = ''; try { ignored = await readFile(ignorePath, 'utf8'); } catch (error) { if (error.code !== 'ENOENT') throw error; }
   const lines = ignored.split(/\r?\n/);

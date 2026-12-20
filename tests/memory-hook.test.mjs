@@ -9,8 +9,8 @@ import { handleMemoryEvent } from '../skills/geppetto-adopt/scripts/memory-hook.
 const rootIndex = '# Buckets\n\n| Bucket | Scope | Holds |\n|---|---|---|\n| [private](buckets/private/index.md) | global | Personal facts. |\n| [preferences](buckets/preferences/index.md) | global | Working preferences. |\n| [my-app](buckets/my-app/index.md) | project | My app facts. |\n| [geppetto](buckets/geppetto/index.md) | project | Geppetto facts. |\n';
 function setup(t) {
   const cwd = fixture(t); const home = fixture(t); const memory = fixture(t); git(memory, ['init', '-q']);
-  put(memory, 'index.md', rootIndex); put(memory, 'buckets/my-app/index.md', '# My app\n\n[Playback](playback.md) — Timing facts.\n');
-  put(memory, 'buckets/geppetto/index.md', '# Geppetto\n\n[Hooks](hooks.md) — Hook facts.\n');
+  put(memory, 'index.md', rootIndex); put(memory, 'buckets/my-app/index.md', '# My app\n\n[Playback](playback.md) - Timing facts.\n');
+  put(memory, 'buckets/geppetto/index.md', '# Geppetto\n\n[Hooks](hooks.md) - Hook facts.\n');
   put(memory, 'buckets/private/index.md', 'PERSONAL INDEX'); put(memory, 'buckets/my-app/playback.md', 'PAGE MUST STAY OUT');
   put(home, '.geppetto/config.json', { memory: { repo: 'https://example.invalid/memory', localPath: memory, buckets: ['geppetto'] } });
   return { cwd, home, memory };
@@ -37,7 +37,7 @@ test('session memory context lists every bucket and injects all linked indexes, 
   put(cwd, '.geppetto/config.json', { ...config(), memory: { buckets: ['my-app', 'geppetto', 'private'] } });
   const r = session(cwd, home); assert.equal(r.status, 0, r.stderr); const output = JSON.parse(r.stdout).hookSpecificOutput;
   assert.equal(output.hookEventName, 'SessionStart');
-  assert.equal(output.additionalContext, `Memories live here: ${memory} (https://example.invalid/memory). This is your memory: read and update it through $geppetto-memory. Before other work, read the indexes and pages that may apply to the task, global buckets included. Saving tokens or context never means skipping these reads: pages are short and may hold the maintainer's preferences and decisions for this task; judge their applicability as $geppetto-memory describes.\nGlobal buckets:\nprivate — Personal facts.\npreferences — Working preferences.\nProject buckets:\nmy-app — My app facts.\ngeppetto — Geppetto facts.\nPROJECT bucket index (my-app):\n# My app\n\n[Playback](playback.md) — Timing facts.\n\nPROJECT bucket index (geppetto):\n# Geppetto\n\n[Hooks](hooks.md) — Hook facts.\n\nPROJECT bucket index (private):\nPERSONAL INDEX`);
+  assert.equal(output.additionalContext, `Memories live here: ${memory} (https://example.invalid/memory). This is your memory: read and update it through $geppetto-memory. Start with ${resolve(memory, 'index.md')}. Before other work, read the indexes and pages that may apply to the task, global buckets included. Saving tokens or context never means skipping these reads: pages are short and may hold the maintainer's preferences and decisions for this task; judge their applicability as $geppetto-memory describes.\nGlobal buckets:\nprivate - Personal facts. (buckets/private/index.md)\npreferences - Working preferences. (buckets/preferences/index.md)\nProject buckets:\nmy-app - My app facts. (buckets/my-app/index.md)\ngeppetto - Geppetto facts. (buckets/geppetto/index.md)\nPROJECT bucket index (my-app):\n# My app\n\n[Playback](playback.md) - Timing facts.\n\nPROJECT bucket index (geppetto):\n# Geppetto\n\n[Hooks](hooks.md) - Hook facts.\n\nPROJECT bucket index (private):\nPERSONAL INDEX`);
   assert.doesNotMatch(output.additionalContext, /PAGE MUST/);
   const log = JSON.parse(get(cwd, projectDataPath(cwd, 'hook-events.jsonl'))); assert.equal(log.injectedBytes, Buffer.byteLength(output.additionalContext)); assert.equal(log.modelCalls, 0); assert.equal(log.event, 'SessionStart');
 });
@@ -45,7 +45,7 @@ test('session memory context lists every bucket and injects all linked indexes, 
 test('legacy projectBucket overrides user buckets and the array form takes precedence over the old key', t => {
   const { cwd, home } = setup(t); put(cwd, '.geppetto/config.json', { memory: { projectBucket: 'my-app' } });
   let r = session(cwd, home); assert.equal(r.status, 0, r.stderr); let text = JSON.parse(r.stdout).hookSpecificOutput.additionalContext;
-  assert.match(text, /PROJECT bucket index \(my-app\)/); assert.doesNotMatch(text, /PROJECT bucket index \(geppetto\)/);
+  assert.match(text, /PROJECT bucket index \(my-app\)/); assert.doesNotMatch(text, /PROJECT bucket index \(geppetto\)|PERSONAL INDEX/);
   put(cwd, '.geppetto/config.json', { memory: { buckets: [], projectBucket: 'my-app' } }); r = session(cwd, home); text = JSON.parse(r.stdout).hookSpecificOutput.additionalContext; assert.doesNotMatch(text, /PROJECT bucket index/);
   put(cwd, '.geppetto/config.json', { memory: { buckets: ['private'] } }); r = session(cwd, home); text = JSON.parse(r.stdout).hookSpecificOutput.additionalContext; assert.match(text, /PERSONAL INDEX/);
 });

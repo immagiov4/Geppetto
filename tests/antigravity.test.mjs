@@ -86,6 +86,8 @@ test('Antigravity SessionStart injects memory index and turn schema via injectSt
   assert.equal(out.hookSpecificOutput, undefined);
   assert.equal(Array.isArray(out.injectSteps), true);
   const injected = out.injectSteps[0]?.systemMessage?.systemMessage ?? '';
+  assert.ok(injected.includes(resolve(mem, 'index.md')));
+  assert.ok(injected.includes('buckets/preferences/index.md'));
   assert.match(injected, /PROJECT bucket index \(sample\):/);
   assert.match(injected, /--record-turn/);
 
@@ -874,6 +876,7 @@ test('machine.mjs, maintenance.mjs, audit.mjs and update-check.mjs handle Antigr
   const pkg = readJson('package.json');
   const customPluginDir = resolve(updHome, '.gemini/config/plugins/geppetto-local');
   put(updHome, '.gemini/config/plugins/geppetto-local/plugin.json', { name: 'geppetto', version: pkg.version });
+  put(customPluginDir, 'skills/example/SKILL.md', 'skill');
   put(updHome, '.geppetto/bin/maintenance-launcher.mjs', maintenanceLauncherText(updHome, { path: customPluginDir }));
   put(updProject, '.geppetto/config.json', { ...config(), ci: { enabled: false }, maintenance: { enabled: false } });
   put(updHome, '.geppetto/machine.json', { projects: { [updProject]: { antigravity: customPluginDir } }, hooks: { antigravity: { source: 'plugin' } }, jobs: {} });
@@ -1093,4 +1096,20 @@ test('Antigravity hooks enforce turn, foundation, and review gates when workspac
     lastUserInput: 'Test linked state',
   }, { home });
   assert.deepEqual(readdirSync(externalState), [], 'Linked .geppetto/hook-state must not receive state writes');
+});
+
+test('unadopted Antigravity queues a memory reminder only for the originating worktree', t => {
+  const home = fixture(t), cwd = fixture(t), other = fixture(t), memory = fixture(t);
+  initRepo(cwd);
+  assert.equal(git(cwd, ['worktree', 'add', '--detach', other]).status, 0);
+  put(home, '.geppetto/config.json', { memory: { repo: memory, localPath: memory } });
+  const conversationId = 'same';
+  const write = root => agHook(root, { conversationId, hookEventName: 'PostToolUse',
+    toolCall: { name: 'write_file', args: { Path: resolve(home, '.claude/projects/demo/memory/item.md') } } }, { home });
+  const drain = root => JSON.parse(agHook(root, { conversationId, hookEventName: 'PreInvocation' }, { home }).stdout);
+  assert.equal(write(other).status, 0);
+  assert.deepEqual(drain(cwd), {});
+  assert.match(drain(other).injectSteps[0].systemMessage.systemMessage, /You saved to native memory/);
+  assert.deepEqual(drain(other), {});
+  for (const root of [cwd, other]) assert.equal(existsSync(resolve(root, '.geppetto')), false);
 });

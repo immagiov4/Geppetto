@@ -1,3 +1,4 @@
+import { stateRoot } from './project-records.mjs';
 import { metricLimits, metricReminder, prTimingNote } from './metric-anomalies.mjs';
 import { metricOperation, finishMetric, metricDiagnostic } from './metrics.mjs';
 import { readTurnState, withTurnLock, turnStatePath, decisionPath, currentDecision } from './turn-messages.mjs';
@@ -27,7 +28,7 @@ export async function learningEvent(event, now, { runCommand } = {}) {
   }
   if (!learn && !operation && !(measured && kind === 'PostToolUse')) return {};
   for (const key of ['minToolCalls', 'minDurationMs']) if (!Number.isSafeInteger(config[key]) || config[key] <= 0) throw new Error(`${configPath}:1: hooks.learnNudge.${key} must be a positive integer`);
-  const session = createHash('sha256').update(event.session_id).digest('hex'); const state = resolve(root, '.geppetto/hook-state', session); const activity = resolve(state, 'activity.jsonl');
+  const session = createHash('sha256').update(event.session_id).digest('hex'); const state = resolve(stateRoot(root), 'hook-state', session); const activity = resolve(state, 'activity.jsonl');
   const snapshot = turnStatePath(root, event.session_id), hasState = await exists(snapshot) || event.turn_id && await exists(turnStatePath(root, event.session_id, event.turn_id));
   const { active, decision } = hasState ? await withTurnLock(`${snapshot}.lock`, async () => {
     const active = await readTurnState(root, event.session_id, event.turn_id) ?? {}; const decision = kind === 'PostToolUse' && active.turn ? currentDecision(await jsonFile(decisionPath(root, event.session_id, active.turn), null)) : null;
@@ -39,8 +40,8 @@ export async function learningEvent(event, now, { runCommand } = {}) {
         const limits = await metricLimits(root, { sessionId: event.session_id, turnId: event.turn_id ?? active.turn, key: operation.key }, projectConfig.metrics);
         if (limits.expectedMs || limits.warnMs) operation.limits = limits;
       }
-      await mkdir(state, { recursive: true });
       await ignoreLocalFiles(root, ['/hook-state/', '/hook-events.jsonl']);
+      await mkdir(state, { recursive: true });
       await appendFile(activity, `${JSON.stringify({ kind, at: now(), id: event.tool_use_id ?? randomUUID(), turn: messageTurn ?? null, operation })}\n`, { mode: 0o600 });
     } catch (error) {
       if (!operation) throw error;
@@ -68,8 +69,8 @@ export async function learningEvent(event, now, { runCommand } = {}) {
     const id = event.tool_use_id ?? randomUUID();
     if (!records.some(record => record.kind === 'PreToolUse' && record.id === id)) {
       const entry = { kind: 'PostToolUse', at: now(), id, turn: messageTurn ?? null };
-      await mkdir(state, { recursive: true });
       await ignoreLocalFiles(root, ['/hook-state/', '/hook-events.jsonl']);
+      await mkdir(state, { recursive: true });
       await appendFile(activity, `${JSON.stringify(entry)}\n`, { mode: 0o600 });
       records.push(entry);
     }
@@ -91,7 +92,7 @@ export async function learningEvent(event, now, { runCommand } = {}) {
   if (!qualified && !assessed && (!offersSignals || !(await eligibleSignals(root)).length)) return metricOnly();
   const turn = messageTurn || unique[0]?.turn || records[lastPrompt]?.id || unique[0]?.id || 'signals';
   const lastNudge = resolve(state, 'last-nudge.json');
-  await mkdir(state, { recursive: true }); await ignoreLocalFiles(root, ['/hook-state/']);
+  await ignoreLocalFiles(root, ['/hook-state/']); await mkdir(state, { recursive: true });
   const keys = await withTurnLock(`${lastNudge}.lock`, async () => {
     const open = (await eligibleSignals(root)).map(row => row.key);
     if (!qualified && !assessed && (!offersSignals || !open.length)) return null;

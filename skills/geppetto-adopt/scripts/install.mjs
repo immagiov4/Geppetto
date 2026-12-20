@@ -12,11 +12,9 @@ import { memoryConfiguration } from './memory-config.mjs';
 import { memoryQuestion, memoryDescription } from './memory-setup.mjs';
 import { maintenanceJobs, compileIntegrations, integrationFiles } from './maintenance.mjs';
 import { openCodePlugin, openCodeRoot } from './opencode.mjs';
-import { checkUpdate } from './update-check.mjs';
+import { checkUpdate, payloadHash, payloadDifference } from './update-check.mjs';
 import { validateTurnPolicy } from './turn-checks.mjs';
 const hash = bytes => createHash('sha256').update(bytes).digest('hex');
-// Git checkouts can differ in text line endings while containing the same package.
-const payloadHash = bytes => hash(isUtf8(bytes) && !bytes.includes(0) ? bytes.toString('utf8').replaceAll('\r\n', '\n') : bytes);
 const shellQuote = value => `'${value.replaceAll("'", process.platform === 'win32' ? "''" : "'\\''")}'`;
 const portable = path => path.split(sep).join('/');
 const generatedPaths = new Set(['AGENTS.md', 'CLAUDE.md', '.geppetto/config.json', '.geppetto/authorizations', '.claude/settings.json', '.codex/hooks.json', '.agents/hooks.json', '.github/workflows/pr-gate.yml']);
@@ -129,7 +127,7 @@ async function applyInstallation({ root, manifest, statePath, uninstall, source,
     }
     if (!uninstall) {
       await safePath(root, resolve(root, '.geppetto/.gitignore'));
-      await ignoreLocalFiles(root, ['/authorizations', '/install.json', '/turns.jsonl', '/reviews.jsonl', '/hook-state/', '/hook-events.jsonl']);
+      await ignoreLocalFiles(root, ['/authorizations', '/install.json', '/turns.jsonl', '/reviews.jsonl', '/hook-state/', '/hook-events.jsonl'], { adopting: true });
       if (run('git', ['rev-parse', '--git-dir'], { cwd: root }).status === 0) gitOutput(root, ['rm', '--cached', '--ignore-unmatch', '--', '.geppetto/install.json']);
     }
     for (const change of changes) {
@@ -163,12 +161,8 @@ export async function approveCodexHooks(project, source, installed, connect = co
       if (ids.length !== 1) throw new Error(ids.length ? 'ambiguous: multiple plugin identities' : 'not-found: install the plugin through Codex first');
       const hooks = inventory.hooks.filter(hook => hook.pluginId === ids[0]), pluginRoot = resolve(dirname(hooks[0].sourcePath), '..');
       // Names alone cannot establish authorization for executable plugin content.
-      for (const directory of ['hooks', 'skills', 'scripts', '.codex-plugin']) {
-        const expected = filesUnder(resolve(source.path, directory)).map(path => relative(source.path, path));
-        const actual = filesUnder(resolve(pluginRoot, directory)).map(path => relative(pluginRoot, path));
-        if (JSON.stringify(expected) !== JSON.stringify(actual)) throw new Error('Plugin payload differs from the authorized package; update it through Codex first');
-        for (const path of expected) if (payloadHash(await readFile(resolve(source.path, path))) !== payloadHash(await readFile(resolve(pluginRoot, path)))) throw new Error(`Plugin payload differs: ${path}; update it through Codex first`);
-      }
+      const difference = await payloadDifference(source.path, pluginRoot, ['hooks', 'skills', 'scripts', '.codex-plugin']);
+      if (difference) throw new Error('Plugin payload differs: ' + difference + '; update it through Codex first');
       if (hooks.some(hook => !samePath(hook.sourcePath, resolve(pluginRoot, 'hooks/hooks.json')))) throw new Error('Unexpected plugin hook source');
       expectedHashes = new Map(hooks.map(hook => [hook.key, hook.currentHash]));
       scope = { plugin: ids[0] };
@@ -189,7 +183,8 @@ export async function approveCodexHooks(project, source, installed, connect = co
   } finally { if (client) await client.close(); }
 }
 export async function main(args) {
-  const opts = parseArgs(args, { values: ['--target', '--project', '--scheduler-jobs', '--memory', '--gate-sha'], repeat: ['--record-generated', '--add-job'], flags: ['--project-files-only', '--user', '--dry-run', '--uninstall', '--plugin-hooks', '--begin', '--commit', '--check-update'] }); const target = opts['--target'];
+  const opts = parseArgs(args, { values: ['--target', '--project', '--scheduler-jobs', '--memory', '--gate-sha', '--source'], repeat: ['--record-generated', '--add-job'], flags: ['--project-files-only', '--user', '--dry-run', '--uninstall', '--plugin-hooks', '--begin', '--commit', '--check-update'] }); const target = opts['--target'];
+  if (opts['--source'] && !opts['--check-update']) throw new UsageError('--source requires --check-update');
   if (opts._.length || !targets.includes(target) || Boolean(opts['--project']) === Boolean(opts['--user'])) throw new UsageError('Usage: install.mjs --target <claude|codex|agents|antigravity|opencode> (--project <dir> | --user) [--dry-run | --uninstall | --check-update]');
   const root = resolve(opts['--user'] ? userHome() : opts['--project']), statePath = resolve(root, '.geppetto/install.json');
   await safePath(root, statePath);
@@ -205,7 +200,7 @@ export async function main(args) {
     if (opts['--begin'] || opts['--commit'] || opts['--uninstall'] || opts['--dry-run']) throw new UsageError('--check-update is a read-only operation');
     const plugin = opts['--plugin-hooks'] || manifest.installations[target]?.plugin;
     if ((await screenSourceStatus(root)).scope === 'unset') console.log(screenChoiceReminder);
-    return checkUpdate({ root, target, user: opts['--user'], manifest, plugin, shellQuote });
+    return checkUpdate({ root, target, user: opts['--user'], manifest, plugin, shellQuote, sourceDir: opts['--source'] });
   }
   if (!filesOnly && !opts['--uninstall'] && !opts['--begin'] && !opts['--commit']) {
     const screening = await screenSourceStatus(root);

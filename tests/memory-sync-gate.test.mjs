@@ -1,10 +1,11 @@
 import assert from 'node:assert/strict';
-import { existsSync, renameSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { existsSync, readdirSync, realpathSync, renameSync, statSync, utimesSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { test } from 'node:test';
 import { handleEvent, recordTurn } from '../skills/geppetto-adopt/scripts/hook.mjs';
 import { projectDataPath } from '../skills/geppetto-adopt/scripts/project-records.mjs';
-import { config, fixture, get, git, put } from './helpers.mjs';
+import { config, fixture, get, git, invoke, put } from './helpers.mjs';
 
 function setup(t, { upstream = false, turnId = 'turn-one', adopted = false } = {}) {
   const home = fixture(t), cwd = fixture(t), memory = fixture(t);
@@ -43,7 +44,7 @@ function setup(t, { upstream = false, turnId = 'turn-one', adopted = false } = {
   const records = () => get(cwd, projectDataPath(cwd, 'hook-events.jsonl')).trim().split('\n').map(JSON.parse)
     .filter(row => row.hook === 'memorySyncGate');
   return {
-    cwd, memory, send, writeEvent, commit, records, git: (...args) => checked(memory, ...args),
+    cwd, home, checked, memory, send, writeEvent, commit, records, git: (...args) => checked(memory, ...args),
     push: () => checked(memory, 'push'),
   };
 }
@@ -218,4 +219,94 @@ test('a memory block defers the adopted project turn journal until Stop can fini
   commit();
   assert.deepEqual(await send('Stop', { stop_hook_active: true }), {});
   assert.equal(get(cwd, turns).trim().split('\n').map(JSON.parse).at(-1).turnId, 'turn-one');
+});
+
+function unadopted(t) {
+  const { home, memory, checked, commit } = setup(t);
+  const send = (cwd, hook_event_name, extra) => {
+    const input = JSON.stringify({ cwd, session_id: 'same', turn_id: 'same', hook_event_name, ...extra });
+    const result = invoke('hook.mjs', [], { cwd, home, input });
+    assert.equal(result.status, 0, result.stderr);
+    if (hook_event_name === 'PreToolUse') assert.match(result.stderr, /needs tool_name and tool_input/);
+    else assert.equal(result.stderr, '');
+    return JSON.parse(result.stdout);
+  };
+  const begin = cwd => {
+    send(cwd, 'UserPromptSubmit');
+    send(cwd, 'PostToolUse', { tool_name: 'Read', tool_input: { file_path: resolve(memory, 'tracked.md') } });
+  };
+  const edit = (cwd, path) => {
+    put(memory, path, 'changed');
+    const result = send(cwd, 'PostToolUse', { tool_name: 'Write', tool_input: { file_path: resolve(memory, path) } });
+    assert.match(result.hookSpecificOutput?.additionalContext ?? '', /You edited bucket memory/);
+  };
+  const repo = () => {
+    const cwd = fixture(t);
+    checked(cwd, 'init', '-qb', 'main');
+    put(cwd, 'README.md', 'test');
+    commit(cwd);
+    return cwd;
+  };
+  return { home, checked, repo, begin, edit, send };
+}
+
+test('overlapping unadopted worktrees isolate memory baselines, reminders and hook error markers', t => {
+  const { checked, repo, begin, edit, send } = unadopted(t);
+  const main = repo(), other = fixture(t);
+  checked(main, 'worktree', 'add', '--detach', other);
+  begin(main);
+  edit(main, 'first.md');
+  begin(other);
+  edit(other, 'second.md');
+  for (const cwd of [main, other]) {
+    send(cwd, 'PreToolUse'); // Missing tool data exercises recovery.
+    const stop = send(cwd, 'Stop');
+    assert.equal(stop.decision, 'block');
+    assert.match(stop.reason, /second\.md/);
+    assert.equal(stop.reason.includes('first.md'), cwd === main);
+    assert.equal(existsSync(resolve(cwd, '.geppetto')), false);
+    assert.equal(checked(cwd, 'status', '--porcelain'), '');
+    const state = resolve(cwd, checked(cwd, 'rev-parse', '--git-dir'), 'geppetto/hook-state');
+    assert.ok(readdirSync(state).some(name => name.endsWith('.error')));
+  }
+  const events = get(main, '.git/geppetto/hook-events.jsonl').trim().split('\n').map(JSON.parse);
+  assert.deepEqual(events.filter(row => row.hook === 'completion' && row.status === 'error').map(row => row.worktree), [main, other]);
+  assert.deepEqual(get(main, '.git/geppetto/reads.jsonl').trim().split('\n').map(row => JSON.parse(row).worktree), [main, other]);
+});
+
+test('unadopted scratch keeps state and journals in home, pruning only stale ephemeral directories', t => {
+  const { home, begin, edit, send } = unadopted(t);
+  const cwd = resolve(home, 'scratch'), ephemeral = resolve(home, '.geppetto/ephemeral');
+  put(cwd, 'file.txt', 'test');
+  const stale = 'a'.repeat(24), recent = 'b'.repeat(24);
+  for (const name of [stale, recent, 'unrelated']) put(ephemeral, name + '/hook-state/note', 'test');
+  for (const name of [stale, 'unrelated']) utimesSync(resolve(ephemeral, name), 1, 1);
+  begin(cwd);
+  edit(cwd, 'scratch.md');
+  assert.match(send(cwd, 'Stop').reason, /scratch\.md/);
+  assert.equal(existsSync(resolve(cwd, '.geppetto')), false);
+  const canonical = realpathSync.native(cwd).replace(/^[A-Z]:/, drive => drive.toLowerCase());
+  const { dev, ino, birthtimeNs } = statSync(cwd, { bigint: true });
+  const directory = resolve(ephemeral, createHash('sha256').update([dev, ino || canonical, birthtimeNs].join('\0')).digest('hex').slice(0, 24));
+  assert.equal(JSON.parse(get(directory, 'reads.jsonl')).kind, 'memory');
+  assert.equal(JSON.parse(get(directory, 'hook-events.jsonl')).status, 'block');
+  const files = readdirSync(resolve(directory, 'hook-state'), { recursive: true });
+  assert.ok(files.some(name => name.endsWith('native-turn.json')));
+  assert.ok(files.some(name => name.includes('memory-sync-') && name.endsWith('.blocked')));
+  assert.equal(existsSync(resolve(ephemeral, stale)), false);
+  for (const name of [recent, 'unrelated']) assert.equal(get(ephemeral, name + '/hook-state/note'), 'test');
+});
+
+test('adoption mid-turn skips the missing memory baseline and preserves existing local files', t => {
+  const { repo, begin, edit, send } = unadopted(t);
+  const cwd = repo();
+  put(cwd, '.geppetto/notes', 'keep');
+  begin(cwd);
+  edit(cwd, 'pending.md');
+  assert.deepEqual(readdirSync(resolve(cwd, '.geppetto')), ['notes']);
+  put(cwd, '.geppetto/config.json', config());
+  assert.equal(send(cwd, 'Stop').decision, undefined);
+  const events = get(cwd, '.git/geppetto/hook-events.jsonl').trim().split('\n').map(JSON.parse);
+  assert.equal(events.find(row => row.hook === 'memorySyncGate').status, 'skipped');
+  assert.equal(get(cwd, '.geppetto/notes'), 'keep');
 });
